@@ -76,6 +76,9 @@ pub(crate) enum PassRecord<'a> {
         found: &'a [Found],
         names: &'a [Renaming],
     },
+    /// Everything to read was asked about; for this many rows no usable
+    /// answer came.
+    AllRead { unread: usize },
     /// One call of a round of redoing.
     Redone { round: u8, rows: &'a [Redone] },
     /// Every row is settled; next they go into the job's review. How many
@@ -90,6 +93,7 @@ impl PassRecord<'_> {
         match self {
             PassRecord::Begun { .. } => "pass",
             PassRecord::Read { .. } => "read",
+            PassRecord::AllRead { .. } => "read_end",
             PassRecord::Redone { .. } => "redone",
             PassRecord::Settled { .. } => "settled",
             PassRecord::Over { .. } => "pass_end",
@@ -111,6 +115,7 @@ impl PassRecord<'_> {
                 }
                 fields
             }
+            PassRecord::AllRead { unread } => json!({ "unread": unread }),
             PassRecord::Redone { round, rows } => json!({ "round": round, "rows": rows }),
             PassRecord::Settled { unread, named } => json!({ "unread": unread, "named": named }),
             PassRecord::Over { id } => json!({ "id": id }),
@@ -127,6 +132,10 @@ pub(crate) struct Pass {
     /// Rows somebody read, those of earlier reviews included unless this one
     /// reads them again.
     pub(super) read: HashMap<String, HashMap<String, String>>,
+    /// How many rows had no usable answer, once all were asked about. What
+    /// is decided from then on changes what the checks say, never what is
+    /// read.
+    pub(super) all_read: Option<usize>,
     pub(super) found: Vec<Found>,
     pub(super) names: Vec<Renaming>,
     /// Things somebody was asked to name: in lower case, with their kind.
@@ -206,6 +215,7 @@ impl Pass {
                 field(&mut record, "found"),
                 field(&mut record, "names"),
             ),
+            "read_end" => pass.all_read = Some(field(&mut record, "unread")),
             "redone" => {
                 let round = field(&mut record, "round");
                 pass.take_redone(round, field(&mut record, "rows"));

@@ -12,8 +12,8 @@ use tempfile::TempDir;
 
 use crate::job::{JobOptions, JobState, RESULT_FILE, source_digest};
 use crate::lane::EntryResult;
-use crate::model::{Reply, ScriptedModel, user_fields};
-use crate::prompt::translations_answer;
+use crate::model::{Reply, ScriptedModel};
+use crate::prompt::{answer, asked, target_of};
 
 use super::*;
 
@@ -1112,23 +1112,22 @@ async fn model_proposals_go_through_the_writers_rule() {
         &["original diagnostic"],
     )]);
     let review = Review::new(&fixture.job);
-    let answer = |link: &str| {
+    let linking = |link: &str| {
         let link = link.to_owned();
         ScriptedModel::new(MODEL, move |messages| {
-            let entries: IndexMap<String, String> =
-                serde_json::from_str(&user_fields(&messages.user)["entries"]).unwrap();
+            let rows = asked(&messages.user);
             assert_eq!(
-                entries["pages[0].text"],
+                rows[0].text,
                 "Das {{COLOR}}Netz{{RESET}} fängt [Drohnen](https://moru.gg/a)"
             );
-            Reply::text(translations_answer(&IndexMap::from([(
-                "pages[0].text".to_owned(),
+            Reply::text(answer([(
+                &rows[0].id,
                 format!("La {{{{COLOR}}}}red{{{{RESET}}}}(nueva) atrapa [drones]({link})"),
-            )])))
+            )]))
         })
     };
     let good = review
-        .retranslate(&[id(&rows[0])], &answer("https://moru.gg/a"))
+        .retranslate(&[id(&rows[0])], &linking("https://moru.gg/a"))
         .await
         .unwrap();
     assert_eq!(
@@ -1136,7 +1135,7 @@ async fn model_proposals_go_through_the_writers_rule() {
         "La $(item)red/$ (nueva) atrapa [drones](https://moru.gg/a)"
     );
     let bad = review
-        .retranslate(&[id(&rows[0])], &answer("https://moru.gg/b"))
+        .retranslate(&[id(&rows[0])], &linking("https://moru.gg/b"))
         .await
         .unwrap();
     assert!(bad.changes.is_empty());
@@ -1255,18 +1254,16 @@ async fn retranslation_protects_selected_sources_and_never_fills_missing_answers
     let fixture = Fixture::new(&rows);
     let review = Review::new(&fixture.job);
     let model = ScriptedModel::new(MODEL, |messages| {
-        let fields = user_fields(&messages.user);
-        assert_eq!(fields["source_lang"], "de_de");
-        assert_eq!(fields["target_lang"], "es_mx");
+        assert!(messages.system.contains("from German into Mexican Spanish"));
+        assert_eq!(target_of(messages), Some("es_mx"));
         assert!(!messages.user.contains("old target not in the prompt"));
-        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(!entries.contains_key("menu.unselected"));
-        assert_eq!(entries["menu.player"], "Hallo, {{ARG}}");
-        Reply::text(translations_answer(&IndexMap::from([
-            ("menu.player".to_owned(), "Hola, {{ARG}}".to_owned()),
-            ("model.invented.key".to_owned(), "no".to_owned()),
-        ])))
+        let rows = asked(&messages.user);
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, ["Hallo, {{ARG}}", "Uhrzeit anzeigen"]);
+        Reply::text(answer([
+            (rows[0].id.as_str(), "Hola, {{ARG}}"),
+            ("9", "no"),
+        ]))
     });
     let preview = review
         .retranslate(&[id(&rows[0]), id(&rows[1])], &model)

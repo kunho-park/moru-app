@@ -614,9 +614,17 @@ impl Work<'_, '_> {
         book: &Book,
         together: &Names,
     ) -> Result<Option<Settled>, JobError> {
-        let unread = self.read(agreed, book, together).await;
+        let known = self.pass().all_read;
+        let unread = match known {
+            Some(unread) => unread,
+            None => self.read(agreed, book, together).await,
+        };
         if self.stops() {
             return Ok(None);
+        }
+        if known.is_none() && !self.calls.is_closed() {
+            self.run.journal(&PassRecord::AllRead { unread })?;
+            self.pass().all_read = Some(unread);
         }
         self.settle_names(agreed, book, together).await?;
         if self.stops() {

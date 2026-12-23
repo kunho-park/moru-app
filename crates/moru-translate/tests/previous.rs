@@ -5,7 +5,7 @@
 //! the job's renderings: a recurring label and a name read in new rows the
 //! way the earlier version read them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,16 +16,17 @@ use moru_core::glossary::LangPair;
 use moru_core::glossary::store::RunGlossary;
 use moru_core::lock::{Lock, LockEntry, Origin};
 use moru_core::output::{self, OutputConfig};
+use moru_core::placeholder::shield;
 use moru_core::scanner::Scanner;
 use moru_translate::job::{JobDir, JobRecord, JobState, now_ms};
-use moru_translate::model::{echo, user_fields};
+use moru_translate::model::echo;
 use moru_translate::previous::{self, Kind, Previous, Source};
-use moru_translate::prompt::Messages;
+use moru_translate::prompt::{Messages, answer, asked};
 use moru_translate::review::Review;
 use moru_translate::sources::harvest_into;
 use moru_translate::{
     EntryStatus, JobControl, JobOptions, JobRun, LaneEvent, LaneFile, Reply, ScriptedModel,
-    StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, rules, run_job,
+    StaticTerms, Stop, TmMemory, TransportPolicy, lane_files, run_job,
 };
 
 const MODEL: &str = "test/echo";
@@ -150,19 +151,36 @@ fn decide(job: &JobDir, files: &[LaneFile], lock: Lock) -> Previous {
     previous
 }
 
-fn asked_keys(model: &ScriptedModel) -> HashSet<String> {
+/// The texts `model` was asked for.
+fn asked_of(model: &ScriptedModel) -> HashSet<String> {
     model
         .requests()
         .iter()
-        .flat_map(|request| {
-            let user = moru_translate::model::messages_of(request).user;
-            user_fields(&user)
-                .get("entries")
-                .and_then(|entries| serde_json::from_str::<IndexMap<String, String>>(entries).ok())
-                .map(|entries| entries.into_keys().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
+        .flat_map(|request| asked(&moru_translate::model::messages_of(request).user))
+        .map(|row| row.text)
         .collect()
+}
+
+/// `text` as a model is asked for it.
+fn shown(text: &str) -> String {
+    shield(text).protected.trim().to_owned()
+}
+
+/// The texts only kept rows have: another row with the same one is asked
+/// for on its own account.
+fn only_kept<'k>(files: &[LaneFile], kept: &'k Kept) -> Vec<&'k str> {
+    let others: HashSet<&str> = files
+        .iter()
+        .flat_map(|file| {
+            file.source
+                .iter()
+                .map(|(key, text)| (&file.path, key, text))
+        })
+        .filter(|(file, key, _)| !kept.contains_key(&((*file).clone(), (*key).clone())))
+        .map(|(_, _, text)| text.as_str())
+        .collect();
+    let texts = kept.values().map(|(source, _)| source.as_str());
+    texts.filter(|text| !others.contains(text)).collect()
 }
 
 fn translatable(files: &[LaneFile]) -> usize {
@@ -205,9 +223,11 @@ async fn kept_rows_skip_the_model_and_the_memory_and_the_rest_are_translated() {
     .unwrap();
     assert_eq!(outcome.stop, Stop::Completed);
 
-    let asked = asked_keys(&model);
+    let sent = asked_of(&model);
+    for text in only_kept(&files, &kept) {
+        assert!(!sent.contains(&shown(text)), "{text} reached the model");
+    }
     for ((file, key), (source, translation)) in &kept {
-        assert!(!asked.contains(key), "{key} reached the model");
         let row = outcome
             .entries
             .iter()
@@ -222,7 +242,12 @@ async fn kept_rows_skip_the_model_and_the_memory_and_the_rest_are_translated() {
         assert_ne!(remembered.as_deref(), Some(translation.as_str()));
     }
     // A row whose source text changed is translated anew.
-    assert!(asked.contains(&changed.1));
+    let text = &files
+        .iter()
+        .find(|file| file.path == changed.0)
+        .unwrap()
+        .source[&changed.1];
+    assert!(sent.contains(&shown(text)));
 
     let stats = &outcome.stats;
     assert_eq!(stats.previous_version, kept.len());
@@ -292,11 +317,10 @@ async fn a_resume_keeps_the_decided_rows() {
     .await
     .unwrap();
     assert_eq!(resumed.stop, Stop::Completed);
-    let asked: HashSet<String> = asked_keys(&first)
-        .into_iter()
-        .chain(asked_keys(&second))
-        .collect();
-    assert!(kept.keys().all(|(_, key)| !asked.contains(key)));
+    for text in only_kept(&files, &kept) {
+        let text = shown(text);
+        assert!(!asked_of(&first).contains(&text) && !asked_of(&second).contains(&text));
+    }
     assert_eq!(resumed.stats.previous_version, kept.len());
     let previous: Vec<_> = resumed
         .entries
@@ -470,31 +494,18 @@ fn kept_groups(file: &LaneFile, kept: usize) -> Lock {
 /// update did.
 fn english_heads(rules_calls: &'static AtomicUsize) -> ScriptedModel {
     ScriptedModel::new(MODEL, move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let entries: IndexMap<String, String> =
-            serde_json::from_str(&fields["entries"]).unwrap_or_default();
-        if fields
-            .get("context")
-            .is_some_and(|context| context.starts_with(rules::CONTEXT))
-        {
+        let rows = asked(&messages.user);
+        if rows.iter().all(|row| row.text == "Better Blockz") {
             rules_calls.fetch_add(1, Ordering::Relaxed);
-            let answer: IndexMap<String, &str> = entries
-                .into_keys()
-                .map(|key| (key, "베터 블록즈"))
-                .collect();
-            return Reply::text(serde_json::json!({ "translations": answer }).to_string());
         }
-        let answer: IndexMap<String, String> = entries
-            .into_iter()
-            .map(|(key, text)| {
-                let out = match text.split_once(": Slab ") {
-                    Some((head, rest)) => format!("{head}: 반 블록 {rest}"),
-                    None => format!("{text} 번역"),
-                };
-                (key, out)
-            })
-            .collect();
-        Reply::text(serde_json::json!({ "translations": answer }).to_string())
+        Reply::text(answer(rows.into_iter().map(|row| {
+            let text = match row.text.split_once(": Slab ") {
+                Some((head, rest)) => format!("{head}: 반 블록 {rest}"),
+                None if row.text == "Better Blockz" => "베터 블록즈".to_owned(),
+                None => format!("{} 번역", row.text),
+            };
+            (row.id, text)
+        })))
     })
 }
 
@@ -637,7 +648,7 @@ async fn a_label_once_among_new_rows_gets_a_rule_from_the_kept_ones() {
 }
 
 #[tokio::test]
-async fn a_new_row_that_renders_a_kept_name_another_way_is_settled_toward_it() {
+async fn a_new_row_with_a_kept_name_takes_it_without_a_call() {
     let dir = tempfile::tempdir().unwrap();
     let mut job = new_job_with(
         dir.path(),
@@ -677,29 +688,7 @@ async fn a_new_row_that_renders_a_kept_name_another_way_is_settled_toward_it() {
     let mut base = Vec::new();
     harvest_into(&mut base, &previous.as_installed(&files), "ko_kr");
     let terms = RunGlossary::new(pair(), base);
-    // The new item row comes back another way once, then follows its prompt.
-    let asked: Mutex<HashMap<String, usize>> = Mutex::default();
-    let model = ScriptedModel::new(MODEL, move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let entries: IndexMap<String, String> =
-            serde_json::from_str(fields.get("entries").map_or("{}", String::as_str))
-                .unwrap_or_default();
-        let mut asked = asked.lock().unwrap();
-        let answer: IndexMap<String, String> = entries
-            .into_keys()
-            .map(|key| {
-                let count = asked.entry(key.clone()).or_default();
-                *count += 1;
-                let text = if *count == 1 {
-                    "황동 외장"
-                } else {
-                    "황동 케이스"
-                };
-                (key, text.to_owned())
-            })
-            .collect();
-        Reply::text(serde_json::json!({ "translations": answer }).to_string())
-    });
+    let model = ScriptedModel::new(MODEL, |_: &Messages| Reply::error(None, "nobody asks"));
     let outcome = run_job(
         &mut job,
         JobRun {
@@ -726,11 +715,5 @@ async fn a_new_row_that_renders_a_kept_name_another_way_is_settled_toward_it() {
     let item = row("item.demo.brass_casing");
     assert_eq!(item.translated_text.as_deref(), Some("황동 케이스"));
     assert_eq!(item.status, EntryStatus::Passed);
-    // Settled toward the kept rendering, as toward the pack's own names.
-    let decided = moru_translate::terms::read_messages(&job.dir).unwrap();
-    assert!(
-        decided.iter().any(|message| message.term == "Brass Casing"
-            && message.decided == Some(Some("황동 케이스".to_owned()))),
-        "{decided:?}"
-    );
+    assert!(model.requests().is_empty());
 }

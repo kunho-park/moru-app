@@ -21,8 +21,9 @@ use moru_llm::batch::{
 use moru_llm::retry::{self, Flag};
 use moru_llm::{AssistantMessage, Block, Message, Protocol, Request, StopReason, UserContent};
 use moru_translate::job::{JobDir, JobRecord, JobState, PauseReason, now_ms};
-use moru_translate::model::{BoxFuture, echo, messages_of, user_fields};
+use moru_translate::model::{BoxFuture, echo, messages_of};
 use moru_translate::prompt::Messages;
+use moru_translate::prompt::{answer, asked};
 use moru_translate::{
     Budget, EntryStatus, Item, JobControl, JobOptions, JobRun, LaneEvent, LaneFile, LaneOutcome,
     RemoteBatches, Reply, ScriptedModel, StaticTerms, Stop, TranslationModel, TransportPolicy,
@@ -546,17 +547,21 @@ fn status_of<'o>(outcome: &'o LaneOutcome, key: &str) -> &'o moru_translate::Ent
         .unwrap_or_else(|| panic!("an entry for {key}"))
 }
 
-/// Every key of a translate request.
-fn keys_of(request: &Request) -> Vec<String> {
-    user_fields(&messages_of(request).user)
-        .get("entries")
-        .and_then(|entries| serde_json::from_str::<IndexMap<String, String>>(entries).ok())
-        .map(|entries| entries.into_keys().collect())
-        .unwrap_or_default()
+/// The text of every row a request asks for.
+fn texts_of(request: &Request) -> Vec<String> {
+    asked(&messages_of(request).user)
+        .into_iter()
+        .map(|row| row.text)
+        .collect()
 }
 
-fn is_refine(request: &Request) -> bool {
-    user_fields(&messages_of(request).user).contains_key("bad_translation")
+/// Whether a call asks for something wrong to be put right.
+fn repairs(messages: &Messages) -> bool {
+    asked(&messages.user).iter().any(|row| row.now.is_some())
+}
+
+fn is_repair(request: &Request) -> bool {
+    repairs(&messages_of(request))
 }
 
 /// The records of the job's journal, in order.
@@ -705,42 +710,28 @@ async fn what_fails_goes_out_in_the_next_round_until_the_lane_gives_up() {
     let token = regex::Regex::new(r"\{\{[A-Z]+\d*\}\}").unwrap();
     let overloaded: Mutex<HashSet<String>> = Mutex::default();
     let remote = FakeRemote::new(move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        if let Some(entries) = fields.get("entries") {
-            let mut entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
-            // The provider was overloaded the first time it saw this batch.
-            if entries.contains_key("gui.test.busy")
-                && overloaded.lock().unwrap().insert(messages.user.clone())
-            {
-                return Reply::error(Some(529), "529 overloaded_error: Overloaded");
-            }
-            // The first answer leaves a line out.
-            if entries.len() > 1 {
-                entries.shift_remove("gui.test.missing");
-            }
-            let answers: IndexMap<String, String> = entries
-                .into_iter()
-                .map(|(key, text)| {
-                    let text = if key.starts_with("tooltip.") {
-                        token.replace(&text, "").into_owned()
-                    } else {
-                        text
-                    };
-                    (key, format!("ko_kr: {text}"))
-                })
-                .collect();
-            return Reply::text(moru_translate::prompt::translations_answer(&answers));
+        let mut rows = asked(&messages.user);
+        // The provider was overloaded the first time it saw this batch.
+        if rows.iter().any(|row| row.text == "Fix the leaking roof")
+            && overloaded.lock().unwrap().insert(messages.user.clone())
+        {
+            return Reply::error(Some(529), "529 overloaded_error: Overloaded");
         }
-        // A refine call: `Deals` is fixed, `Heals` never is.
-        let source = fields.get("source").cloned().unwrap_or_default();
-        let fixed = if source.starts_with("Heals") {
-            token.replace(&source, "").into_owned()
-        } else {
-            source
-        };
-        Reply::text(
-            serde_json::json!({ "fixed_translation": format!("ko_kr: {fixed}") }).to_string(),
-        )
+        // The first answer leaves a line out.
+        if rows.len() > 1 {
+            rows.retain(|row| row.text != "Open the heavy door");
+        }
+        // Both lose their number; asked again, `Deals` gets it back.
+        let again = repairs(messages);
+        Reply::text(answer(rows.into_iter().map(|row| {
+            let loses = row.text.starts_with("Heals") || row.text.starts_with("Deals") && !again;
+            let text = if loses {
+                token.replace(&row.text, "").into_owned()
+            } else {
+                row.text
+            };
+            (row.id, format!("ko_kr: {text}"))
+        })))
     });
     let model = BatchModel::new(&remote);
     let mut job = new_job(dir.path(), options());
@@ -748,8 +739,8 @@ async fn what_fails_goes_out_in_the_next_round_until_the_lane_gives_up() {
     assert_eq!(outcome.stop, Stop::Completed);
 
     let rounds = remote.rounds();
-    // Three batches; then the missing line, both refines and the overloaded
-    // batch again; then the stubborn line's last refine.
+    // Three batches; then the missing line, both damaged ones and the
+    // overloaded batch again; then the stubborn line a last time.
     assert_eq!(
         rounds.len(),
         3,
@@ -757,22 +748,21 @@ async fn what_fails_goes_out_in_the_next_round_until_the_lane_gives_up() {
         rounds.iter().map(Vec::len).collect::<Vec<_>>()
     );
     assert_eq!(rounds[0].len(), 3);
-    assert!(rounds[0].iter().all(|request| !is_refine(request)));
-    let second: Vec<Vec<String>> = rounds[1].iter().map(keys_of).collect();
-    assert_eq!(
-        rounds[1]
-            .iter()
-            .filter(|request| is_refine(request))
-            .count(),
-        2
-    );
-    assert!(second.contains(&vec!["gui.test.missing".to_owned()]));
+    assert!(rounds[0].iter().all(|request| !is_repair(request)));
+    let second: Vec<Vec<String>> = rounds[1].iter().map(texts_of).collect();
+    let repaired: Vec<_> = rounds[1]
+        .iter()
+        .filter(|request| is_repair(request))
+        .map(texts_of)
+        .collect();
+    assert_eq!(repaired, [["Deals {{ARG}} damage", "Heals {{ARG}} hearts"]]);
+    assert!(second.contains(&vec!["Open the heavy door".to_owned()]));
     assert!(second.contains(&vec![
-        "gui.test.busy".to_owned(),
-        "gui.test.lamp".to_owned()
+        "Fix the leaking roof".to_owned(),
+        "Light the old lamp".to_owned()
     ]));
     assert_eq!(rounds[2].len(), 1);
-    assert!(is_refine(&rounds[2][0]));
+    assert!(is_repair(&rounds[2][0]));
 
     for key in [
         "gui.test.missing",
@@ -856,7 +846,7 @@ async fn pause_returns_at_once_and_the_resumed_run_collects_what_is_out() {
             return reply;
         };
         // The damage line loses its placeholder until it is refined.
-        if user_fields(&messages.user).contains_key("entries") && text.contains("Deals") {
+        if !repairs(messages) && text.contains("Deals") {
             let broken = text.replacen(token.find(text).map_or("", |found| found.as_str()), "", 1);
             return Reply::text(broken);
         }
@@ -901,7 +891,7 @@ async fn pause_returns_at_once_and_the_resumed_run_collects_what_is_out() {
     assert_eq!(outcome.stop, Stop::Completed);
     let rounds = remote.rounds();
     assert_eq!(rounds.len(), 2);
-    assert!(is_refine(&rounds[1][0]));
+    assert!(is_repair(&rounds[1][0]));
     assert!(all_passed(&outcome));
     assert_eq!(job.record.usage.calls, 3);
 }
@@ -1263,15 +1253,26 @@ async fn names_go_out_before_the_lines_that_use_them() {
             ("block.test.lamp", "Glow Lamp"),
             (
                 "item.test.ruby.tooltip",
-                "A shiny red gem found deep in caves",
+                "A Ruby Gem is found deep in caves",
             ),
             (
                 "gui.test.lamp",
-                "Place the lamp near a wall to light the room",
+                "Place the Glow Lamp near a wall to light the room",
             ),
         ],
     )];
-    let remote = FakeRemote::new(echo);
+    let remote = FakeRemote::new(|messages: &Messages| {
+        let rows = asked(&messages.user).into_iter();
+        Reply::text(answer(rows.map(|row| {
+            let text = match row.text.as_str() {
+                "Ruby Gem" => "루비",
+                "Glow Lamp" => "등불",
+                text if text.contains("Ruby Gem") => "루비는 동굴 깊은 곳에서 나옵니다",
+                _ => "방을 밝히려면 벽 가까이에 등불을 놓으세요",
+            };
+            (row.id, text)
+        })))
+    });
     let model = BatchModel::new(&remote);
     let mut job = new_job(
         dir.path(),
@@ -1285,11 +1286,11 @@ async fn names_go_out_before_the_lines_that_use_them() {
     let rounds: Vec<Vec<String>> = remote
         .rounds()
         .iter()
-        .map(|round| round.iter().flat_map(keys_of).collect())
+        .map(|round| round.iter().flat_map(texts_of).collect())
         .collect();
     assert_eq!(rounds.len(), 2, "{rounds:?}");
-    assert_eq!(rounds[0], ["item.test.ruby", "block.test.lamp"]);
-    assert!(rounds[1].contains(&"gui.test.lamp".to_owned()));
+    assert_eq!(rounds[0], ["Ruby Gem", "Glow Lamp"]);
+    assert!(rounds[1].contains(&"Place the Glow Lamp near a wall to light the room".to_owned()));
 }
 
 /// A submission the provider turned away without making a batch.

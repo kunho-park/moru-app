@@ -15,8 +15,7 @@ use moru_core::tm::Tm;
 use moru_core::world;
 use moru_translate::job::{ModelUsage, now_ms};
 use moru_translate::lane::WorkerStage;
-use moru_translate::model::user_fields;
-use moru_translate::prompt::{Messages, translations_answer};
+use moru_translate::prompt::{Asked, Messages, answer, asked};
 use moru_translate::review::{
     FindingCategory, ManualEdit, Review, ReviewFilter, ReviewRow, ReviewedBy,
 };
@@ -34,6 +33,8 @@ const WEIGHT: &str = "Light: %s kg";
 const ERRAND: &str = "Bring the Ember Core to the Sunken Forge before nightfall.";
 const WAKE: &str = "Press %1$s to wake the Ember Core.";
 const HAUL: &str = "Carry %s logs home and rest.";
+/// Always loses the number, so the checks refuse it.
+const HAULED: &str = "통나무를 집으로 나르고 쉬세요.";
 
 type Answers<K, V> = HashMap<K, V>;
 
@@ -66,97 +67,94 @@ fn fix(kind: &'static str, text: &'static str, why: &'static str) -> Fix {
     Fix { kind, text, why }
 }
 
-/// The lines of a review or redo call: number, source, translation, note.
-fn lines(user: &str) -> Vec<(Option<u64>, String, String, String)> {
-    user.lines()
-        .filter(|line| line.starts_with('['))
-        .map(|line| {
-            let line: Value = serde_json::from_str(line).unwrap();
-            let text = |at: usize| line[at].as_str().unwrap_or_default().to_owned();
-            (line[0].as_u64(), text(1), text(2), text(3))
-        })
-        .collect()
+const MARK: &str = "{{ARG}}";
+
+/// `text` with the game's codes as a model has them.
+fn marked(text: &str) -> String {
+    text.replace("%1$s", MARK).replace("%s", MARK)
+}
+
+fn find<'s, V>(answers: &'s Answers<&'static str, V>, row: &Asked) -> Option<&'s V> {
+    let known = answers.iter().find(|(text, _)| marked(text) == row.text);
+    known.map(|(_, answer)| answer)
+}
+
+/// What is said of a row by its text and the translation it has now.
+fn beside<'s, V>(
+    answers: &'s Answers<(&'static str, &'static str), V>,
+    row: &Asked,
+) -> Option<&'s V> {
+    let now = row.now.as_deref()?;
+    let known = answers
+        .iter()
+        .find(|((text, was), _)| marked(text) == row.text && marked(was) == now);
+    known.map(|(_, answer)| answer)
 }
 
 impl Script {
     fn translate(&self, messages: &Messages) -> Reply {
-        let fields = user_fields(&messages.user);
-        if let Some(entries) = fields.get("entries") {
-            let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
-            let answer = entries
-                .into_iter()
-                .map(|(key, source)| (key, self.translation(&source)))
-                .collect();
-            return Reply::text(translations_answer(&answer));
-        }
-        let text = self.translation(&fields["source"]);
-        Reply::text(json!({ "fixed_translation": text }).to_string())
-    }
-
-    /// The translator sees a marker where the text has a code, and answers
-    /// with the same.
-    fn translation(&self, marked: &str) -> String {
-        const MARK: &str = "{{ARG}}";
-        let known = self.translated.iter().find(|(source, _)| {
-            ["%1$s", "%s"]
-                .map(|code| source.replace(code, MARK))
-                .contains(&marked.to_owned())
+        let rows = asked(&messages.user).into_iter().map(|row| {
+            let text = match find(&self.translated, &row) {
+                Some(text) => marked(text),
+                None => format!("{} 번역", row.text),
+            };
+            (row.id, text)
         });
-        match known {
-            Some((_, text)) => text.replace("%1$s", MARK).replace("%s", MARK),
-            None => format!("{marked} 번역"),
-        }
+        Reply::text(answer(rows))
     }
 
+    /// The candidates stand in numbered lines, each with its name in quotes.
     fn curate(&self, messages: &Messages) -> Reply {
-        let rules: Vec<Value> = self
-            .curated
-            .iter()
-            .filter(|(name, _)| messages.user.contains(*name))
-            .map(|(name, text)| {
-                json!({"term_ko": text, "preferred_style": "plain", "aliases": [name]})
+        let decided: serde_json::Map<String, Value> = messages
+            .user
+            .lines()
+            .filter_map(|line| {
+                let (number, line) = line.split_once(". ")?;
+                number.parse::<usize>().ok()?;
+                let known = self
+                    .curated
+                    .iter()
+                    .find(|(name, _)| line.trim_start_matches('"').starts_with(*name));
+                Some((number.to_owned(), json!(known.map(|(_, text)| text))))
             })
             .collect();
-        Reply::text(json!({ "term_rules": rules }).to_string())
+        Reply::text(Value::Object(decided).to_string())
     }
 
     fn review(&self, messages: &Messages) -> Reply {
-        let (mut fixed, mut names) = (Vec::new(), Vec::new());
-        for (id, source, text, _) in lines(&messages.user) {
-            let Some(id) = id else { continue };
-            if let Some(Fix { kind, text, why }) =
-                self.corrected.get(&(source.as_str(), text.as_str()))
-            {
-                fixed.push(json!({"id": id, "kind": kind, "text": text, "why": why}));
+        let (mut rows, mut names) = (serde_json::Map::new(), Vec::new());
+        for row in asked(&messages.user) {
+            if let Some(Fix { kind, text, why }) = beside(&self.corrected, &row) {
+                let fix = json!({"kind": kind, "text": marked(text), "why": why});
+                rows.insert(row.id.clone(), fix);
             }
-            if let Some((name, called)) = self.renamed.get(source.as_str()) {
-                names.push(json!({"name": name, "use": called, "why": "이름이 달라요"}));
+            if let Some((name, called)) = find(&self.renamed, &row) {
+                names.push(json!({"name": name, "to": called, "why": "이름이 달라요"}));
             }
         }
-        Reply::text(json!({"lines": fixed, "names": names}).to_string())
+        Reply::text(json!({"rows": rows, "names": names}).to_string())
     }
 
     fn redo(&self, messages: &Messages) -> Reply {
-        let lines: Vec<Value> = lines(&messages.user)
-            .into_iter()
-            .filter_map(|(id, source, tried, _)| {
-                let text = self.again.get(&(source.as_str(), tried.as_str()))?;
-                Some(json!({"id": id?, "text": text}))
-            })
-            .collect();
-        Reply::text(json!({ "lines": lines }).to_string())
+        let rows = asked(&messages.user).into_iter();
+        Reply::text(answer(rows.filter_map(|row| {
+            let text = marked(beside(&self.again, &row)?);
+            Some((row.id, text))
+        })))
     }
 
     fn merge(&self, messages: &Messages) -> Reply {
-        let questions: Vec<Value> = serde_json::from_str(&messages.user).unwrap();
-        let names: Vec<Value> = questions
-            .iter()
-            .filter_map(|question| {
-                let called = self.chosen.get(question["name"].as_str()?)?;
-                Some(json!({"id": question["id"], "use": called}))
+        let decided: serde_json::Map<String, Value> = messages
+            .user
+            .lines()
+            .filter_map(|line| {
+                let (number, line) = line.split_once(". ")?;
+                let line = line.strip_prefix('"')?;
+                let chosen = self.chosen.iter().find(|(name, _)| line.starts_with(*name));
+                Some((number.to_owned(), json!(chosen?.1)))
             })
             .collect();
-        Reply::text(json!({ "names": names }).to_string())
+        Reply::text(Value::Object(decided).to_string())
     }
 }
 
@@ -359,8 +357,7 @@ fn script() -> Script {
                 ERRAND,
                 "해가 지기 전에 불씨 핵을 가라앉은 대장간으로 가져가세요.",
             ),
-            // Always loses the number: the lane fails it.
-            (HAUL, "통나무를 집으로 나르고 쉬세요."),
+            (HAUL, HAULED),
             (
                 "The forge remembers every hand that fed it.",
                 "대장간은 자신을 먹인 모든 손을 기억합니다.",
@@ -382,13 +379,10 @@ fn script() -> Script {
         chosen: HashMap::from([("Ember Core", "불씨 심장")]),
         again: HashMap::from([
             (
-                (WAKE, "키를 눌러 불씨 심장을 깨워 보세요."),
-                "%1$s 키를 눌러 불씨 심장을 깨워 보세요.",
+                (WAKE, "키를 눌러 불씨 핵을 깨워 보세요."),
+                "%1$s 키를 눌러 불씨 핵을 깨워 보세요.",
             ),
-            (
-                (HAUL, "통나무를 집으로 나르고 쉬세요."),
-                "통나무 %s개를 집으로 나르고 쉬세요.",
-            ),
+            ((HAUL, HAULED), "통나무 %s개를 집으로 나르고 쉬세요."),
         ]),
     }
 }
@@ -475,9 +469,10 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
 
     assert_eq!(
         Quality::load(&job).unwrap().unwrap(),
+        // Two of them are only names, and nothing is wrong with those.
         Quality {
             rows: 8,
-            read: 8,
+            read: 6,
             unread: 0,
             corrected: BTreeMap::from([
                 (FindingCategory::Terminology, 2),
@@ -578,6 +573,27 @@ async fn one_start_brings_a_pack_to_a_settled_translation() {
     );
 }
 
+/// What `calls` asked about: each row with the translation it had, and the
+/// calls about names, but not the row whose first answer the checks refused.
+/// Stopped before that one has a second answer, a run asks for it from the
+/// start: it owes a call for it either way.
+fn matters(calls: &[String]) -> Vec<(String, Option<String>)> {
+    let mut matters: Vec<(String, Option<String>)> = calls
+        .iter()
+        .flat_map(|call| {
+            let rows = asked(call);
+            match rows.is_empty() {
+                true => vec![(call.clone(), None)],
+                false => rows.into_iter().map(|row| (row.text, row.now)).collect(),
+            }
+        })
+        .filter(|(text, now)| *text != marked(HAUL) || now.as_deref() != Some(HAULED))
+        .filter(|(text, now)| *text != marked(HAUL) || now.is_some())
+        .collect();
+    matters.sort();
+    matters
+}
+
 /// Every moment of a run a person or the machine could end it at: the job's
 /// folder as it is then goes on to the same end, and nothing it has an answer
 /// for is asked again.
@@ -624,22 +640,24 @@ async fn killed_at_any_moment_it_comes_to_the_same_end_and_asks_nothing_twice() 
         again.finish(&mut job, &pack()).await;
         assert_eq!(shown_rows(&job), settled(), "{moment}");
         assert_eq!(Quality::load(&job).unwrap(), quality, "{moment}");
-        assert_eq!(again.asked(), all[answered..], "{moment}");
-        assert_eq!(job.record.usage.calls as usize, all.len(), "{moment}");
+        let (asked, left) = (again.asked(), &all[answered..]);
+        assert_eq!(matters(&asked), matters(left), "{moment}");
+        let calls = job.record.usage.calls as usize;
+        assert_eq!(calls, answered + asked.len(), "{moment}");
         assert_eq!(Review::new(&job).batches().unwrap().len(), 1, "{moment}");
     }
 }
 
 #[tokio::test]
 async fn a_spent_plan_at_any_call_waits_and_goes_on() {
-    let count = {
+    let all = {
         let root = tempfile::tempdir().unwrap();
         let mut job = new_job(root.path(), options());
         let cast = Cast::new(&script());
         cast.finish(&mut job, &pack()).await;
-        cast.asked().len()
+        cast.asked()
     };
-    for spent in 1..=count {
+    for spent in 1..=all.len() {
         let root = tempfile::tempdir().unwrap();
         let mut job = new_job(root.path(), options());
         let limit = "You have hit your usage limit. Try again in 3 hours.";
@@ -675,7 +693,8 @@ async fn a_spent_plan_at_any_call_waits_and_goes_on() {
         let trying = JobControl::unattended();
         let outcome = cast.run(&mut job, &pack(), &trying, &|_| {}).await;
         assert_eq!(outcome.stop, Stop::Completed, "call {spent}");
-        assert_eq!(cast.asked().len(), count - spent + 1, "call {spent}");
+        let (asked, left) = (cast.asked(), &all[spent - 1..]);
+        assert_eq!(matters(&asked), matters(left), "call {spent}");
         assert_eq!(shown_rows(&job), settled(), "call {spent}");
         assert_eq!(job.record.state, JobState::Completed);
     }
@@ -740,21 +759,16 @@ async fn a_correction_a_rule_refuses_is_translated_again_with_the_reason() {
     let mut job = new_job(root.path(), options());
     let cast = Cast::new(&script());
     cast.finish(&mut job, &pack()).await;
-    let asked = cast.asked();
-    let redo = asked
+    let refused = cast
+        .asked()
         .iter()
-        .flat_map(|user| {
-            if user.contains("[") {
-                lines_of(user)
-            } else {
-                Vec::new()
-            }
-        })
-        .find(|(id, source, tried, _)| {
-            id.is_some() && source == WAKE && tried == "키를 눌러 불씨 심장을 깨워 보세요."
+        .flat_map(|user| asked(user))
+        .find(|row| {
+            row.text == marked(WAKE)
+                && row.now.as_deref() == Some("키를 눌러 불씨 핵을 깨워 보세요.")
         })
         .expect("the refused text goes back");
-    assert!(redo.3.contains("%1$s"), "{redo:?}");
+    assert!(refused.wrong[0].contains(MARK), "{refused:?}");
     let row = row(&job, "tooltip.ember.core");
     assert_eq!(
         row.translated_text.as_deref(),
@@ -766,26 +780,11 @@ async fn a_correction_a_rule_refuses_is_translated_again_with_the_reason() {
     );
 }
 
-fn lines_of(user: &str) -> Vec<(Option<u64>, String, String, String)> {
-    user.lines()
-        .filter(|line| line.starts_with('['))
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|line| line.as_array().is_some_and(|line| line.len() >= 3))
-        .map(|line| {
-            let text = |at: usize| line[at].as_str().unwrap_or_default().to_owned();
-            (line[0].as_u64(), text(1), text(2), text(3))
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn a_line_refused_twice_keeps_its_source_and_the_rest_is_done() {
     let mut script = script();
     script.again.extend([
-        (
-            (HAUL, "통나무를 집으로 나르고 쉬세요."),
-            "통나무를 집에 옮기고 쉬세요.",
-        ),
+        ((HAUL, HAULED), "통나무를 집에 옮기고 쉬세요."),
         (
             (HAUL, "통나무를 집에 옮기고 쉬세요."),
             "나무를 집에 옮기고 쉬세요.",
@@ -853,8 +852,8 @@ async fn what_a_person_wrote_is_neither_asked_about_nor_changed() {
     script.renamed.insert(WAKE, ("Ember Core", "불씨 심장"));
     let cast = Cast::new(&script);
     cast.finish(&mut job, &files).await;
-    for (id, source, ..) in cast.asked().iter().flat_map(|user| lines_of(user)) {
-        assert!(id.is_none() || (source != WEIGHT && source != ERRAND));
+    for row in cast.asked().iter().flat_map(|user| asked(user)) {
+        assert!(row.text != marked(WEIGHT) && row.text != ERRAND, "{row:?}");
     }
     let shown = shown_rows(&job);
     assert_eq!(
@@ -924,22 +923,18 @@ async fn with_the_cap_reached_the_job_ends_with_what_was_read() {
     let quality = Quality::load(&job).unwrap().unwrap();
     assert_eq!(cast.reviewer.requests().len(), 2);
     assert!(quality.unread > 0 && quality.read > 0);
-    assert_eq!(quality.unread + quality.read, quality.rows);
-    let read = quality.read;
+    let (sentences, read) = (quality.unread + quality.read, quality.read);
+    assert_eq!(sentences, quality.rows - 2);
 
     // More money, and only the rest is read.
     let cast = Cast::new(&script());
     let outcome = cast.finish(&mut job, &files).await;
     assert_eq!(outcome.stats.failed_entries, 0);
     let quality = Quality::load(&job).unwrap().unwrap();
-    assert_eq!((quality.unread, quality.read), (0, quality.rows));
-    let asked: usize = cast
-        .asked()
-        .iter()
-        .flat_map(|user| lines_of(user))
-        .filter(|(id, ..)| id.is_some())
-        .count();
-    assert!(asked < quality.rows - read + 10, "{asked}");
+    assert_eq!((quality.unread, quality.read), (0, sentences));
+    let again = cast.asked().iter().flat_map(|user| asked(user)).count();
+    // And the one that had no usable translation is put right at last.
+    assert_eq!(again, sentences - read + 1);
 }
 
 async fn cast_calls_before_review(files: &[LaneFile], options: &JobOptions) -> usize {
@@ -1026,10 +1021,7 @@ async fn no_correction_makes_a_line_worse_by_the_checks() {
         // Asked again the model insists.
         script.again = HashMap::from([
             ((source, text), text),
-            (
-                (HAUL, "통나무를 집으로 나르고 쉬세요."),
-                "통나무 %s개를 집으로 나르고 쉬세요.",
-            ),
+            ((HAUL, HAULED), "통나무 %s개를 집으로 나르고 쉬세요."),
         ]);
         let root = tempfile::tempdir().unwrap();
         let mut job = new_job(root.path(), options());

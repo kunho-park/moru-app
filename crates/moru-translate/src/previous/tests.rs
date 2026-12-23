@@ -386,7 +386,7 @@ fn a_kept_name_binds_new_rows_and_is_not_settled_again() {
         .collect();
     assert_eq!(bound, [("Brass Casing", "황동 케이스")]);
     // Curation never sees the name again, so it cannot pick another one.
-    let mined = crate::terms::curate::mine(pending(&installed), &rules, || false).unwrap();
+    let mined = crate::terms::curate::mine("en_us", pending(&installed), &rules, || false).unwrap();
     assert!(
         mined
             .iter()

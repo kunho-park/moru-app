@@ -20,16 +20,28 @@ use indexmap::IndexMap;
 
 const ROOT: usize = 0;
 
-#[derive(Debug, Clone, Copy)]
+/// A surface that ends here: its words, and the marks around them, as in
+/// `Casing [LV]` and `★ Excalibur ★`. In a text a mark runs into whatever
+/// stands beside it, so only words are runs to match.
+#[derive(Debug)]
 struct Hit {
     id: usize,
     bytes: usize,
+    before: Box<str>,
+    after: Box<str>,
+}
+
+impl Hit {
+    /// Whether its marks stand around its words at `at` of `text`.
+    fn fits(&self, text: &str, at: usize) -> bool {
+        text[..at].ends_with(&*self.before) && text[at + self.bytes..].starts_with(&*self.after)
+    }
 }
 
 #[derive(Debug, Default)]
 struct State {
     failure: usize,
-    terminal: Option<Hit>,
+    terminal: Vec<Hit>,
     /// Nearest proper suffix with a terminal (ROOT means none).
     output: usize,
 }
@@ -39,7 +51,7 @@ pub struct LiteralMatcher {
     /// Token ID is twice the insertion index, one more for the syllable a
     /// word begins with. A surface of one run matches independently of any
     /// phrase that contains it.
-    tokens: IndexMap<Box<str>, Option<usize>>,
+    tokens: IndexMap<Box<str>, Vec<Hit>>,
     edges: HashMap<(usize, usize), usize>,
     states: Vec<State>,
 }
@@ -187,15 +199,31 @@ impl LiteralMatcher {
             if !poll.running() {
                 return None;
             }
+            let is_mark = |c| class(c) == Class::Gap;
+            let from = pattern.len() - pattern.trim_start_matches(is_mark).len();
+            let to = pattern.trim_end_matches(is_mark).len();
+            // A surface of nothing but marks is one run of them.
+            let (from, to) = if from < to {
+                (from, to)
+            } else {
+                (0, pattern.len())
+            };
+            let words = &pattern[from..to];
+            let hit = || Hit {
+                id,
+                bytes: words.len(),
+                before: pattern[..from].into(),
+                after: pattern[to..].into(),
+            };
             let mut state = ROOT;
             let mut depth = 0;
-            if !reverse_runs(pattern, &mut poll, |run, _| {
+            if !reverse_runs(words, &mut poll, |run, _| {
                 let index = matcher
                     .tokens
                     .get_index_of(run.text)
-                    .unwrap_or_else(|| matcher.tokens.insert_full(run.text.into(), None).0);
-                if run.class != Class::Gap && run.text.len() == pattern.len() {
-                    matcher.tokens[index] = Some(id);
+                    .unwrap_or_else(|| matcher.tokens.insert_full(run.text.into(), Vec::new()).0);
+                if run.class != Class::Gap && run.text.len() == words.len() {
+                    matcher.tokens[index].push(hit());
                     return true;
                 }
                 let token = run.token(index);
@@ -215,10 +243,7 @@ impl LiteralMatcher {
                 return None;
             }
             if state != ROOT {
-                matcher.states[state].terminal = Some(Hit {
-                    id,
-                    bytes: pattern.len(),
-                });
+                matcher.states[state].terminal.push(hit());
             }
         }
         for level in levels.into_iter().skip(1) {
@@ -228,7 +253,7 @@ impl LiteralMatcher {
                 }
                 let failure = matcher.advance(matcher.states[parent].failure, token, &mut poll)?;
                 matcher.states[child].failure = failure;
-                matcher.states[child].output = if matcher.states[failure].terminal.is_some() {
+                matcher.states[child].output = if !matcher.states[failure].terminal.is_empty() {
                     failure
                 } else {
                     matcher.states[failure].output
@@ -300,30 +325,36 @@ impl LiteralMatcher {
                 state = ROOT;
                 return true;
             };
-            if let Some(id) = single
-                && run.stands_alone()
-            {
-                hit(*id);
+            if run.stands_alone() {
+                let found = single.iter().filter(|found| found.fits(text, run.at));
+                found.for_each(|found| hit(found.id));
             }
             let token = run.token(index);
             let Some(next) = self.advance(state, token, poll) else {
                 return false;
             };
             state = next;
-            let mut output = if self.states[state].terminal.is_some() {
-                state
-            } else {
+            let mut output = if self.states[state].terminal.is_empty() {
                 self.states[state].output
+            } else {
+                state
             };
-            while let Some(found) = self.states[output].terminal {
+            while !self.states[output].terminal.is_empty() {
+                let found = self.states[output].terminal.iter();
+                let mut found = found.filter(|found| found.fits(text, run.at));
                 if !all {
-                    longest.push((run.at, found));
-                    break;
+                    // Of `Casing` and `Casing [LV]` the longer one.
+                    let marks = |found: &&Hit| found.before.len() + found.after.len();
+                    if let Some(found) = found.max_by_key(marks) {
+                        longest.push((run.at, found));
+                        break;
+                    }
+                } else {
+                    if !poll.running() {
+                        return false;
+                    }
+                    found.by_ref().for_each(|found| hit(found.id));
                 }
-                if !poll.running() {
-                    return false;
-                }
-                hit(found.id);
                 output = self.states[output].output;
             }
             true
@@ -359,7 +390,7 @@ mod tests {
         let mut hits = Vec::new();
         assert!(matcher.visit(text, |id| hits.push(id), || false));
         hits.sort_unstable();
-        assert_eq!(hits, [0, 2]);
+        assert_eq!(hits, [0, 2, 4]);
         hits.clear();
         assert!(matcher.visit_all(text, |id| hits.push(id), || false));
         hits.sort_unstable();
@@ -375,10 +406,28 @@ mod tests {
         assert!(matcher.visit(text, |id| hits.push(id), || false));
         hits.sort_unstable();
         // The `a` next to `한` is a word of its own; a combining mark or a
-        // joiner makes it another one. The first `ore+` lacks a boundary
-        // after the plus. The second matches and takes precedence over its
-        // internal `+`.
-        assert_eq!(hits, [0, 0, 1, 2, 3]);
+        // joiner makes it another one.
+        assert_eq!(hits, [0, 0, 1, 1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn a_name_with_a_mark_at_its_edge_is_found_with_it_and_only_with_it() {
+        let names = [
+            "backpack (large)",
+            "casing [lv]",
+            "casing",
+            "sword+",
+            "★ excalibur ★",
+            "[merchant]",
+        ];
+        for (at, name) in names.iter().enumerate() {
+            assert!(hits(&names, name).contains(&at), "{name}");
+            let line = format!("take the {name}, then go");
+            assert!(hits(&names, &line).contains(&at), "{line}");
+        }
+        assert_eq!(hits(&names, "a backpack (small) and a sword"), [0usize; 0]);
+        assert_eq!(hits(&names, "merchant of excalibur"), [0usize; 0]);
+        assert_eq!(hits(&names, "one casing"), [2]);
     }
 
     fn hits(names: &[&str], text: &str) -> Vec<usize> {

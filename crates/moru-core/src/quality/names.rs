@@ -76,11 +76,11 @@ fn sureness(source_locale: &str, text: &str, range: &Range<usize>, rule: &TermRu
     let found = &text[range.clone()];
     let whole = text.trim_matches(|c: char| !c.is_alphanumeric()).len() <= found.len();
     let game = rule.origin == TermOrigin::Vanilla;
+    let everyday =
+        || game && vanilla::game(source_locale).is_some_and(|game| game.is_everyday(&rule.source));
     if whole {
         // `Speed` alone is a setting as often as the effect.
-        let everyday =
-            game && vanilla::game(source_locale).is_some_and(|game| game.is_everyday(&rule.source));
-        return if everyday {
+        return if everyday() {
             Mention::Loose
         } else {
             Mention::Firm
@@ -89,7 +89,7 @@ fn sureness(source_locale: &str, text: &str, range: &Range<usize>, rule: &TermRu
     let words = found.split_whitespace().count();
     if !found.chars().any(|c| c.is_uppercase() || c.is_lowercase()) {
         // Without capitals only a longer word is hardly ever another one.
-        return if words >= 2 || found.chars().count() >= 3 {
+        return if (words >= 2 || found.chars().count() >= 3) && !everyday() {
             Mention::Firm
         } else {
             Mention::Loose

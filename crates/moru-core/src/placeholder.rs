@@ -119,8 +119,9 @@ static PATTERN_REGEXES: LazyLock<[Regex; 9]> = LazyLock::new(|| {
     let word = r"\w";
     let tag_name = format!(r"[A-Za-z][{word}:.\-]*");
     let xml_tags = [
-        // whitespace-free tags: <b>, </b>, <color=red>, <#FF0000>, <br/>
-        format!(r"<[^>{space}]+>"),
+        // whitespace-free tags: <b>, </b>, <color=red>, <#FF0000>, <br/>.
+        // A name begins in Latin letters: <未設定> is a word.
+        format!(r"<(?:[A-Za-z]|[^>{space}\p{{L}}])[^>{space}]*>"),
         // attribute tags — every attribute carries =value
         format!(
             r#"{tag_name}(?:[{space}]+{tag_name}[{space}]*=[{space}]*(?:"[^"]*"|'[^']*'|[^{space}>]+))+[{space}]*/?>"#

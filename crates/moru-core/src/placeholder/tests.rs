@@ -197,7 +197,14 @@ fn real_tags_still_protected() {
 /// `<unnamed>` is what an empty field shows.
 #[test]
 fn a_word_in_brackets_that_formats_nothing_is_text() {
-    for text in ["<unnamed>", " <none> ", "<무명>", "<이름 없음>"] {
+    for text in [
+        "<unnamed>",
+        " <none> ",
+        "<무명>",
+        "<이름 없음>",
+        "対象: <未設定>",
+        "Цель: <нет>",
+    ] {
         assert!(protect(text).placeholders.is_empty(), "{text}");
     }
     for text in ["<br>", "<red>", "<gold>Name", "<item:sword>", "</gold>"] {

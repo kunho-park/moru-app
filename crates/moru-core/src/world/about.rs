@@ -554,6 +554,18 @@ impl Teller<'_, '_> {
             Together::Storage => "Texts the map keeps in its data and shows later.".to_owned(),
             Together::File => {
                 let sort = match found.source.kind {
+                    Kind::PackMeta => {
+                        return "What the map's resource pack says of itself.".to_owned();
+                    }
+                    Kind::Ending => {
+                        return "What scrolls by after the End, line after line. %1$s is the \
+                                player's name."
+                            .to_owned();
+                    }
+                    Kind::Splashes => {
+                        return "Lines of which one stands across the title screen.".to_owned();
+                    }
+                    Kind::Credits => return "Headings of the credits.".to_owned(),
                     Kind::Structure => "Texts of the building",
                     Kind::Described(_) => "Descriptions in",
                     _ => "Texts in",

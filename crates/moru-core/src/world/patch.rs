@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use super::copy::{self, Copied};
 use super::plan::{holds, is_rows, place_key};
+use super::resources::Resources;
 use super::save::Save;
 use super::scan::{self, Scanned};
 use crate::archive::{is_safe_name, split_member};
@@ -247,19 +248,14 @@ type Place<'p> = (&'p str, Cow<'p, str>, String);
 struct Open {
     save: Save,
     scanned: Scanned,
-    languages: Vec<(String, Vec<u8>)>,
 }
 
 impl Open {
     fn new(save: Save) -> Result<Self> {
-        let (languages, textures) = super::resources(&save).map_err(|error| error.0)?;
+        let resources = Resources::of(&save).map_err(|error| error.0)?;
         let scanned =
-            scan::scan(&save, &textures, false, &Inventory).map_err(|error| error.to_string())?;
-        Ok(Open {
-            save,
-            scanned,
-            languages,
-        })
+            scan::scan(&save, resources, false, &Inventory).map_err(|error| error.to_string())?;
+        Ok(Open { save, scanned })
     }
 
     /// The patch as the files an export of this map would have, how many of
@@ -276,7 +272,8 @@ impl Open {
         // What the map's own resource pack or the game says in the other
         // language stays.
         let mut said: Vec<Entries> = vec![Entries::new(); files.len()];
-        for (path, bytes) in &self.languages {
+        let languages = &self.scanned.resources.languages;
+        for (path, bytes) in languages {
             let locale = lang_filename_locale(path).map(|at| &path[at]);
             if !locale.is_some_and(|locale| locale.eq_ignore_ascii_case(&patch.source)) {
                 continue;
@@ -286,7 +283,7 @@ impl Open {
                 continue;
             };
             let other = replace_locale_in_path(path, &patch.source, &patch.target, true);
-            let own = self.languages.iter().find(|(path, _)| *path == other);
+            let own = languages.iter().find(|(path, _)| *path == other);
             let own = own.and_then(|(path, bytes)| entries(path, bytes));
             let mut own = own.unwrap_or_default();
             let mut work = source.clone();
@@ -326,7 +323,7 @@ impl Open {
         // Words that have one translation keep it there.
         let mut left: Vec<(usize, usize)> = places.into_values().flatten().collect();
         left.sort_unstable();
-        if patch.fingerprint != self.scanned.fingerprint(&self.languages) {
+        if patch.fingerprint != self.scanned.fingerprint() {
             let kind = |file, key| holds(file, key).map(|row| discriminant(&row.class));
             let mut known: HashMap<_, Vec<usize>> = HashMap::new();
             for (index, row) in patch.rows.iter().enumerate() {
@@ -416,13 +413,13 @@ pub fn apply_zip(map: Arc<[u8]>, patch: &Patch, name: &str) -> Result<(Vec<u8>, 
 /// The fingerprint of the map at `source`, as [`super::MapInfo`] has it.
 pub fn fingerprint(source: &Path) -> Result<String> {
     let open = Open::new(Save::open(source)?)?;
-    Ok(open.scanned.fingerprint(&open.languages))
+    Ok(open.scanned.fingerprint())
 }
 
 /// The fingerprint of the map in the bytes of a zip.
 pub fn fingerprint_zip(map: Arc<[u8]>) -> Result<String> {
     let open = Open::new(Save::from_zip(map)?)?;
-    Ok(open.scanned.fingerprint(&open.languages))
+    Ok(open.scanned.fingerprint())
 }
 
 /// A mark of one text of a map, by what kind of text it is.
@@ -440,7 +437,8 @@ impl Scanned {
     /// What tells this map's text from any other's, whoever has played it:
     /// a digest of its functions, commands and signs and of its resource
     /// pack's languages. A map with nothing of that is known by all it says.
-    pub fn fingerprint(&self, languages: &[(String, Vec<u8>)]) -> String {
+    pub fn fingerprint(&self) -> String {
+        let languages = &self.resources.languages;
         let mut marks = self.marks.clone();
         marks.extend(languages.iter().map(|(_, bytes)| mark(b"lang", bytes)));
         if marks.is_empty() {

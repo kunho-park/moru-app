@@ -31,6 +31,8 @@ pub(super) enum Class {
     Text,
     /// The rest of a command's line, as chat prints it.
     Chat,
+    /// A line of a text file.
+    Line,
     /// Words a map puts into a text later, with quotes around them that they
     /// must not end.
     Kept,
@@ -809,6 +811,7 @@ pub(super) fn check(class: Class, source: &str, text: &str) -> Option<Refusal> {
         | Class::Chat
         | Class::Lore
         | Class::Kept
+        | Class::Line
             if text.contains('\n') && !source.contains('\n') =>
         {
             Some(Refusal::LineBreak)

@@ -15,6 +15,7 @@ use super::nbt::{LIST, Tag};
 use super::patch::mark;
 use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
 use super::plan::{Reason, prose};
+use super::resources::is_games;
 use super::scores::{Does, Score, is_account, on_a_list};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
@@ -31,6 +32,8 @@ pub(super) const DIRECT_COMPONENTS: i32 = 4298;
 pub(super) const NEW_COMMANDS: i32 = 1444;
 /// Java 1.20.5, whose heads can only have names of accounts.
 const CHECKED_PROFILES: i32 = 3837;
+/// What the game's ending calls the player.
+const PLAYER: &str = "PLAYERNAME";
 /// Deeper than any real item or entity nests.
 const MAX_DEPTH: usize = 96;
 /// As much of a button's words, and of a command, as tells which one it is.
@@ -52,6 +55,7 @@ pub(super) enum Lane {
     Descriptions,
     Level,
     Storage,
+    Resources,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2222,6 +2226,72 @@ impl<'a> Visitor<'a> {
         let result = self.component(node, Class::Text, true, Lane::Storage, "text");
         self.role = role;
         result
+    }
+
+    // --- files of the resource pack ------------------------------------------------
+
+    /// A line of a text file. The game puts the player's name where the
+    /// ending has `PLAYERNAME`.
+    pub fn file_line(&mut self, line: Text<'_>) {
+        let line = line.trim();
+        if is_games(line.text) {
+            return;
+        }
+        let mut parts = Vec::new();
+        for (index, text) in line.text.split(PLAYER).enumerate() {
+            parts.extend((index > 0).then_some(Part::Value));
+            parts.push(Part::plain(text));
+        }
+        let unit = Unit {
+            class: Class::Line,
+            lines: vec![parts],
+        };
+        let Some(answer) = self.unit(&unit, self.lane, "line", None, true) else {
+            return;
+        };
+        let new = &answer[0];
+        let mut out = String::with_capacity(line.text.len());
+        for place in 0..unit.lines[0].len() {
+            let part = new.order.get(place).copied().unwrap_or(place);
+            match (&unit.lines[0][part], &new.texts[part]) {
+                (Part::Value, _) => out.push_str(PLAYER),
+                (_, Some(text)) => out.push_str(text),
+                (part, None) => out.push_str(part.text().unwrap_or_default()),
+            }
+            let added = new.added.iter().filter(|(at, _)| *at == place);
+            out.extend(added.map(|(_, words)| words.as_str()));
+        }
+        let range = line.at..line.at + line.text.len();
+        self.edits.put(range, out, line.map);
+    }
+
+    /// What a map's credits say of those they name. The names stay.
+    pub fn credits<N: Located>(&mut self, node: N) -> Parse<()> {
+        match node.kind() {
+            Kind::List => self.nested(|visitor| {
+                let mut index = 0;
+                node.items(&mut |item| {
+                    index += 1;
+                    visitor.within(&format!("{index}"), |visitor| visitor.credits(item))
+                })
+            }),
+            Kind::Object => {
+                let [section] = node.fields(["section"])?;
+                if id_of(&section)?.is_some_and(|section| is_games(&section)) {
+                    return Ok(());
+                }
+                self.nested(|visitor| {
+                    node.members(&mut |key, value| match key {
+                        "section" | "discipline" | "title" => visitor.within(key, |visitor| {
+                            visitor.string(value, Class::Line, visitor.lane, "line")
+                        }),
+                        "disciplines" | "titles" => visitor.credits(value),
+                        _ => Ok(()),
+                    })
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     // --- data pack files ----------------------------------------------------------

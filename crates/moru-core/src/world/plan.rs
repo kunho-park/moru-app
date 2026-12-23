@@ -169,6 +169,7 @@ fn lane_path(lane: Lane, area: &str) -> String {
         Lane::Books => return format!("{ROWS_ROOT}books"),
         Lane::Level => return format!("{ROWS_ROOT}level"),
         Lane::Storage => return format!("{ROWS_ROOT}storage"),
+        Lane::Resources => return format!("{ROWS_ROOT}resources"),
         Lane::Signs => "signs",
         Lane::Displays => "displays",
         Lane::Commands => "commands",
@@ -198,6 +199,7 @@ pub(super) fn source_kind(site: &Site) -> &'static str {
         (_, Lane::Descriptions) => "descriptions",
         (_, Lane::Level) => "level",
         (_, Lane::Storage) => "storage",
+        (_, Lane::Resources) => "resources",
         _ => "command_blocks",
     }
 }
@@ -1162,6 +1164,7 @@ pub(super) fn holds(path: &str, key: &str) -> Option<Holds> {
         (_, "say" | "me" | "tell" | "teammsg" | "tm") => Class::Chat,
         (_, "words") => Class::Kept,
         (_, "typed") => Class::Typed,
+        (_, "line") => Class::Line,
         _ => Class::Text,
     };
     Some(Holds {

@@ -3,6 +3,7 @@
 mod files;
 mod patch;
 mod pieces;
+mod resources;
 mod sample;
 mod scenes;
 mod scores;
@@ -390,6 +391,7 @@ fn every_source_of_a_1_20_map_becomes_a_row() {
             ("level#level.name", "§lOld Castle"),
             ("level#bossbar.castle_siege.name", "The Siege"),
             ("storage#castle.lines.first.text", "The storm is near"),
+            ("resources#pack.description", "Castle"),
             (
                 "resources.zip!/assets/quest/lang/en_us.json#quest.done",
                 "Quest complete"

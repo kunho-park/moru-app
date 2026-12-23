@@ -203,8 +203,9 @@ modpack's:
   displays
 - what commands show or name (`tellraw`, `title`, `bossbar`, `scoreboard`, `team`, `say`, `give`, `summon`, `setblock`, `data`,
   `dialog` …) in command blocks, command block minecarts and functions
-- the map's data packs, the language files in its `resources.zip`, its name, scoreboard and the names on the sidebar, boss bars
-  and command storage
+- the map's data packs, its name, scoreboard and the names on the sidebar, boss bars and command storage
+- its `resources.zip`: the language files, the text after the End, the credits, splashes and the description. A font of the map's
+  own that lacks the letters of the translation gets the game's plain ones behind its own
 
 A sentence in several colours is one line in review, with a mark where each piece begins (`Find the <2>Golden Key`). A
 translation too long for its sign or page goes back to the model to be shortened. A name that commands look for, as in

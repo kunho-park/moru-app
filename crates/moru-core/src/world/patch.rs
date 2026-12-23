@@ -257,7 +257,8 @@ impl Patch {
             left.retain(|&(file, at)| {
                 let (path, texts) = files[file];
                 let same = texts.get_index(at).and_then(|(key, text)| {
-                    let own = kind(path, key).and_then(|kind| known.get(&(Some(kind), digest(text))));
+                    let own =
+                        kind(path, key).and_then(|kind| known.get(&(Some(kind), digest(text))));
                     own.or_else(|| known.get(&(None, digest(text))))
                 });
                 let Some([first, others @ ..]) = same.map(Vec::as_slice) else {

@@ -16,6 +16,7 @@ use super::{
     Reason, Recipient, Sender, TermLog, TermMessage, read_messages,
 };
 use crate::brief::Brief;
+use crate::finish::ReviewDepth;
 use crate::job::{JobDir, JobOptions, JobRecord, JobState, LedgerCall};
 use crate::lane::{LaneEvent, LaneFile, Stage, TransportPolicy};
 use crate::model::{Reply, ScriptedModel};
@@ -358,6 +359,44 @@ async fn a_chunk_nobody_can_read_an_answer_to_is_skipped_after_two_retries() {
     .unwrap();
     assert!(curated.entries.is_empty());
     assert_eq!(model.requests().len(), 3);
+}
+
+/// The quick preset does without a second look, and one that nobody can read
+/// an answer to leaves the names as they are.
+#[tokio::test]
+async fn names_stay_without_a_second_look() {
+    let named = json!({"1": "폭풍 해머", "2": null, "3": "공허의 등불"}).to_string();
+    let unread = || "I cannot tell.".to_owned();
+    for (review, answers) in [
+        (ReviewDepth::Flagged, vec![named.clone()]),
+        (
+            ReviewDepth::Full,
+            vec![named.clone(), unread(), unread(), unread()],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job(dir.path());
+        job.record.options.review = review;
+        let calls = answers.len();
+        let (model, _) = curator(answers);
+        let files = [file()];
+        let control = crate::JobControl::new();
+        let run = CurateRun {
+            files: &files,
+            scenes: &[],
+            brief: None,
+            model: model.as_ref(),
+            control: &control,
+            events: &|_| {},
+            store: None,
+            transport: TransportPolicy::default(),
+        };
+        let base = RunGlossary::new(pair(), Vec::new());
+        let curated = curate_job(&mut job, &base, run).await.unwrap().unwrap();
+        let targets = curated.entries.iter().map(LedgerEntry::target);
+        assert_eq!(targets.collect::<Vec<_>>(), ["폭풍 해머", "공허의 등불"]);
+        assert_eq!(model.requests().len(), calls);
+    }
 }
 
 #[test]

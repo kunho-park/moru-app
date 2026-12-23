@@ -1,1 +1,255 @@
+use std::fs::File;
 
+use super::super::fixtures::{
+    ModelServer, Refusal, Site, Told, go_on, now, open_told, run, unpriced, write_pack,
+};
+use super::super::order::Order;
+use super::*;
+
+const MODEL: &str = "ollama/fixture";
+const DOWN: Refusal = Refusal {
+    status: 503,
+    body: r#"{"error":"down"}"#,
+};
+const LIMITED: Refusal = Refusal {
+    status: 429,
+    body: r#"{"error":"limit"}"#,
+};
+const OPTIONS: &str = "version:3955\nresourcePacks:[\"vanilla\"]\nlang:en_us\n";
+
+/// A translation that just finished, of a pack that has been played, with
+/// moru.gg there. Nothing that follows it was done yet.
+struct Finished {
+    root: tempfile::TempDir,
+    pack: PathBuf,
+    server: ModelServer,
+    site: Site,
+    told: Told,
+    wb: Workbench,
+    id: String,
+}
+
+impl Finished {
+    async fn new() -> Self {
+        Self::with(Order::default()).await
+    }
+
+    async fn with(order: Order) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().canonicalize().unwrap().join("pack");
+        write_pack(&pack);
+        fs::write(
+            pack.join("manifest.json"),
+            r#"{"manifestType":"minecraftModpack","name":"Trail","version":"1.2","minecraft":{"version":"1.20.1"}}"#,
+        )
+        .unwrap();
+        fs::write(pack.join("options.txt"), OPTIONS).unwrap();
+        fs::create_dir_all(pack.join("logs")).unwrap();
+        fs::write(pack.join("logs/latest.log"), "[main/INFO]: Stopping!\n").unwrap();
+        let (server, site) = (ModelServer::start().await, Site::start().await);
+        let told = Told::default();
+        let wb = open_told(root.path(), &server, MODEL, told.clone(), Some(&site)).await;
+        let id = run(&wb, order).await.id;
+        Self {
+            root,
+            pack,
+            server,
+            site,
+            told,
+            wb,
+            id,
+        }
+    }
+
+    /// The app is closed and opened again.
+    async fn restart(&mut self) {
+        let (root, told) = (self.root.path(), self.told.clone());
+        self.wb = open_told(root, &self.server, MODEL, told, Some(&self.site)).await;
+    }
+
+    /// `(state, hold)` of putting it into the game and of sharing it.
+    fn stand(&self) -> [(&'static str, Option<Hold>); 2] {
+        let after = now(&self.wb, &self.id).after.unwrap();
+        [after.place, after.share].map(|step| (step.state, step.hold))
+    }
+
+    fn quests(&self) -> String {
+        fs::read_to_string(self.pack.join("config/ftbquests/quests/chapters/one.snbt")).unwrap()
+    }
+
+    fn told(&self) -> usize {
+        lock(&self.told).len()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_goes_into_the_game_once_that_is_closed_and_to_the_site_at_once() {
+    let done = Finished::new().await;
+    let playing = File::open(done.pack.join("logs/latest.log")).unwrap();
+    let start = now_ms();
+    done.wb.finish_due(start).await;
+    assert_eq!(
+        done.stand(),
+        [("waiting", Some(Hold::Game)), ("done", None)]
+    );
+    assert_eq!(done.site.registered().len(), 1);
+    assert_eq!(done.site.registered()[0]["modpack_name"], "Trail");
+    assert!(!done.quests().contains("번역"));
+    assert_eq!(done.told(), 1);
+
+    done.wb.finish_due(start + LOOK.as_millis() as u64).await;
+    assert_eq!(done.stand()[0], ("waiting", Some(Hold::Game)));
+    drop(playing);
+    done.wb.finish_due(start + 2 * LOOK.as_millis() as u64).await;
+    assert_eq!(done.stand(), [("done", None), ("done", None)]);
+    assert!(done.quests().contains("번역 Punch a tree"));
+    let options = fs::read_to_string(done.pack.join("options.txt")).unwrap();
+    assert!(options.contains("lang:ko_kr"), "{options}");
+    // Told once, not again when the rest came after.
+    assert_eq!(done.told(), 1);
+    assert_eq!(done.site.registered().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_person_takes_out_of_the_game_stays_out() {
+    let mut done = Finished::new().await;
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand()[0], ("done", None));
+    let undone = done.wb.undo_apply(done.id.clone(), false).await.unwrap();
+    assert!(matches!(undone, UndoOutcome::Undone { kept: 0 }));
+    assert_eq!(done.stand()[0], ("off", None));
+    assert_eq!(
+        fs::read_to_string(done.pack.join("options.txt")).unwrap(),
+        OPTIONS
+    );
+    done.restart().await;
+    done.wb.finish_due(now_ms() + 60 * MINUTE_MS).await;
+    assert_eq!(done.stand()[0], ("off", None));
+    assert!(!done.quests().contains("번역"));
+    // Asked for by hand it goes in again.
+    let job = done
+        .wb
+        .take_step(done.id.clone(), FinishStep::Place, false)
+        .await
+        .unwrap();
+    assert!(job.applied);
+    assert!(done.quests().contains("번역 Punch a tree"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_that_is_down_or_full_is_tried_again_also_after_a_restart() {
+    let mut done = Finished::new().await;
+    let start = now_ms();
+    done.site.refuses(Some(DOWN));
+    done.wb.finish_due(start).await;
+    assert_eq!(done.stand()[1], ("waiting", Some(Hold::Network)));
+    assert_eq!(done.told(), 1);
+    // It refuses for a while more, for another reason.
+    done.site.refuses(Some(LIMITED));
+    done.wb.finish_due(start + MINUTE_MS).await;
+    assert_eq!(done.stand()[1], ("waiting", Some(Hold::Site)));
+
+    done.site.refuses(None);
+    done.restart().await;
+    done.wb.finish_due(start + 2 * MINUTE_MS).await;
+    assert!(done.site.registered().is_empty(), "too early");
+    done.wb.finish_due(start + 40 * MINUTE_MS).await;
+    assert_eq!(done.stand()[1], ("done", None));
+    assert_eq!(done.site.registered().len(), 1);
+    assert_eq!(done.told(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_translation_the_site_took_down_is_not_sent_again() {
+    let done = Finished::new().await;
+    done.site.refuses(Some(Refusal {
+        status: 403,
+        body: r#"{"error":"taken down"}"#,
+    }));
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand()[1], ("failed", None));
+    done.site.refuses(None);
+    done.wb.finish_due(now_ms() + 48 * 60 * MINUTE_MS).await;
+    assert!(done.site.registered().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_away_keeps_it_waiting() {
+    let done = Finished::new().await;
+    let away = done.pack.with_extension("away");
+    fs::rename(&done.pack, &away).unwrap();
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand()[0], ("waiting", Some(Hold::Folder)));
+    fs::rename(&away, &done.pack).unwrap();
+    done.wb.finish_due(now_ms() + 60 * MINUTE_MS).await;
+    assert_eq!(done.stand(), [("done", None), ("done", None)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_translation_takes_the_place_of_the_one_in_the_game() {
+    let done = Finished::new().await;
+    done.wb.finish_due(now_ms()).await;
+    let newer = run(&done.wb, unpriced()).await;
+    assert_ne!(newer.id, done.id);
+    done.wb.finish_due(now_ms()).await;
+    assert!(now(&done.wb, &newer.id).applied);
+    assert!(!now(&done.wb, &done.id).applied);
+    assert_eq!(done.stand()[0], ("off", None));
+    // What the game had before the first one comes back.
+    let undone = done.wb.undo_apply(newer.id, false).await.unwrap();
+    assert!(matches!(undone, UndoOutcome::Undone { kept: 0 }));
+    assert!(!done.quests().contains("번역"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_job_that_translated_more_since_is_delivered_again() {
+    let without = |mods: &[&str]| Scope {
+        mods: mods.iter().map(|id| (*id).to_owned()).collect(),
+        ..Scope::default()
+    };
+    let done = Finished::with(Order {
+        scope: Some(without(&["create"])),
+        ..Order::default()
+    })
+    .await;
+    done.wb.finish_due(now_ms()).await;
+    let translated = || {
+        let packs = fs::read_dir(done.pack.join("resourcepacks")).unwrap();
+        packs
+            .map(|pack| fs::read(pack.unwrap().path()).unwrap())
+            .any(|bytes| {
+                let zip = moru_core::archive::Archive::from_bytes(bytes).unwrap();
+                zip.names().iter().any(|name| name.contains("assets/create/"))
+            })
+    };
+    assert!(!translated());
+    let applied = |job: &Job| (job.applied, job.publication.as_ref().unwrap().changed);
+    assert_eq!(applied(&now(&done.wb, &done.id)), (true, false));
+
+    go_on(
+        &done.wb,
+        &done.id,
+        Order {
+            scope: Some(without(&[])),
+            ..Order::default()
+        },
+    )
+    .await;
+    done.wb.finish_due(now_ms()).await;
+    assert_eq!(done.stand(), [("done", None), ("done", None)]);
+    assert!(translated());
+    assert_eq!(applied(&now(&done.wb, &done.id)), (true, false));
+    assert_eq!(done.site.registered().len(), 2);
+
+    // Leaving something out again changes what it delivers, without a run.
+    let less = done
+        .wb
+        .set_job_scope(done.id.clone(), without(&["create"]))
+        .await
+        .unwrap();
+    assert_eq!(less.state, JobState::Completed);
+    assert_eq!(applied(&less), (true, true));
+    let state = done.wb.apply_state(done.id.clone()).await.unwrap();
+    let state = serde_json::to_value(state).unwrap();
+    assert_eq!(state["applied"]["behind"], true);
+}

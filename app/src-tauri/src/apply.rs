@@ -34,8 +34,8 @@ use moru_translate::{JobDir, JobState};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::FinishStep;
 use crate::jobs::lock::JobLock;
+use crate::jobs::{FinishStep, moved_on, stamp};
 use crate::locations::identity::GAME_DIRS;
 use crate::locations::{DirectoryGrant, Instance, Notes};
 use crate::{Workbench, blocking, detail, safe_id};
@@ -118,7 +118,7 @@ pub struct Applied {
     /// Files it made, and files it replaced.
     created: usize,
     replaced: usize,
-    /// Reviewed rows changed after it.
+    /// The job's translation changed after it.
     behind: bool,
     /// Where the world datapack went, when the translation has one.
     datapack: Option<Datapack>,
@@ -175,7 +175,11 @@ struct Written {
 #[derive(Debug, Serialize, Deserialize)]
 struct Receipt {
     applied_ms: u64,
-    /// The review revision the files show.
+    /// What the job held then ([`crate::jobs::stamp`]); none when 2.0
+    /// applied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+    /// All that 2.0 compares.
     revision: u64,
     resource_pack: Option<String>,
     options: Option<options::Edit>,
@@ -355,7 +359,10 @@ impl Workbench {
             revert(&root, &Store::of(job), &previous)?;
             forget(job, &notes)?;
         }
-        let revision = Review::new(job).revision().map_err(detail)?;
+        let held = (
+            stamp(job)?,
+            Review::new(job).revision().map_err(detail)?,
+        );
         let stage = tempfile::Builder::new()
             .prefix(".apply-")
             .tempdir_in(&job.dir)
@@ -403,7 +410,7 @@ impl Workbench {
             return Ok(outcome);
         }
         let store = Store::fresh(job).map_err(detail)?;
-        let mut receipt = plan.backup(&store, revision)?;
+        let mut receipt = plan.backup(&store, held)?;
         let written = serde_json::to_vec(&receipt).map_err(detail)?;
         store.write_receipt(&written).map_err(detail)?;
         let mut note = AppliedNote {
@@ -634,9 +641,14 @@ fn summary(job: &JobDir, receipt: &Receipt) -> Applied {
         created: files().filter(|file| file.before.is_none()).count(),
         replaced: files().filter(|file| file.before.is_some()).count(),
         datapack: receipt.datapack.clone(),
-        behind: Review::new(job)
-            .revision()
-            .is_ok_and(|now| now != receipt.revision),
+        // Unreadable review history surfaces where it is used.
+        behind: moved_on(
+            job,
+            receipt.stamp.as_deref(),
+            Some(receipt.revision),
+            &Store::of(job).0.join(RECEIPT),
+        )
+        .unwrap_or(false),
     }
 }
 
@@ -1039,9 +1051,14 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// Copy every file about to be replaced into the store; the receipt. A
-    /// file that can't be read is not replaced.
-    fn backup(&mut self, store: &Store, revision: u64) -> Result<Receipt, String> {
+    /// Copy every file about to be replaced into the store; the receipt, with
+    /// the job's stamp and review revision. A file that can't be read is not
+    /// replaced.
+    fn backup(
+        &mut self,
+        store: &Store,
+        (stamp, revision): (Option<String>, u64),
+    ) -> Result<Receipt, String> {
         let mut files = Vec::with_capacity(self.steps.len());
         for step in std::mem::take(&mut self.steps) {
             let kept = match step.keep {
@@ -1074,6 +1091,7 @@ impl<'a> Plan<'a> {
         }
         Ok(Receipt {
             applied_ms: now_ms(),
+            stamp,
             revision,
             resource_pack: self.resource_pack.clone(),
             options: self.options.clone(),

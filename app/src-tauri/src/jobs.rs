@@ -40,6 +40,7 @@ mod previous;
 mod quotes;
 mod removal;
 mod scope;
+mod stamp;
 
 pub use after::FinishStep;
 pub(crate) use after::{AfterView, Finishing};
@@ -56,6 +57,7 @@ pub use removal::JobDeletion;
 pub(crate) use removal::sweep_deleted;
 pub use scope::{JobScope, ScopePreview};
 pub(crate) use scope::{LeftView, Scanned};
+pub(crate) use stamp::{moved_on, stamp};
 
 #[derive(Serialize)]
 pub struct ScanSummary {

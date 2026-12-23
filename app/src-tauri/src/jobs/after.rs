@@ -374,13 +374,28 @@ impl Workbench {
         Ok(())
     }
 
-    /// How what follows the translation stands. A job finished by an app that
-    /// did none of it by itself says what was done by hand.
+    /// What became of a job; for one finished by an app that did none of this
+    /// by itself, what was done by hand.
+    fn after(&self, job: &JobDir) -> After {
+        let by_hand = |done: bool| Step {
+            state: if done { StepState::Done } else { StepState::Off },
+            ..Step::default()
+        };
+        After::load(&job.dir).unwrap_or_else(|| After {
+            files: by_hand(self.auto_folder(job).is_some()),
+            place: by_hand(self.has_apply(job)),
+            share: by_hand(matches!(self.receipt(job), Ok(Some(_)))),
+            told: true,
+            ..After::default()
+        })
+    }
+
+    /// How what follows a finished translation stands.
     pub(crate) fn after_view(&self, job: &JobDir) -> Option<AfterView> {
         if job.record.state != JobState::Completed {
             return None;
         }
-        let after = After::load(&job.dir).unwrap_or_default();
+        let after = self.after(job);
         let doing = lock(&self.0.finishing.doing);
         let view = |step: &Step, kind| step.view(doing.contains(&(job.record.id.clone(), kind)));
         Some(AfterView {
@@ -407,7 +422,7 @@ impl Workbench {
             if job.record.state != JobState::Completed {
                 return Err("Only a finished translation can be put to use.".into());
             }
-            let mut after = After::load(&job.dir).unwrap_or_default();
+            let mut after = this.after(&job);
             *after.step(step) = Step::when(true);
             after.told = true;
             this.keep_after(&job, &after)

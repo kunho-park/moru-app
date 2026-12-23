@@ -4,6 +4,7 @@ use std::sync::{Arc, mpsc};
 
 use moru_llm::auth::secret::MemoryBackend;
 use moru_translate::JobRecord;
+use moru_translate::review::Review;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -385,6 +386,7 @@ async fn a_receipt_counts_only_for_its_own_site_and_is_never_uploaded_again() {
     let facts = PublicationFacts {
         excluded_source_files: Some(16),
         withheld_rows: Some(3),
+        stamp: None,
         review_revision: Some(0),
         anonymous: Some(true),
         mods: Some(ModShareOutcome {

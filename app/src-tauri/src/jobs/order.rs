@@ -302,3 +302,6 @@ pub(crate) fn over_usd(job: &JobDir) -> Option<f64> {
         .then(|| Approved::load(&job.dir)?.over_usd)
         .flatten()
 }
+
+#[cfg(test)]
+mod tests;

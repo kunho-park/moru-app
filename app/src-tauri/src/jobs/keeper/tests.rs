@@ -42,7 +42,7 @@ impl Paused {
         let server = ModelServer::start().await;
         server.answers(Answer::Refuse(refusal));
         let told = Told::default();
-        let wb = open_told(root.path(), &server, PAID, told.clone()).await;
+        let wb = open_told(root.path(), &server, PAID, told.clone(), None).await;
         let job = run(&wb, unpriced()).await;
         assert_eq!(job.state, JobState::Paused);
         Self {

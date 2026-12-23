@@ -16,6 +16,7 @@ use moru_translate::review::Review;
 use moru_translate::{JobDir, job::CHECKPOINT_FILE};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::jobs::{moved_on, stamp};
 use crate::{
     Environment, ExportResult, Job, Selection, ToolPickKind, Workbench, blocking, detail,
     launchers::DirectoryIdentity, lock, write_json,
@@ -367,7 +368,11 @@ struct AutoExportReceipt {
     /// Each file's name, which follows the pack; none in 0.1.5 receipts.
     #[serde(default)]
     names: Option<BTreeMap<ExportKind, String>>,
-    /// The review revision the files reflect; older receipts have none.
+    /// What the job held then ([`crate::jobs::stamp`]); none in the receipts
+    /// of 2.0 and older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+    /// All that 2.0 compares.
     #[serde(default)]
     revision: Option<u64>,
 }
@@ -376,8 +381,16 @@ struct AutoExportReceipt {
 struct ManualExport {
     #[serde(flatten)]
     grant: DirectoryGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
     #[serde(default)]
     revision: Option<u64>,
+}
+
+impl AutoExportReceipt {
+    fn moved_on(&self, job: &JobDir, notes: &Notes) -> Result<bool, String> {
+        moved_on(job, self.stamp.as_deref(), self.revision, &notes.path("auto"))
+    }
 }
 
 fn auto_mask(files: &[(ExportKind, PathBuf)]) -> Result<u8, String> {
@@ -585,6 +598,7 @@ impl Workbench {
         let notes = Notes::new(self, job)?;
         // The caller holds the job lease, so no review change lands in between.
         let revision = Some(Review::new(job).revision().map_err(detail)?);
+        let stamp = stamp(job)?;
         if let Some((mask, names)) = auto {
             notes.put(
                 "auto",
@@ -592,6 +606,7 @@ impl Workbench {
                     grant,
                     present: Some(mask),
                     names: Some(names),
+                    stamp,
                     revision,
                 },
             )?;
@@ -600,6 +615,7 @@ impl Workbench {
                 "manual",
                 ManualExport {
                     grant: grant.clone(),
+                    stamp,
                     revision,
                 },
             )?;
@@ -647,12 +663,12 @@ impl Workbench {
     ) -> Result<DirectoryGrant, String> {
         let grant = DirectoryGrant::capture(folder)?;
         self.check_export(job, &grant, true)?;
-        let revision = Some(Review::new(job).revision().map_err(detail)?);
         Notes::new(self, job)?.put(
             "manual",
             ManualExport {
                 grant: grant.clone(),
-                revision,
+                stamp: stamp(job)?,
+                revision: Some(Review::new(job).revision().map_err(detail)?),
             },
         )?;
         Ok(grant)
@@ -662,11 +678,16 @@ impl Workbench {
     fn export_for(&self, job: &JobDir, notes: &Notes) -> Result<(DirectoryGrant, bool), String> {
         let manual = notes.get::<ManualExport>("manual")?;
         let auto = notes.get::<AutoExportReceipt>("auto")?;
-        // The fresher export wins and the folder the user picked wins a tie;
-        // receipts from before revisions were recorded predate any review.
+        // The folder the person picked, unless only the app's own is still
+        // what the job holds.
         let (grant, manual) = match (manual, auto) {
             (Some(picked), Some(auto))
-                if auto.revision.unwrap_or(0) > picked.revision.unwrap_or(0) =>
+                if moved_on(
+                    job,
+                    picked.stamp.as_deref(),
+                    picked.revision,
+                    &notes.path("manual"),
+                )? && !auto.moved_on(job, notes)? =>
             {
                 (auto.grant, false)
             }
@@ -678,7 +699,7 @@ impl Workbench {
         Ok((grant, !manual))
     }
 
-    /// Rebuild the automatic export when reviewed rows changed after it, or
+    /// Rebuild the automatic export when the translation changed after it, or
     /// once when it predates player names (0.1.5: fixed names, the lock
     /// inside its ZIPs), and return the new one; `None` when there is none or
     /// it is current. The new folder appears whole and takes the old one's
@@ -686,13 +707,11 @@ impl Workbench {
     /// the receipt follows and a leftover old folder is removed. A failure
     /// keeps the old export and its receipt.
     pub(crate) fn refresh_auto_export(&self, job: &JobDir) -> Result<Option<ExportResult>, String> {
-        let Some(previous) = Notes::new(self, job)?.get::<AutoExportReceipt>("auto")? else {
+        let notes = Notes::new(self, job)?;
+        let Some(previous) = notes.get::<AutoExportReceipt>("auto")? else {
             return Ok(None);
         };
-        // A receipt from before revisions were recorded predates any review.
-        if previous.names.is_some()
-            && previous.revision.unwrap_or(0) == Review::new(job).revision().map_err(detail)?
-        {
+        if previous.names.is_some() && !previous.moved_on(job, &notes)? {
             return Ok(None);
         }
         let fresh = self.export_into(job, &job.dir.join("exports"))?;

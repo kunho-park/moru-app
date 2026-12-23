@@ -97,8 +97,83 @@ impl ModelServer {
     }
 }
 
-async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
-    let mut request = BufReader::new(&mut stream);
+/// moru.gg as an upload meets it. It keeps what was registered.
+pub(crate) struct Site {
+    pub(crate) origin: Url,
+    state: Arc<SiteState>,
+}
+
+#[derive(Default)]
+struct SiteState {
+    /// What it answers everything with.
+    refusal: Mutex<Option<Refusal>>,
+    registered: Mutex<Vec<Value>>,
+}
+
+impl Site {
+    pub(crate) async fn start() -> Self {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin = Url::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let state = Arc::new(SiteState::default());
+        let (shared, home) = (state.clone(), origin.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = socket.accept().await {
+                tokio::spawn(serve_site(stream, shared.clone(), home.clone()));
+            }
+        });
+        Self { origin, state }
+    }
+
+    pub(crate) fn refuses(&self, refusal: Option<Refusal>) {
+        *lock(&self.state.refusal) = refusal;
+    }
+
+    /// What was registered so far, in order.
+    pub(crate) fn registered(&self) -> Vec<Value> {
+        lock(&self.state.registered).clone()
+    }
+}
+
+async fn serve_site(mut stream: TcpStream, state: Arc<SiteState>, origin: Url) -> Option<()> {
+    let (first, body) = read_request(&mut stream).await?;
+    let refusal = lock(&state.refusal).clone();
+    if let Some(Refusal { status, body }) = refusal {
+        return respond(&mut stream, status, "application/json", body).await;
+    }
+    let path = first.split(' ').nth(1)?.split('?').next()?;
+    let (status, reply) = match (first.split(' ').next()?, path) {
+        ("POST", "/api/upload-url") => {
+            let asked: Value = serde_json::from_slice(&body).ok()?;
+            let uploads: Vec<Value> = asked["files"]
+                .as_array()?
+                .iter()
+                .map(|file| {
+                    let kind = file["kind"].as_str().unwrap_or_default();
+                    let name = if kind == "moru_lock" {
+                        "moru.lock".to_owned()
+                    } else {
+                        format!("{kind}.zip")
+                    };
+                    let key = format!("translations/11111111-1111-4111-8111-111111111111/{name}");
+                    json!({"kind": kind, "url": format!("{origin}files/{key}"), "object_key": key})
+                })
+                .collect();
+            (200, json!({ "uploads": uploads }))
+        }
+        ("PUT", path) if path.starts_with("/files/") => (200, Value::Null),
+        ("POST", "/api/translations") => {
+            lock(&state.registered).push(serde_json::from_slice(&body).ok()?);
+            let url = format!("{origin}ko/pack/fixture-pack");
+            (201, json!({"pack_id": "fixture-pack", "url": url}))
+        }
+        _ => (404, json!({"error": "Not found"})),
+    };
+    respond(&mut stream, status, "application/json", &reply.to_string()).await
+}
+
+/// A request's first line and its body.
+async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut request = BufReader::new(stream);
     let mut first = String::new();
     request.read_line(&mut first).await.ok()?;
     let mut length = 0;
@@ -115,6 +190,11 @@ async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     }
     let mut body = vec![0; length];
     request.read_exact(&mut body).await.ok()?;
+    Some((first, body))
+}
+
+async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
+    let (first, body) = read_request(&mut stream).await?;
     let ollama = first.starts_with("POST /api/chat ");
     if !ollama && !first.starts_with("POST /v1/chat/completions ") {
         return respond(&mut stream, 404, "application/json", "{}").await;
@@ -285,15 +365,17 @@ pub(crate) type Told = Arc<Mutex<Vec<(String, String)>>>;
 /// The workbench on `root`'s data, `pack` chosen and `model` translating.
 /// Nothing it does asks a native question.
 pub(crate) async fn open(root: &Path, server: &ModelServer, model: &str) -> Workbench {
-    open_told(root, server, model, Told::default()).await
+    open_told(root, server, model, Told::default(), None).await
 }
 
-/// [`open`], with what a person who looks elsewhere is told in `told`.
+/// [`open`], with what a person who looks elsewhere is told in `told`, and
+/// moru.gg at `site`.
 pub(crate) async fn open_told(
     root: &Path,
     server: &ModelServer,
     model: &str,
     told: Told,
+    site: Option<&Site>,
 ) -> Workbench {
     let pack = root.canonicalize().unwrap().join("pack");
     let wb = Workbench::new(
@@ -301,7 +383,7 @@ pub(crate) async fn open_told(
         Environment::Portable {
             fixture: pack.clone(),
             model_origin: Some(server.origin.clone()),
-            web_origin: None,
+            web_origin: site.map(|site| site.origin.clone()),
         },
         Arc::new(FixtureShell { folder: pack, told }),
     )

@@ -781,7 +781,7 @@ fn a_world_datapack_goes_into_each_world_and_undo_takes_it_out() {
             || path.starts_with("saves/Beta/datapacks/moru-translation/")
     }));
     let store = Store::fresh(&job).unwrap();
-    let receipt = plan.backup(&store, 0).unwrap();
+    let receipt = plan.backup(&store, (None, 0)).unwrap();
     plan.install().unwrap();
     assert_eq!(
         fs::read(

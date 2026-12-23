@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use moru_core::jar::HardcodedMod;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use moru_runtime::{JobPublication, ModShare, ModShareOutcome, PublishError};
-use moru_translate::review::{Review, Withheld};
+use moru_translate::review::Withheld;
 use moru_translate::{JobDir, JobState};
 use moru_web_client::{
     AppReport, CancellationToken, DesktopLogin, DesktopToken, PackMetadata, ReportKind, WebClient,
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::jobs::{FinishStep, check_source};
+use crate::jobs::{FinishStep, check_source, moved_on, stamp};
 use crate::locations::identity::pack_identity;
 use crate::locations::label;
 use crate::prompts::Lang;
@@ -174,10 +174,10 @@ pub struct Publication {
     pub(crate) pack_id: String,
     #[serde(flatten)]
     facts: PublicationFacts,
-    /// Reviewed rows changed after this publication. Computed when the
+    /// The translation changed after this publication. Computed when the
     /// receipt is read; a saved receipt never claims it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    changed: bool,
+    pub(crate) changed: bool,
     /// Mod packs of this publication are still uploading. Computed when the
     /// receipt is read; a saved receipt never claims it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -189,7 +189,7 @@ pub struct Publication {
 }
 
 /// What this app knew when it published. None of it is sent to the site.
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct PublicationFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     excluded_source_files: Option<usize>,
@@ -197,8 +197,11 @@ pub(crate) struct PublicationFacts {
     /// publication then required every row to be finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withheld_rows: Option<usize>,
-    /// The review revision the published files reflect. Without one, a
-    /// receipt cannot tell whether reviewed rows changed since.
+    /// What the job held then ([`crate::jobs::stamp`]); none in the receipts
+    /// of 2.0 and older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
+    /// All that 2.0 compares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_revision: Option<u64>,
     /// The site lets only the same kind of uploader revise a pack: the
@@ -211,8 +214,9 @@ pub(crate) struct PublicationFacts {
 }
 
 impl PublicationFacts {
-    pub(crate) fn of(outcome: &JobPublication, web: &WebClient) -> Self {
+    pub(crate) fn of(outcome: &JobPublication, web: &WebClient, stamp: Option<String>) -> Self {
         Self {
+            stamp,
             excluded_source_files: Some(outcome.excluded_source_files),
             withheld_rows: Some(outcome.withheld.count()),
             review_revision: Some(outcome.review_revision),
@@ -713,6 +717,7 @@ impl Workbench {
         let _originals = self.lend_originals(job)?;
         blocking(move || check_source(&path)).await?;
         let (share, lease) = share.unzip();
+        let held = stamp(job)?;
         let mut outcome = moru_runtime::publish_job(job, metadata, web, cancel, share).await?;
         // Nothing to upload: the first receipt already says what happened.
         if let Some(done) = outcome
@@ -723,7 +728,7 @@ impl Workbench {
             outcome.mods = Some(done);
             outcome.pending_mods = None;
         }
-        let facts = PublicationFacts::of(&outcome, web);
+        let facts = PublicationFacts::of(&outcome, web, held);
         let publication =
             self.validate_receipt(outcome.receipt.pack_id, &outcome.receipt.url, facts)?;
         let this = self.clone();
@@ -763,7 +768,8 @@ impl Workbench {
     }
 
     pub(crate) fn receipt(&self, job: &JobDir) -> Result<Option<Publication>, String> {
-        let found: Option<Publication> = read_json(&job.dir.join("publication.json"))?;
+        let saved = job.dir.join("publication.json");
+        let found: Option<Publication> = read_json(&saved)?;
         let Some(receipt) = found else {
             return Ok(None);
         };
@@ -775,14 +781,12 @@ impl Workbench {
         if !self.is_site_url(&url) {
             return Ok(None);
         }
-        let facts = receipt.facts;
-        let mut publication = self.validate_receipt(receipt.pack_id, &receipt.url, facts)?;
+        let mut publication =
+            self.validate_receipt(receipt.pack_id, &receipt.url, receipt.facts)?;
+        let facts = &publication.facts;
         // Unreadable review history surfaces where it is used, not in the list.
-        publication.changed = facts.review_revision.is_some_and(|published| {
-            Review::new(job)
-                .revision()
-                .is_ok_and(|current| current != published)
-        });
+        publication.changed =
+            moved_on(job, facts.stamp.as_deref(), facts.review_revision, &saved).unwrap_or(false);
         publication.sharing = self.0.mod_shares.running(&job.record.id);
         Ok(Some(publication))
     }

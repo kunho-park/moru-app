@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
+  import { copy as baseCopy } from './copy';
   import type { Flow } from './flow';
-  import { flowCopy, fmt, problemText } from './flowCopy';
+  import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
   import { price, usd } from './flowFigures';
   import { donePrimaryAction, formatOfferPrice } from './flowView';
   import type { Locale } from './ipc';
@@ -26,6 +27,7 @@
   } = $props();
 
   let t = $derived(flowCopy(locale));
+  let base = $derived(baseCopy(locale));
   let rev = $derived(reviewCopy(locale));
   let done = $derived(flow.done);
   let num = $derived(new Intl.NumberFormat(locale));
@@ -37,6 +39,21 @@
     const p = done.job.pack;
     return [p.version, loaderLabel(p.loader, p.minecraft), p.minecraft ? `MC ${p.minecraft}` : null].filter(Boolean).join(' · ');
   });
+
+  // Only show figures that have a real value — never a dash placeholder.
+  let statCells = $derived.by(() => {
+    const q = done?.quality;
+    if (!q) return [];
+    const items: { key: string; label: string; value: string; tone?: 'ok' | 'warn' }[] = [];
+    if (q.lines > 0) items.push({ key: 'lines', label: t.statLines, value: num.format(q.lines) });
+    if (q.reviewed > 0) items.push({ key: 'reviewed', label: t.statReviewed, value: num.format(q.reviewed), tone: 'ok' });
+    if (q.corrected > 0) items.push({ key: 'corrected', label: t.statCorrected, value: num.format(q.corrected) });
+    if (q.left > 0) items.push({ key: 'left', label: t.statLeft, value: num.format(q.left), tone: 'warn' });
+    else if (q.terms != null && q.terms > 0) items.push({ key: 'terms', label: t.statTerms, value: num.format(q.terms) });
+    return items;
+  });
+
+  let previewSamples = $derived(done?.samples?.slice(0, 3) ?? []);
 
   function reasonLabel(reason: string): string {
     if (Object.hasOwn(rev, reason)) return rev[reason as keyof typeof rev];
@@ -71,24 +88,25 @@
 {#if done && action}
   <main class="stage-wrap is-centered">
     <div class="split-stage stage-enter">
-      <!-- Left column: pack identity, outcome headline, placement facts, single sage CTA, utility links -->
+      <!-- Left column: single pack tile with integrated status mark, headline, placement fact, primary CTA -->
       <section class="split-left">
         <div class="pack-anchor">
-          <PackAvatar name={done.job.pack.name} icon={done.job.pack.icon} map={done.job.pack.map} size="lg" />
+          <div class="avatar-status-wrap">
+            <PackAvatar name={done.job.pack.name} icon={done.job.pack.icon} map={done.job.pack.map} size="lg" />
+            <span class={['avatar-badge', `is-${action.emblemTone}`]} aria-hidden="true">
+              {#if action.emblemTone === 'warn'}
+                <TriangleAlert size={13} strokeWidth={2.2} />
+              {:else if action.emblemTone === 'info'}
+                <Info size={13} strokeWidth={2.2} />
+              {:else}
+                <Check size={13} strokeWidth={2.6} />
+              {/if}
+            </span>
+          </div>
           <div class="pack-anchor-text">
             <span class="pack-anchor-name name-original" title={done.job.pack.name}>{done.job.pack.name}</span>
             {#if packMeta}<span class="fact-line">{packMeta}</span>{/if}
           </div>
-        </div>
-
-        <div class={['emblem-box', `is-${action.emblemTone}`]}>
-          {#if action.emblemTone === 'warn'}
-            <TriangleAlert size={26} strokeWidth={1.7} aria-hidden="true" />
-          {:else if action.emblemTone === 'info'}
-            <Info size={26} strokeWidth={1.7} aria-hidden="true" />
-          {:else}
-            <Check size={26} strokeWidth={2.2} aria-hidden="true" />
-          {/if}
         </div>
 
         <h1 class="hero-title">{action.headline}</h1>
@@ -111,6 +129,8 @@
           {#if done.applied.manualDatapack}
             <p class="fact-line">{t.placeManualDatapack}</p>
           {/if}
+        {:else if done.place.state === 'doing'}
+          <p class="fact-line" role="status"><LoaderCircle size={15} class="spin" aria-hidden="true" />{t.workPlaceTitle}</p>
         {:else if done.place.state === 'waiting'}
           <p class="sub-copy">{done.place.hold === 'game_unsure' ? t.placeWaitUnsure : t.placeWaitGame}</p>
         {:else if done.place.state === 'failed' && done.place.problem}
@@ -186,7 +206,7 @@
         </div>
       </section>
 
-      <!-- Right column: Quality Receipt, 2.0 full-review card, left-over lines, moru.gg share / inline rename -->
+      <!-- Right column: non-empty quality receipt, real translated preview lines, moru.gg share -->
       <section class="split-right">
         {#if done.unreviewed}
           <div class="plate plate-pad v20-card">
@@ -204,29 +224,39 @@
               </p>
             {/if}
           </div>
-        {:else if done.quality}
-          <div class="stat-grid">
-            <div class="stat-cell">
-              <span class="stat-label">{t.statLines}</span>
-              <span class="stat-num">{num.format(done.quality.lines)}</span>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">{t.statReviewed}</span>
-              <span class="stat-num is-ok">{num.format(done.quality.reviewed)}</span>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">{t.statCorrected}</span>
-              <span class="stat-num">{num.format(done.quality.corrected)}</span>
-            </div>
-            <div class="stat-cell">
-              <span class="stat-label">{done.quality.left > 0 ? t.statLeft : t.statTerms}</span>
-              <span class={['stat-num', done.quality.left > 0 ? 'is-warn' : '']}>
-                {done.quality.left > 0
-                  ? num.format(done.quality.left)
-                  : done.quality.terms != null ? num.format(done.quality.terms) : '—'}
-              </span>
-            </div>
+        {:else if statCells.length > 0}
+          <div class={['stat-grid', statCells.length === 3 ? 'cols-3' : statCells.length === 1 ? 'cols-1' : '']}>
+            {#each statCells as cell (cell.key)}
+              <div class="stat-cell">
+                <span class="stat-label">{cell.label}</span>
+                <span class={['stat-num', cell.tone === 'ok' ? 'is-ok' : cell.tone === 'warn' ? 'is-warn' : '']}>{cell.value}</span>
+              </div>
+            {/each}
           </div>
+        {/if}
+
+        <!-- Real result lines from this job -->
+        {#if !done.unreviewed && previewSamples.length > 0}
+          <section class="plate result-preview" aria-label={t.donePreviewTitle}>
+            <div class="preview-head">
+              <span class="eyebrow-xs">{t.donePreviewTitle}</span>
+            </div>
+            <div class="preview-list">
+              {#each previewSamples as item (item.file + item.key)}
+                <div class="preview-row">
+                  <div class="preview-meta">
+                    <span class="pill">{kindLabel(item.kind, base)}</span>
+                    <span class="truncate subtle" title={item.file}>{laneName(item.file, locale)}</span>
+                  </div>
+                  <div class="preview-src">{item.source}</div>
+                  <div class="preview-dst">
+                    <span class="preview-arrow" aria-hidden="true">→</span>
+                    <span>{item.text}</span>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </section>
         {/if}
 
         {#if done.left.length > 0}
@@ -260,6 +290,13 @@
               <button type="button" class="btn btn-sm btn-ghost" onclick={() => void flow.openSite()}>
                 <ExternalLink size={14} aria-hidden="true" />{t.shareOpenSite}
               </button>
+            </div>
+          </div>
+        {:else if done.share.state === 'doing'}
+          <div class="share-plate" role="status">
+            <div class="share-url">
+              <LoaderCircle size={16} class="spin" aria-hidden="true" />
+              <span class="fact-line">{t.workShareTitle}</span>
             </div>
           </div>
         {:else if done.share.state === 'waiting' && done.share.hold === 'name'}
@@ -316,7 +353,22 @@
 {/if}
 
 <style>
-  .pack-anchor { display: flex; align-items: center; gap: 14px; min-width: 0; }
+  .pack-anchor { display: flex; align-items: center; gap: 16px; min-width: 0; }
+  .avatar-status-wrap { position: relative; flex: none; }
+  .avatar-badge {
+    position: absolute;
+    right: -5px;
+    bottom: -5px;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-full);
+    border: 2px solid var(--bg);
+    display: grid;
+    place-items: center;
+  }
+  .avatar-badge.is-sage { background: var(--sage); color: var(--on-sage); }
+  .avatar-badge.is-warn { background: var(--warn); color: var(--bg-deep); }
+  .avatar-badge.is-info { background: var(--info); color: var(--bg-deep); }
   .pack-anchor-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-copy { margin: 0; font-size: var(--fs-base); color: var(--fg-2); line-height: var(--leading-body); }
@@ -326,6 +378,20 @@
   .v20-card { display: flex; flex-direction: column; gap: 10px; }
   .left-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .left-item strong { font-size: var(--fs-sm); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .stat-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .stat-grid.cols-1 { grid-template-columns: minmax(0, 1fr); }
+
+  .result-preview { overflow: hidden; display: flex; flex-direction: column; }
+  .preview-head { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); background: var(--bg-deep); }
+  .eyebrow-xs { font-size: var(--fs-xs); font-weight: 650; color: var(--fg-muted); }
+  .preview-list { display: flex; flex-direction: column; }
+  .preview-row { padding: 11px 16px; display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line-soft); }
+  .preview-row:first-child { border-top: none; }
+  .preview-meta { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); }
+  .preview-src { font-family: var(--font-en); font-size: var(--fs-xs); color: var(--fg-muted); overflow-wrap: anywhere; }
+  .preview-dst { display: flex; align-items: baseline; gap: 6px; font-size: var(--fs-sm); font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+  .preview-arrow { color: var(--ok); font-weight: 700; flex: none; }
 
   .share-plate {
     display: flex;
@@ -349,4 +415,8 @@
   .rename-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .rename-row .text-input { flex: 1 1 200px; }
   .spent-foot { justify-content: flex-end; }
+
+  @media (max-height: 620px) {
+    .preview-list .preview-row:nth-child(n+3) { display: none; }
+  }
 </style>

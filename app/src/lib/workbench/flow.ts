@@ -1,6 +1,6 @@
 import type { Range } from './flowFigures';
 import type {
-  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, RowId, Scope, ScopeUnit,
+  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, PrepPhase, Preset, PreviousPreview, RowId, Scope, ScopeUnit,
   SignInCause, SpeechLevel, TermStyle, TextKind,
 } from './ipc';
 
@@ -191,6 +191,14 @@ export type LiveLine =
   | { kind: 'fix'; id: number; file: string; key: string; source: string; before: string | null; text: string;
       category: FixCategory; reason: string | null };
 export type FixCategory = 'format' | 'terminology' | 'style' | 'translation';
+/** What the lead model learned about the pack before translating. */
+export type PackBrief = { about: string; voices: { who: string; how: string }[]; rules: string[] };
+/** One name or term being settled while the run works. */
+export type LiveTerm = { id: number; source: string; target: string | null; rows: number };
+/** One source line currently being read or translated in an active batch. */
+export type ReadingSample = { stage: StageId; file: string; key: string; source: string };
+/** One finished translation line shown on the done screen as a preview. */
+export type ResultSample = { file: string; key: string; kind: TextKind; source: string; text: string; corrected?: boolean };
 export type Crew = { terms: number; translate: number; review: number; redo: number };
 /** What only the person can put right, and the one thing that does. */
 export type NeedView = {
@@ -220,6 +228,12 @@ export type WorkView = {
   /** The newest first. */
   live: LiveLine[];
   fixes: number;
+  /** Optional stage-specific facts as the engine emits them. */
+  brief?: PackBrief | null;
+  terms?: LiveTerm[];
+  reading?: ReadingSample[];
+  phase?: PrepPhase | null;
+  finishing?: { place: FollowUp; share: FollowUp & { url: string | null }; copy: { directory: string; path: string; zip: boolean } | null } | null;
   cost: Cost & { spentUsd: number };
   /** The model that took over, by what it does. */
   switched: Partial<Record<'translate' | 'terms' | 'review', string>>;
@@ -270,6 +284,8 @@ export type DoneView = {
   } | null;
   /** What stays in the source language, by file, and why. `first`: the row review opens at. */
   left: { file: string; lines: number; reason: string; first: RowId }[];
+  /** A few real translated lines from this job, chosen for variety. */
+  samples?: ResultSample[];
   /** Translated by 2.0, or without a full review: a reviewer can still read all of it. */
   unreviewed: boolean;
   /** What reviewing it all, or translating what is left again, comes to. */

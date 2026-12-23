@@ -134,7 +134,27 @@ const work: WorkView = {
     { path: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', done: 12, total: 88 },
     { path: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', done: 1844, total: 2510 },
   ],
-  live, fixes: 48, cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
+  live, fixes: 48,
+  brief: {
+    about: '잿빛 항구와 고대 대장간을 배경으로 잃어버린 유물을 되찾는 다크 판타지 RPG 모드팩',
+    voices: [
+      { who: 'Mira', how: '짧고 단호한 말투 · 반말' },
+      { who: 'Guidebook', how: '차분한 안내 · 해요체' },
+    ],
+    rules: ['챕터 제목은 명사형'],
+  },
+  terms: [
+    { id: 1, source: 'Ember Core', target: '잔불 코어', rows: 14 },
+    { id: 2, source: 'Pale King', target: '창백한 왕', rows: 9 },
+    { id: 3, source: 'Watcher Claymore', target: '감시자의 클레이모어', rows: 4 },
+    { id: 4, source: 'Arcane Table', target: '비전 탁자', rows: 11 },
+  ],
+  reading: [
+    { stage: 'brief', file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quests[0].subtitle', source: 'Mira waits under the broken crane before the tide comes in.' },
+    { stage: 'brief', file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.watcher', source: 'Watcher Claymore' },
+    { stage: 'brief', file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', source: 'Glyphs can be combined on an Arcane Table to compose spells.' },
+  ],
+  cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
   rest: null, others: [], problem: null,
 };
 const idle = { crew: { terms: 0, translate: 0, review: 0, redo: 0 }, linesPerMinute: null, files: [] } as const;
@@ -155,7 +175,16 @@ const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', h
 const done: DoneView = {
   job: finished, place: followed(), share: { ...followed(), url: site.url, anonymous: true },
   applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null,
-  quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], unreviewed: false, reviewCost: null,
+  quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [],
+  samples: [
+    { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', kind: 'quests',
+      source: 'Bring the Ember Core to the forge to awaken the ancient blade.', text: '잔불 코어를 대장간으로 가져와 고대 검을 깨우세요.', corrected: true },
+    { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.watcher', kind: 'language',
+      source: 'Watcher Claymore', text: '감시자의 클레이모어' },
+    { file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', kind: 'books',
+      source: 'Glyphs can be combined on an Arcane Table to compose new spells.', text: '비전 탁자에서 문양을 조합해 새로운 주문을 만들 수 있어요.' },
+  ],
+  unreviewed: false, reviewCost: null,
   retry: { cost: null, running: null, fixed: null, problem: null }, play: 'start', spentUsd: 0.27, payer: key, problem: null,
 };
 const leftOver = {
@@ -257,7 +286,12 @@ export const flowSamples = {
   '3-no-ai': started({ offers: [], blocked: 'no_ai' }),
   '3-behind': started({ behind: card() }),
 
-  '4-starting': working({ ...idle, files: [], starting: true, stages: stages(0), at: 'brief', live: [], fixes: 0, job: card({ progress: null, lines: null, minutesLeft: null }) }),
+  '4-starting': working({ ...idle, files: [], starting: true, stages: stages(0), at: 'brief', live: [], fixes: 0, terms: [], job: card({ progress: null, lines: null, minutesLeft: null }) }),
+  '4-terms': working({
+    ...idle, files: [], starting: false,
+    stages: stages(1).map((s) => s.id === 'terms' ? { ...s, done: 214, total: 428 } : s),
+    at: 'terms', crew: { terms: 2, translate: 0, review: 0, redo: 0 }, live: [], fixes: 0, job: card({ progress: 0.08, lines: null, minutesLeft: [8, 12] }),
+  }),
   '4-working': working({}),
   '4-wait-slow': working({ slowed: { until: now + 45_000, atOnce: 2 }, crew: { terms: 0, translate: 2, review: 0, redo: 0 } }),
   '4-queued': working({ ...idle, files: [], live: [], fixes: 0, stages: stages(0), at: null, job: card({ status: 'queued', progress: null, lines: null, minutesLeft: null }) }),
@@ -275,7 +309,11 @@ export const flowSamples = {
   '4-paused': working({ ...idle, files: [], job: card({ status: 'paused', minutesLeft: null }) }),
   '4-paused-limit': working({ ...idle, files: [], pausedBy: 'limit', goesOn: false, job: card({ status: 'paused', minutesLeft: null }) }),
   '4-stopped': working({ ...idle, files: [], others, job: card({ status: 'stopped', minutesLeft: null }) }),
-  '4-finishing': working({ ...idle, files: [], stages: stages(5), at: 'place', job: card({ status: 'finishing', progress: 0.97, minutesLeft: [1, 1], lines: { done: 14431, total: 14431 } }) }),
+  '4-finishing': working({
+    ...idle, files: [], stages: stages(5), at: 'place',
+    finishing: { place: followed({ state: 'doing' }), share: { ...followed({ state: 'waiting' }), url: null }, copy: null },
+    job: card({ status: 'finishing', progress: 0.97, minutesLeft: [1, 1], lines: { done: 14431, total: 14431 } }),
+  }),
 
   '5-done': ended({}),
   '5-done-running': ended({ place: followed({ state: 'waiting', hold: 'game' }), applied: null, job: { ...finished, applied: false } }),
@@ -286,6 +324,10 @@ export const flowSamples = {
     copy: { directory: `${ruins.path} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
+    samples: [
+      { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', kind: 'world', source: 'North Gate — Enter at your own risk', text: '북쪽 성문 — 위험을 감수하고 들어가세요' },
+      { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', kind: 'world', source: 'The ancient seal trembles as the gate opens.', text: '성문이 열리자 고대 봉인이 떨려요.' },
+    ],
   }),
   '5-done-partial': ended({ ...leftOver, job: { ...finished, left: 42 } }),
   '5-done-retrying': ended({ ...leftOver, retry: { ...leftOver.retry, running: { done: 12, total: 42 } } }),

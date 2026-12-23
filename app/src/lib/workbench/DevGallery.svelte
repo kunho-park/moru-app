@@ -102,7 +102,7 @@
       id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', source_digest: 'd12' },
       source_text: 'Bring the Ember Core to %s to awaken the Pale Blade.',
       translated_text: '잉걸불 핵을 가져와 창백한 검을 깨우세요.',
-      status: 'failed', errors: ['placeholder:missing:%s'], revision: 1, reviewed: false, changed: false,
+      status: 'failed', errors: ['placeholder {{ARG}} dropped (1x); it must appear exactly as in the source'], revision: 1, reviewed: false, changed: false,
     },
     {
       id: { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.13.desc', source_digest: 'd13' },
@@ -113,8 +113,8 @@
     {
       id: { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.simplyblades.watcher_claymore', source_digest: 'd14' },
       source_text: 'Watcher Claymore',
-      translated_text: '감시자의 클레이모어',
-      status: 'warning', errors: ['length:long'], revision: 2, reviewed: false, changed: true,
+      translated_text: 'Watcher Claymore',
+      status: 'warning', errors: ["Left untranslated: 'Watcher Claymore'"], revision: 2, reviewed: false, changed: true,
     },
     {
       id: { file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', source_digest: 'd15' },
@@ -127,7 +127,7 @@
       source_text: `Forged Relic Blade #${idx + 1}`,
       translated_text: `벼려낸 유물 검 #${idx + 1}`,
       status: idx % 17 === 0 ? 'warning' : 'passed',
-      errors: idx % 17 === 0 ? ['length:long'] : [],
+      errors: idx % 17 === 0 ? ["Translated another way elsewhere: '유물 검'"] : [],
       revision: 1,
       reviewed: idx % 17 !== 0,
       changed: false,
@@ -145,7 +145,7 @@
       id: { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.1', source_digest: 'm2' },
       source_text: '<2>Elder Guard: Bring <click:1>[Key]</click:1> to %1$s.',
       translated_text: '<2>장로 경비병: <click:1>[열쇠]</click:1>를 %1$s에게 가져오세요.',
-      status: 'warning', errors: ['map_length'], revision: 1, reviewed: false, changed: false,
+      status: 'warning', errors: ['text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it'], revision: 1, reviewed: false, changed: false,
     },
     {
       id: { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', source_digest: 'm3' },

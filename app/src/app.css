@@ -497,6 +497,7 @@ input[type='checkbox'], input[type='radio'], progress {
   gap: 3px;
   text-align: end;
   flex: none;
+  min-width: 8.5ch;
   font-variant-numeric: tabular-nums;
 }
 .choice-price {
@@ -845,7 +846,7 @@ button.kv-row:hover { background: var(--surface-2); }
 .ok-text { color: var(--ok); }
 .stack { display: grid; align-content: start; gap: 12px; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.record-card { padding: 16px; border: 1px solid var(--line-soft); border-radius: var(--radius-stage); background: var(--surface); }
+.record-card { padding: 20px; border: 1px solid var(--line-soft); border-radius: var(--radius-stage); background: var(--surface); }
 .factline { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--fg-muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .factline strong { color: var(--fg); font-weight: 600; }
 
@@ -946,8 +947,21 @@ button.kv-row:hover { background: var(--surface-2); }
   .hero-percent { font-size: 2.6rem; }
 }
 
-@media (max-width: 780px) {
-  .split-stage { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+@media (max-width: 840px), (max-height: 600px) {
+  .stage-wrap { padding: 14px 20px 18px; }
+  .split-stage { gap: 18px; }
+  .split-left { gap: 12px; }
+  .split-right { gap: 10px; }
+  .hero-title { font-size: 1.75rem; }
+  .hero-title-sm { font-size: 1.55rem; }
+  .hero-percent { font-size: 2.3rem; }
+  .choice-card { min-height: 64px; padding: 12px 15px; }
+  .switch-row { min-height: 46px; padding: 8px 14px; }
+  .stat-cell { padding: 12px 14px; }
+}
+
+@media (max-width: 740px) {
+  .split-stage { grid-template-columns: minmax(0, 1fr); gap: 20px; }
 }
 
 @media (max-width: 720px) {
@@ -967,6 +981,11 @@ button.kv-row:hover { background: var(--surface-2); }
   :root { --stage-max: 72rem; }
 }
 
+@media (min-width: 1800px) {
+  :root { --stage-max: 76rem; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .stage-enter, .scrim, .drawer, .toast { animation: none !important; }
+  .stage-enter, .scrim, .drawer, .toast, .line-arrive, .stage-check, .spin { animation: none !important; }
+  .progress-fill, .btn, .choice-card, .switch-btn::before, .switch-btn::after { transition: none !important; }
 }

@@ -131,10 +131,10 @@
             <span class="kv-val mono">moru {wb.version || __APP_VERSION__}</span>
           </div>
           <div class="kv-row">
-            <span class="kv-key">{wb.text.reopenSetup}</span>
+            <span class="kv-key">{f.setInitialSetup}</span>
             <button type="button" class="btn btn-sm btn-secondary" disabled={!!wb.live || wb.attaching || wb.scanning}
               onclick={() => onOpenSetup ? onOpenSetup() : wb.reopenSetup()}>
-              {wb.text.reopenSetup}
+              {f.setReopen}
             </button>
           </div>
         </div>
@@ -279,7 +279,7 @@
   .settings-main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
   .section-stack { display: flex; flex-direction: column; gap: 16px; }
   .sub-section { display: flex; flex-direction: column; gap: 12px; }
-  .about-card { padding: 6px 16px; }
+  .about-card { padding: 8px 20px; }
   .kv-list { display: flex; flex-direction: column; }
   .kv-list > .kv-row { padding-inline: 0; border-top: 1px solid var(--line-soft); }
   .kv-list > .kv-row:first-child { border-top: none; }

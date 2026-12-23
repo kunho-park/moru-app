@@ -86,6 +86,18 @@ const words = {
   mapSelector: ['@p 같은 선택자가 바뀜', 'A selector such as @p changed', '@p などのセレクターが変わった', '@p 等选择器有变化'],
   mapSameName: ['명령어가 구분하는 다른 이름과 같은 번역', 'Same as another name that commands tell apart', 'コマンドが区別する別の名前と同じ翻訳', '与命令需要区分的另一名称相同'],
   mapUnwritable: ['이 자리에 쓸 수 없는 글', 'Can’t be written there', 'ここには書けない文', '无法写入此处的文本'],
+  // Quality flaws from moru-core/src/quality.rs and validator.rs.
+  flawUneven: ['다른 곳과 표기 다름', 'Translated differently elsewhere', '他と表記が異なる', '与其他处译法不同'],
+  flawUntranslated: ['원문 그대로 남음', 'Still in source language', '原文のまま', '保留原文未译'],
+  flawScript: ['다른 언어 글자 섞임', 'Other script mixed in', '別言語の文字が混在', '混入其他语言文字'],
+  flawValue: ['숫자 · 값 빠짐 또는 바뀜', 'Number or value changed', '数値・値が欠落または変化', '数字或数值缺失或变化'],
+  flawShort: ['원문보다 너무 짧음', 'Much shorter than source', '原文より短すぎる', '比原文过短'],
+  flawLong: ['원문보다 너무 김', 'Much longer than source', '原文より長すぎる', '比原文过长'],
+  flawRepeated: ['같은 말 반복', 'Repeated text', '同じ表現が重複', '内容重复'],
+  flawRegister: ['한 줄 안에서 말투 섞임', 'Mixed tone in one line', '一文内で口調が混在', '同句语气混杂'],
+  flawGrammar: ['조사 어색함', 'Awkward particle', '助詞が不自然', '助词不当'],
+  unreadableFormat: ['게임이 읽지 못하는 서식', 'Unreadable format code', 'ゲームが読めない書式', '游戏无法识别的格式'],
+  extraKey: ['원문에 없는 키', 'Extra key not in source', '原文にないキー', '原文中不存在的键'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 export type ReviewCopy = Record<keyof typeof words, string>;
 const columns: Record<Locale, number> = {ko: 0, en: 1, ja: 2, 'zh-CN': 3};

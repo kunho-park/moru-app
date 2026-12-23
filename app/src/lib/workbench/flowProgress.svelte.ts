@@ -1,9 +1,10 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { progressOf, type Crew, type LiveLine, type StageId, type StageView } from './flow';
+import { progressOf, type Crew, type LiveLine, type LiveTerm, type ReadingSample, type StageId, type StageView } from './flow';
 import type { Range } from './flowFigures';
-import type { JobEvent } from './ipc';
+import type { JobEvent, PrepPhase } from './ipc';
 
 const linesKept = 60;
+const termsKept = 24;
 const parts: StageId[] = ['brief', 'terms', 'translate', 'review', 'redo', 'place', 'share'];
 type Batch = Extract<JobEvent, { event: 'batch_started' }>['stage'];
 /** The part of a job a batch belongs to. */
@@ -28,6 +29,9 @@ export class JobProgress {
   files = new SvelteMap<string, { done: number; total: number }>();
   live = $state.raw<LiveLine[]>([]);
   fixes = $state(0);
+  terms = $state.raw<LiveTerm[]>([]);
+  reading = $state.raw<ReadingSample[]>([]);
+  phase = $state<PrepPhase | null>(null);
   usd = $state(0);
   atOnce = $state<number | null>(null);
   slowed = $state.raw<{ until: number | null; atOnce: number } | null>(null);
@@ -37,6 +41,7 @@ export class JobProgress {
   linesPerMinute = $state<number | null>(null);
   minutesLeft = $state.raw<Range | null>(null);
   #lines = 0;
+  #termSeq = 0;
   #from: { time: number; progress: number } | null = null;
   #linesFrom: { time: number; done: number } | null = null;
 
@@ -70,6 +75,8 @@ export class JobProgress {
       case 'job':
         this.open.clear();
         this.files.clear();
+        this.reading = [];
+        this.phase = null;
         this.starting = true;
         this.usd = 0;
         this.slowed = null;
@@ -78,6 +85,9 @@ export class JobProgress {
         this.linesPerMinute = null;
         this.minutesLeft = null;
         return;
+      case 'preparing':
+        this.phase = message.phase;
+        return;
       case 'stage':
         this.counts = { ...this.counts, [message.stage]: { done: message.done, total: message.total } };
         this.#reach(message.stage);
@@ -85,7 +95,16 @@ export class JobProgress {
       case 'batch_started': {
         const part = partOf(message.stage);
         this.starting = false;
+        this.phase = null;
         this.open.set(message.request_id, { part, file: message.file });
+        if (message.samples.length > 0) {
+          this.reading = message.samples.slice(0, 4).map((sample) => ({
+            stage: part,
+            file: message.file,
+            key: sample.key,
+            source: sample.source,
+          }));
+        }
         this.#reach(part);
         this.#from ??= { time: now, progress: this.progress ?? 0 };
         break;
@@ -100,6 +119,17 @@ export class JobProgress {
         this.#show({ kind: 'fix', id: ++this.#lines, file: message.file, key: message.key, source: message.source,
           before: message.before, text: message.after, category: message.category, reason: message.reason });
         break;
+      case 'term_message': {
+        const msg = message.message;
+        const source = msg.term.trim();
+        if (source) {
+          const target = msg.decided ?? null;
+          const lower = source.toLocaleLowerCase();
+          const entry: LiveTerm = { id: msg.id || ++this.#termSeq, source, target, rows: msg.rows };
+          this.terms = [entry, ...this.terms.filter((item) => item.source.toLocaleLowerCase() !== lower)].slice(0, termsKept);
+        }
+        return;
+      }
       case 'usage': this.usd = message.usage.cost; return;
       case 'throttled':
         this.slowed = message.until_ms === null && this.atOnce !== null && message.at_once >= this.atOnce

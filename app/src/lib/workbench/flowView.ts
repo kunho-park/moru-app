@@ -1,7 +1,7 @@
-import { progressOf, type ChatRun, type ConnectView, type Cost, type DoneView, type Offer, type PackRow, type StartView, type WorkView } from './flow';
+import { progressOf, type ChatRun, type ConnectView, type Cost, type DoneView, type Offer, type PackRow, type ResultSample, type StartView, type WorkView } from './flow';
 import { duration, price, usd } from './flowFigures';
 import { aiDisplayName, fixLabel, fmt, needCopy, withInstrument, type FlowCopy } from './flowCopy';
-import type { AiConnection, Locale } from './ipc';
+import type { AiConnection, Locale, ReviewRow, TextKind } from './ipc';
 import { launcherName } from './launcherCopy';
 import { providerName } from './providers';
 
@@ -329,4 +329,75 @@ export function formatRelativeTime(ms: number, now: number, t: FlowCopy): string
 export function formatCountdown(targetMs: number, now: number, locale: Locale): string {
   const mins = Math.max(1, Math.round((targetMs - now) / 60_000));
   return duration([mins, mins], locale);
+}
+
+export function inferTextKind(file: string): TextKind {
+  if (file.startsWith('level.dat!/') || file.startsWith('world/')) return 'world';
+  if (/quest|ftbquests/i.test(file)) return 'quests';
+  if (/patchouli|book|guide/i.test(file)) return 'books';
+  if (/kubejs|script/i.test(file)) return 'scripts';
+  if (/fancymenu|menu/i.test(file)) return 'menus';
+  if (/advancement|data\//i.test(file)) return 'data';
+  return 'language';
+}
+
+const stripFormatting = (text: string) =>
+  text.replace(/(?:§|&)[0-9a-fk-orA-FK-OR]/g, '').replace(/\$\([^)]*\)|\/\$/g, '').replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim();
+
+/** Pick up to `max` real, varied translated lines (quest/book/dialogue, item name, refined) for Step 5. */
+export function pickResultSamples(rows: readonly ReviewRow[], max = 3): ResultSample[] {
+  type Candidate = { sample: ResultSample; bucket: 'story' | 'name' | 'other'; score: number };
+  const candidates: Candidate[] = [];
+
+  for (const row of rows) {
+    if (row.status === 'failed' || !row.translated_text) continue;
+    const source = stripFormatting(row.source_text);
+    const text = stripFormatting(row.translated_text);
+    if (!source || !text || source === text) continue;
+    if (source.length < 3 || source.length > 180 || text.length > 220) continue;
+    if (/\{\{[A-Z]+\d*\}\}|^https?:\/\//.test(text)) continue;
+
+    const kind = inferTextKind(row.id.file);
+    const isItemKey = /^(?:item|block|entity|biome|enchantment|effect|fluid)\./i.test(row.id.key);
+    const isStory = kind === 'quests' || kind === 'books' || kind === 'world' || /subtitle|desc|dialogue|dialog|story|say/i.test(row.id.key);
+    const bucket: Candidate['bucket'] = isStory ? 'story' : isItemKey || (kind === 'language' && source.length <= 36) ? 'name' : 'other';
+
+    let score = 0;
+    if (row.status === 'passed') score += 3;
+    if (row.corrected) score += 2;
+    if (bucket === 'story' && source.length >= 20 && source.length <= 120) score += 4;
+    if (bucket === 'name' && source.length >= 5 && source.length <= 32 && !source.includes('%')) score += 4;
+    if (!/[%{}]/.test(source)) score += 2;
+    if (source.includes(' ')) score += 1;
+
+    candidates.push({
+      bucket,
+      score,
+      sample: { file: row.id.file, key: row.id.key, kind, source, text, corrected: Boolean(row.corrected) },
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const picked: ResultSample[] = [];
+  const usedKeys = new Set<string>();
+  const usedFiles = new Set<string>();
+
+  const take = (predicate: (c: Candidate) => boolean) => {
+    const match = candidates.find((c) => !usedKeys.has(`${c.sample.file}\0${c.sample.key}`) && predicate(c));
+    if (!match) return false;
+    usedKeys.add(`${match.sample.file}\0${match.sample.key}`);
+    usedFiles.add(match.sample.file);
+    picked.push(match.sample);
+    return true;
+  };
+
+  // Prefer one story/quest/dialogue line, one crisp item/name, then one from a fresh file or corrected line.
+  take((c) => c.bucket === 'story');
+  if (picked.length < max) take((c) => c.bucket === 'name');
+  if (picked.length < max) take((c) => Boolean(c.sample.corrected) && !usedFiles.has(c.sample.file));
+  if (picked.length < max) take((c) => !usedFiles.has(c.sample.file));
+  while (picked.length < max) {
+    if (!take(() => true)) break;
+  }
+  return picked;
 }

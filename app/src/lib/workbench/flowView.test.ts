@@ -10,6 +10,7 @@ import {
   donePrimaryAction,
   formatCapLine,
   formatOfferPrice,
+  pickResultSamples,
   startActionInfo,
   visibleConnections,
   wholeRunProgress,
@@ -161,5 +162,22 @@ describe('Chat price confirmation button', () => {
       cost: { payer: { kind: 'key', provider: 'custom', account: null }, usd: null, capUsd: null, share: null, unpriced: 'custom/x' },
     }, 'ko', ko);
     expect(unpricedLabel).toBe(ko.chatStartUnpriced);
+  });
+});
+
+describe('Done result sample selection', () => {
+  test('picks varied real translated lines and skips failed or unchanged entries', () => {
+    const picked = pickResultSamples([
+      { id: { file: 'config/ftbquests/quests/chapters/harbor.snbt', key: 'quests[0].subtitle', source_digest: '1' }, source_text: 'Mira waits under the broken crane before the tide comes in.', translated_text: '미라는 밀물이 들기 전 부서진 기중기 아래에서 기다려요.', status: 'passed', errors: [], revision: 1, reviewed: false, changed: false },
+      { id: { file: 'assets/mod/lang/en_us.json', key: 'item.mod.pale_ink', source_digest: '2' }, source_text: 'Pale Ink', translated_text: '창백한 잉크', status: 'passed', errors: [], revision: 1, reviewed: false, changed: false },
+      { id: { file: 'assets/mod/lang/en_us.json', key: 'item.mod.broken', source_digest: '3' }, source_text: 'Broken %s', translated_text: '부서진', status: 'failed', errors: ['dropped'], revision: 1, reviewed: false, changed: false },
+      { id: { file: 'assets/mod/lang/en_us.json', key: 'item.mod.same', source_digest: '4' }, source_text: 'Stone', translated_text: 'Stone', status: 'warning', errors: [], revision: 1, reviewed: false, changed: false },
+      { id: { file: 'data/guide/patchouli_books/guide/en_us/entries/intro.json', key: 'pages.0.text', source_digest: '5' }, source_text: 'Combine two runes at the forge.', translated_text: '대장간에서 룬 두 개를 조합하세요.', status: 'passed', errors: [], revision: 1, reviewed: false, changed: true, corrected: { before: '조합해라', category: 'style', reason: '말투', model: 'm' } },
+    ], 3);
+    expect(picked).toHaveLength(3);
+    expect(picked.map((p) => p.kind)).toContain('quests');
+    expect(picked.map((p) => p.kind)).toContain('language');
+    expect(picked.map((p) => p.kind)).toContain('books');
+    expect(picked.every((p) => p.text !== p.source && p.key !== 'item.mod.broken')).toBe(true);
   });
 });

@@ -10,7 +10,9 @@
   import ReviewBatchTools from './ReviewBatchTools.svelte';
   import type { ReviewDesk, ReviewTool } from './ReviewDesk.svelte';
   import ReviewFixes from './ReviewFixes.svelte';
+  import ReviewFocus from './ReviewFocus.svelte';
   import ReviewTable from './ReviewTable.svelte';
+  import { inferTextKind } from './flowView';
   import { reviewCopy } from './reviewCopy';
   import { diagnostic, shownText } from './reviewText';
   import { jobName, type WorkbenchState } from './state.svelte';
@@ -38,29 +40,34 @@
   type StateFilter = typeof stateFilters[number];
   type SideTab = 'terms' | 'fixes' | 'history';
 
-  let deskTab = $state<'lines' | 'map'>(untrack(() => initialTab === 'map' ? 'map' : 'lines'));
+  let deskTab = $state<'focus' | 'lines' | 'map'>(untrack(() => initialTab === 'map' ? 'map' : 'focus'));
+  let pickedTab = $state(false);
   let sideTab = $state<SideTab>('terms');
   let mode = $state<ReviewTool | null>(null);
   let fileFilter = $state('all');
   let kindFilter = $state<'all' | TextKind>('all');
   let page = $state(0);
   let focusIdx = $state(0);
+  let triageRow = $state<ReviewRow | null>(null);
   const size = 40;
 
   let termQuery = $state('');
   let jobTerms = $state.raw<ReviewTerm[]>([]);
-  let termsLoaded = $state(false);
+  let loadedTermsId = $state<string | null>(null);
+  let termsLoaded = $derived(loadedTermsId === d?.id);
   let termsError = $state<string | null>(null);
 
-  function inferKind(file: string): TextKind {
-    if (file.startsWith('level.dat!/') || file.startsWith('world/')) return 'world';
-    if (/quest|ftbquests/i.test(file)) return 'quests';
-    if (/patchouli|book|guide/i.test(file)) return 'books';
-    if (/kubejs|script/i.test(file)) return 'scripts';
-    if (/fancymenu|menu/i.test(file)) return 'menus';
-    if (/advancement|data\//i.test(file)) return 'data';
-    return 'language';
-  }
+  let attentionRows = $derived.by(() => {
+    if (!d) return [];
+    return d.rows.filter((r) => !r.reviewed && (r.status === 'failed' || r.status === 'warning' || d.withheld.has(rowKey(r.id))));
+  });
+
+  // Open on the one-at-a-time queue when lines need a look; jump straight to the table otherwise.
+  $effect(() => {
+    if (d?.loaded && !pickedTab && initialTab !== 'map') {
+      deskTab = attentionRows.length > 0 ? 'focus' : 'lines';
+    }
+  });
 
   let fileOptions = $derived.by(() => {
     if (!d) return [];
@@ -76,7 +83,7 @@
     if (!d) return [];
     const counts = new Map<TextKind, number>();
     for (const r of d.rows) {
-      const k = inferKind(r.id.file);
+      const k = inferTextKind(r.id.file);
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
@@ -86,9 +93,9 @@
     if (!d) return [];
     let list = d.filtered;
     if (fileFilter !== 'all') list = list.filter((r) => r.id.file === fileFilter);
-    if (kindFilter !== 'all') list = list.filter((r) => inferKind(r.id.file) === kindFilter);
+    if (kindFilter !== 'all') list = list.filter((r) => inferTextKind(r.id.file) === kindFilter);
     if (deskTab === 'map') {
-      const mapRows = list.filter((r) => inferKind(r.id.file) === 'world');
+      const mapRows = list.filter((r) => inferTextKind(r.id.file) === 'world');
       if (mapRows.length > 0) list = mapRows;
     }
     return list;
@@ -97,7 +104,11 @@
   let pages = $derived(Math.max(1, Math.ceil(refinedRows.length / size)));
   let current = $derived(Math.min(page, pages - 1));
   let visible = $derived(refinedRows.slice(current * size, (current + 1) * size));
-  let focusedRow = $derived(d?.editing ? d.byKey.get(d.editing) ?? visible[focusIdx] ?? null : visible[focusIdx] ?? null);
+  let focusedRow = $derived(
+    deskTab === 'focus'
+      ? triageRow ?? attentionRows[0] ?? null
+      : d?.editing ? d.byKey.get(d.editing) ?? visible[focusIdx] ?? null : visible[focusIdx] ?? null
+  );
 
   let picked = $derived.by(() => {
     let failed = 0, warning = 0, approvable = false;
@@ -134,17 +145,22 @@
 
   $effect(() => {
     const desk = d;
-    if (!desk || !desk.loaded || termsLoaded) return;
+    if (!desk || !desk.loaded || loadedTermsId === desk.id) return;
     let active = true;
-    desk.client.call('review_terms', { id: desk.id, query: '' }).then(
-      (res) => { if (active) { jobTerms = res; termsLoaded = true; termsError = null; } },
-      (err) => { if (active) { termsLoaded = true; termsError = errorDetail(err); } },
-    );
+    untrack(() => {
+      loadedTermsId = desk.id;
+      desk.client.call('review_terms', { id: desk.id, query: '' }).then(
+        (res) => { if (active) { jobTerms = res; termsError = null; } },
+        (err) => { if (active) { termsError = errorDetail(err); } },
+      );
+    });
     return () => { active = false; };
   });
 
   function edit(row: ReviewRow) {
     if (!d) return;
+    pickedTab = true;
+    deskTab = 'lines';
     const key = rowKey(row.id);
     if (!refinedRows.some((r) => rowKey(r.id) === key)) {
       d.query = '';
@@ -202,13 +218,14 @@
         event.preventDefault();
         closeTool();
         void d.undo(d.lastBatch.id);
-      } else if (event.key.toLowerCase() === 'a') {
+      } else if (event.key.toLowerCase() === 'a' && deskTab !== 'focus') {
         event.preventDefault();
         for (const r of refinedRows) d.select(r, true);
         d.clearDraft();
       }
       return;
     }
+    if (deskTab === 'focus') return;
     if (!event.ctrlKey && !event.metaKey && !event.altKey && visible.length > 0 && !d.editing) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -234,18 +251,28 @@
         <span class="fact-line">
           <span>{wb.languagePair(job)}</span>
           <span class="fact-dot" aria-hidden="true"></span>
-          <span>{f.revKeyboardHint}</span>
+          <span>{deskTab === 'focus' ? f.revFocusHint : f.revKeyboardHint}</span>
         </span>
       </div>
 
       <div class="chip-row" role="tablist" aria-label={wb.text.review}>
+        <button type="button" role="tab" aria-selected={deskTab === 'focus'} class={['chip-btn', { 'is-active': deskTab === 'focus' }]}
+          onclick={() => { pickedTab = true; deskTab = 'focus'; }}>
+          {f.revTabFocus}
+          {#if d.loaded && attentionRows.length > 0}
+            <span class="chip-num">{wb.number(attentionRows.length)}</span>
+          {/if}
+        </button>
         <button type="button" role="tab" aria-selected={deskTab === 'lines'} class={['chip-btn', { 'is-active': deskTab === 'lines' }]}
-          onclick={() => (deskTab = 'lines')}>
-          {f.revTabLines}
+          onclick={() => { pickedTab = true; deskTab = 'lines'; }}>
+          {f.revTabTable}
+          {#if d.loaded}
+            <span class="chip-num">{wb.number(d.rows.length)}</span>
+          {/if}
         </button>
         {#if job.is_map || kindOptions.some(([k]) => k === 'world')}
           <button type="button" role="tab" aria-selected={deskTab === 'map'} class={['chip-btn', { 'is-active': deskTab === 'map' }]}
-            onclick={() => (deskTab = 'map')}>
+            onclick={() => { pickedTab = true; deskTab = 'map'; }}>
             <MapIcon size={15} aria-hidden="true" />{f.revTabMap}
           </button>
         {/if}
@@ -257,56 +284,58 @@
       </div>
     </header>
 
-    <!-- State chips, Mod/File filter, Kind filter, Search -->
-    <div class="review-toolbar">
-      {#each stateFilters as key (key)}
-        {#if key !== 'withheld' || d.counts.withheld > 0}
-          <button
-            type="button"
-            class="chip-btn"
-            aria-pressed={key === 'all' ? !d.filters.size : d.filters.has(key)}
-            disabled={!d.loaded || !!d.busy}
-            onclick={() => toggleFilter(key)}
-          >
-            {#if key === 'failed'}<CircleX size={14} class="danger-text" aria-hidden="true" />
-            {:else if key === 'warning'}<TriangleAlert size={14} class="warning-text" aria-hidden="true" />
-            {:else if key === 'edited'}<Pencil size={14} aria-hidden="true" />{/if}
-            <span>{key === 'edited' ? t.edited : key === 'withheld' ? f.revWithheld : wb.text[key]}</span>
-            <span class="chip-num">{d.loaded ? wb.number(d.counts[key]) : '—'}</span>
-          </button>
+    {#if deskTab !== 'focus'}
+      <!-- State chips, Mod/File filter, Kind filter, Search -->
+      <div class="review-toolbar">
+        {#each stateFilters as key (key)}
+          {#if key !== 'withheld' || d.counts.withheld > 0}
+            <button
+              type="button"
+              class="chip-btn"
+              aria-pressed={key === 'all' ? !d.filters.size : d.filters.has(key)}
+              disabled={!d.loaded || !!d.busy}
+              onclick={() => toggleFilter(key)}
+            >
+              {#if key === 'failed'}<CircleX size={14} class="danger-text" aria-hidden="true" />
+              {:else if key === 'warning'}<TriangleAlert size={14} class="warning-text" aria-hidden="true" />
+              {:else if key === 'edited'}<Pencil size={14} aria-hidden="true" />{/if}
+              <span>{key === 'edited' ? t.edited : key === 'withheld' ? f.revWithheld : wb.text[key]}</span>
+              <span class="chip-num">{d.loaded ? wb.number(d.counts[key]) : '—'}</span>
+            </button>
+          {/if}
+        {/each}
+
+        {#if fileOptions.length > 1}
+          <select class="select-input" aria-label={f.revAllMods} bind:value={fileFilter} onchange={() => { page = 0; focusIdx = 0; }}>
+            <option value="all">{f.revAllMods}</option>
+            {#each fileOptions as opt (opt.file)}
+              <option value={opt.file}>{opt.label} ({wb.number(opt.count)})</option>
+            {/each}
+          </select>
         {/if}
-      {/each}
 
-      {#if fileOptions.length > 1}
-        <select class="select-input" aria-label={f.revAllMods} bind:value={fileFilter} onchange={() => { page = 0; focusIdx = 0; }}>
-          <option value="all">{f.revAllMods}</option>
-          {#each fileOptions as opt (opt.file)}
-            <option value={opt.file}>{opt.label} ({wb.number(opt.count)})</option>
-          {/each}
-        </select>
-      {/if}
+        {#if kindOptions.length > 1}
+          <select class="select-input" aria-label={f.revAllKinds} bind:value={kindFilter} onchange={() => { page = 0; focusIdx = 0; }}>
+            <option value="all">{f.revAllKinds}</option>
+            {#each kindOptions as [k, count] (k)}
+              <option value={k}>{kindLabel(k, base)} ({wb.number(count)})</option>
+            {/each}
+          </select>
+        {/if}
 
-      {#if kindOptions.length > 1}
-        <select class="select-input" aria-label={f.revAllKinds} bind:value={kindFilter} onchange={() => { page = 0; focusIdx = 0; }}>
-          <option value="all">{f.revAllKinds}</option>
-          {#each kindOptions as [k, count] (k)}
-            <option value={k}>{kindLabel(k, base)} ({wb.number(count)})</option>
-          {/each}
-        </select>
-      {/if}
-
-      <label class="search-field">
-        <Search size={15} aria-hidden="true" />
-        <input
-          type="search"
-          aria-label={wb.text.reviewSearch}
-          placeholder={wb.text.reviewSearch}
-          bind:value={d.query}
-          disabled={!!d.busy}
-          oninput={() => { page = 0; focusIdx = 0; closeTool(); }}
-        />
-      </label>
-    </div>
+        <label class="search-field">
+          <Search size={15} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label={wb.text.reviewSearch}
+            placeholder={wb.text.reviewSearch}
+            bind:value={d.query}
+            disabled={!!d.busy}
+            oninput={() => { page = 0; focusIdx = 0; closeTool(); }}
+          />
+        </label>
+      </div>
+    {/if}
 
     {#if d.problem}
       <Notice text={wb.text} notice={{ title: 'error', cause: diagnostic(d.problem, t) ?? undefined, detail: d.problem }}
@@ -314,48 +343,50 @@
     {/if}
 
     {#if d.loaded}
-      <!-- Bulk action bar -->
-      <div class={['review-bulk-bar', { 'has-sel': d.selection.size > 0 }]} role="toolbar" aria-label={wb.text.selected}>
-        {#if d.selection.size > 0}
-          <strong class="sel-count"><Check size={15} aria-hidden="true" />{wb.number(d.selection.size)} {t.rows}</strong>
-        {/if}
-        <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'replace'} disabled={!!d.busy || !d.rows.length}
-          onclick={() => toggleTool('replace')}><Search size={14} aria-hidden="true" />{wb.text.replace}</button>
-        <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'term'} disabled={!!d.busy || !d.rows.length}
-          onclick={() => toggleTool('term')}><BookOpen size={14} aria-hidden="true" />{t.terms}</button>
-        <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'unify'} disabled={!!d.busy || !d.rows.length}
-          onclick={() => toggleTool('unify')}>
-          <Merge size={14} aria-hidden="true" />{t.unify}
-          {#if d.names.length}<span class="pill">{wb.number(d.names.length)}</span>{/if}
-        </button>
-        {#if d.selection.size > 0}
-          <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'retranslate'} disabled={!!d.busy || job.is_mock}
-            onclick={() => toggleTool('retranslate')}><RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}</button>
-          <button type="button" class="btn btn-sm btn-primary" disabled={!!d.busy || !picked.approvable} onclick={approve}>
-            <Check size={14} aria-hidden="true" />{wb.text.approve}
+      {#if deskTab !== 'focus'}
+        <!-- Bulk action bar -->
+        <div class={['review-bulk-bar', { 'has-sel': d.selection.size > 0 }]} role="toolbar" aria-label={wb.text.selected}>
+          {#if d.selection.size > 0}
+            <strong class="sel-count"><Check size={15} aria-hidden="true" />{wb.number(d.selection.size)} {t.rows}</strong>
+          {/if}
+          <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'replace'} disabled={!!d.busy || !d.rows.length}
+            onclick={() => toggleTool('replace')}><Search size={14} aria-hidden="true" />{wb.text.replace}</button>
+          <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'term'} disabled={!!d.busy || !d.rows.length}
+            onclick={() => toggleTool('term')}><BookOpen size={14} aria-hidden="true" />{t.terms}</button>
+          <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'unify'} disabled={!!d.busy || !d.rows.length}
+            onclick={() => toggleTool('unify')}>
+            <Merge size={14} aria-hidden="true" />{t.unify}
+            {#if d.names.length}<span class="pill">{wb.number(d.names.length)}</span>{/if}
           </button>
-          <button type="button" class="icon-control quiet end" title={wb.text.clear} aria-label={wb.text.clear} disabled={!!d.busy}
-            onclick={() => { d?.selection.clear(); closeTool(); }}><X size={16} /></button>
-        {:else}
-          {#if d.lastBatch}
-            <button type="button" class="btn btn-sm btn-ghost end" disabled={!!d.busy}
-              onclick={() => { if (d?.lastBatch) { closeTool(); void d.undo(d.lastBatch.id); } }}>
-              <Undo2 size={14} aria-hidden="true" />{wb.text.undo} <kbd class="kbd">Ctrl+Z</kbd>
+          {#if d.selection.size > 0}
+            <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'retranslate'} disabled={!!d.busy || job.is_mock}
+              onclick={() => toggleTool('retranslate')}><RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}</button>
+            <button type="button" class="btn btn-sm btn-primary" disabled={!!d.busy || !picked.approvable} onclick={approve}>
+              <Check size={14} aria-hidden="true" />{wb.text.approve}
+            </button>
+            <button type="button" class="icon-control quiet end" title={wb.text.clear} aria-label={wb.text.clear} disabled={!!d.busy}
+              onclick={() => { d?.selection.clear(); closeTool(); }}><X size={16} /></button>
+          {:else}
+            {#if d.lastBatch}
+              <button type="button" class="btn btn-sm btn-ghost end" disabled={!!d.busy}
+                onclick={() => { if (d?.lastBatch) { closeTool(); void d.undo(d.lastBatch.id); } }}>
+                <Undo2 size={14} aria-hidden="true" />{wb.text.undo} <kbd class="kbd">Ctrl+Z</kbd>
+              </button>
+            {/if}
+            <button type="button" class={['icon-control quiet', { end: !d.lastBatch }]} title={wb.text.refresh} aria-label={wb.text.refresh}
+              disabled={!!d.busy} onclick={() => { closeTool(); void d?.reload(); }}>
+              <RefreshCw size={16} />
             </button>
           {/if}
-          <button type="button" class={['icon-control quiet', { end: !d.lastBatch }]} title={wb.text.refresh} aria-label={wb.text.refresh}
-            disabled={!!d.busy} onclick={() => { closeTool(); void d?.reload(); }}>
-            <RefreshCw size={16} />
-          </button>
-        {/if}
-      </div>
+        </div>
+      {/if}
 
       {#if d.busy && d.busy !== 'retranslate'}
         <p class="fact-line" role="status">{d.busy === 'load' ? wb.text.reviewBusy : wb.text.workingChanges}</p>
       {/if}
 
       <div class="review-panes">
-        <!-- Main left pane: batch tools + paginated grouped table + pager -->
+        <!-- Main left pane: guided focus triage OR paginated grouped table -->
         <div class="review-main">
           {#if mode || d.draft}
             <div class="plate batch-wrap">
@@ -363,46 +394,58 @@
             </div>
           {/if}
 
-          <div class="review-table-card">
-            {#if visible.length > 0}
-              <ReviewTable
-                {wb}
-                {d}
-                {job}
-                rows={visible}
-                allRows={d.rows}
-                focusedKey={visible[focusIdx] ? rowKey(visible[focusIdx]!.id) : null}
-                mapMode={deskTab === 'map' || Boolean(job.is_map)}
-                onFocusRow={(idx) => (focusIdx = idx)}
-              />
-            {:else}
-              <p class="empty-msg">{wb.text.reviewEmpty}</p>
-            {/if}
-
-            <footer class="review-pager">
-              <span>
-                {fmt(f.pageInfo, {
-                  from: refinedRows.length ? wb.number(current * size + 1) : '0',
-                  to: wb.number(Math.min(refinedRows.length, (current + 1) * size)),
-                  total: wb.number(refinedRows.length),
-                })}
-                {#if d.receipt} · {d.receipt.undone ? wb.text.undone : wb.text.saved} ({wb.number(d.receipt.rows)}){/if}
-              </span>
-              {#if pages > 1}
-                <div class="pager-btns">
-                  <button type="button" class="btn btn-sm btn-secondary" aria-label={wb.text.previous} disabled={current === 0}
-                    onclick={() => { page = current - 1; focusIdx = 0; }}>
-                    <ChevronLeft size={15} />
-                  </button>
-                  <span>{wb.number(current + 1)} / {wb.number(pages)}</span>
-                  <button type="button" class="btn btn-sm btn-secondary" aria-label={wb.text.next} disabled={current >= pages - 1}
-                    onclick={() => { page = current + 1; focusIdx = 0; }}>
-                    <ChevronRight size={15} />
-                  </button>
-                </div>
+          {#if deskTab === 'focus'}
+            <ReviewFocus
+              {wb}
+              {d}
+              {job}
+              rows={attentionRows}
+              allRows={d.rows}
+              onFocusRow={(r) => (triageRow = r)}
+              onOpenTable={() => { pickedTab = true; deskTab = 'lines'; }}
+            />
+          {:else}
+            <div class="review-table-card">
+              {#if visible.length > 0}
+                <ReviewTable
+                  {wb}
+                  {d}
+                  {job}
+                  rows={visible}
+                  allRows={d.rows}
+                  focusedKey={visible[focusIdx] ? rowKey(visible[focusIdx]!.id) : null}
+                  mapMode={deskTab === 'map' || Boolean(job.is_map)}
+                  onFocusRow={(idx) => (focusIdx = idx)}
+                />
+              {:else}
+                <p class="empty-msg">{wb.text.reviewEmpty}</p>
               {/if}
-            </footer>
-          </div>
+
+              <footer class="review-pager">
+                <span>
+                  {fmt(f.pageInfo, {
+                    from: refinedRows.length ? wb.number(current * size + 1) : '0',
+                    to: wb.number(Math.min(refinedRows.length, (current + 1) * size)),
+                    total: wb.number(refinedRows.length),
+                  })}
+                  {#if d.receipt} · {d.receipt.undone ? wb.text.undone : wb.text.saved} ({wb.number(d.receipt.rows)}){/if}
+                </span>
+                {#if pages > 1}
+                  <div class="pager-btns">
+                    <button type="button" class="btn btn-sm btn-secondary" aria-label={wb.text.previous} disabled={current === 0}
+                      onclick={() => { page = current - 1; focusIdx = 0; }}>
+                      <ChevronLeft size={15} />
+                    </button>
+                    <span>{wb.number(current + 1)} / {wb.number(pages)}</span>
+                    <button type="button" class="btn btn-sm btn-secondary" aria-label={wb.text.next} disabled={current >= pages - 1}
+                      onclick={() => { page = current + 1; focusIdx = 0; }}>
+                      <ChevronRight size={15} />
+                    </button>
+                  </div>
+                {/if}
+              </footer>
+            </div>
+          {/if}
         </div>
 
         <!-- Right utility panel: Terms beside open row, Reviewer Fixes bulk keep/reject, Batch History with Undo -->

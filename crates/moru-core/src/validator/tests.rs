@@ -36,13 +36,17 @@ fn strip_invented_formatting_repairs_only_formatting() {
 }
 
 #[test]
-fn reordered_numbered_arguments_only_warn() {
-    let result = Validator::default().validate(
-        &map(&[("k", "Added %1$s to %2$s")]),
-        &map(&[("k", "%2$s에 %1$s을(를) 더했습니다")]),
-    );
-    assert!(result.is_valid);
-    assert_eq!(result.issues[0].issue_type, IssueType::PlaceholderOrder);
+fn values_may_change_places_but_each_is_shown_as_often() {
+    let issues = |source: &str, target: &str| {
+        let result = Validator::default().validate(&map(&[("k", source)]), &map(&[("k", target)]));
+        assert!(result.is_valid);
+        result.issues
+    };
+    let reordered = "%2$s에 %1$s을(를) 더했습니다";
+    assert!(issues("Added %1$s to %2$s", reordered).is_empty());
+    assert!(issues("Added %s to %s", reordered).is_empty());
+    let twice = issues("Added %s to %s", "%1$s에 %1$s을(를) 더했습니다");
+    assert_eq!(twice[0].issue_type, IssueType::PlaceholderOrder);
 }
 
 #[test]

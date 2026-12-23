@@ -6321,18 +6321,8 @@
       "result": {
         "errors_count": 0,
         "is_valid": true,
-        "issues": [
-          {
-            "issue_type": "placeholder_order",
-            "key": "commands.scoreboard.players.add.success.single",
-            "message": "Numbered placeholder order changed",
-            "severity": "warning",
-            "source_value": "Added %s to %s for %s (now %s)",
-            "suggestion": null,
-            "translated_value": "%3$s의 %2$s에 %1$s을(를) 더했습니다 (이제 %4$s입니다)"
-          }
-        ],
-        "warnings_count": 1
+        "issues": [],
+        "warnings_count": 0
       },
       "source": [
         [
@@ -11361,18 +11351,8 @@
       "result": {
         "errors_count": 0,
         "is_valid": true,
-        "issues": [
-          {
-            "issue_type": "placeholder_order",
-            "key": "a",
-            "message": "Numbered placeholder order changed",
-            "severity": "warning",
-            "source_value": "Added %1$s to %2$s",
-            "suggestion": null,
-            "translated_value": "%2$s에 %1$s"
-          }
-        ],
-        "warnings_count": 1
+        "issues": [],
+        "warnings_count": 0
       },
       "source": [
         [

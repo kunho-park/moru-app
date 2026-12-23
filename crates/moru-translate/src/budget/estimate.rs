@@ -377,7 +377,7 @@ const AT_MOST: f64 = 2.0;
 
 /// Seconds until a call begins to answer, and tokens a second from there.
 const LATENCY: f64 = 2.0;
-const PACE: f64 = 75.0;
+const PACE: f64 = 120.0;
 /// How much longer a run may take under a provider's rate limit.
 const SLOWEST: f64 = 3.0;
 

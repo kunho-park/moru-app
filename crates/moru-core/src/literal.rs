@@ -1,10 +1,18 @@
-//! Whole-word and word-boundary literal matching for glossary and graph names.
+//! Finding names in running text, for the glossary and the names a pack
+//! defines.
 //!
-//! A `\b`-bounded literal must match entire, alternating Unicode word/non-word
-//! runs. Intern those runs, not every character. A sparse reversed Aho-Corasick
-//! trie then needs at most one edge per input run, with no regex or DFA size
-//! limit. Reversing makes the longest match at each *start* available directly,
-//! without enumerating all shorter prefixes or retrying rejected boundaries.
+//! A name must match entire runs of a text, never a part of a word. What a
+//! run is depends on the script: a word where words are spaced, a stretch of
+//! katakana, and a single letter where a script writes no spaces (Chinese,
+//! hiragana, Thai). Korean writes particles onto its nouns (`구리를`), so its
+//! syllables are runs of their own and a name only has to begin where a word
+//! does.
+//!
+//! Runs are interned, not characters. A sparse reversed Aho-Corasick trie
+//! then needs at most one edge per input run, with no regex or DFA size
+//! limit. Reversing makes the longest match at each *start* available
+//! directly, without enumerating all shorter prefixes or retrying rejected
+//! boundaries.
 
 use std::collections::HashMap;
 
@@ -28,8 +36,9 @@ struct State {
 
 #[derive(Debug)]
 pub struct LiteralMatcher {
-    /// Token ID is the insertion index. Word-only surfaces match independently
-    /// of any phrase that contains them.
+    /// Token ID is twice the insertion index, one more for the syllable a
+    /// word begins with. A surface of one run matches independently of any
+    /// phrase that contains it.
     tokens: IndexMap<Box<str>, Option<usize>>,
     edges: HashMap<(usize, usize), usize>,
     states: Vec<State>,
@@ -47,11 +56,66 @@ impl<F: FnMut() -> bool> Poll<F> {
     }
 }
 
-fn word(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_alphanumeric() || c == '_'
-    } else {
-        regex_syntax::is_word_character(c)
+/// How the letters of a script make runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// Between words.
+    Gap,
+    /// A run is as long as the word.
+    Word,
+    /// Like a word, though what is next to it needs no space.
+    Katakana,
+    /// Each syllable is a run.
+    Hangul,
+    /// Each letter is a run.
+    Letter,
+}
+
+pub(crate) fn class(c: char) -> Class {
+    match c {
+        _ if c.is_ascii() => {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                Class::Word
+            } else {
+                Class::Gap
+            }
+        }
+        '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => {
+            Class::Katakana
+        }
+        '\u{AC00}'..='\u{D7A3}' => Class::Hangul,
+        '\u{3041}'..='\u{3096}'
+        | '\u{3005}'..='\u{3007}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{3134F}'
+        | '\u{0E01}'..='\u{0E7F}' => Class::Letter,
+        _ if regex_syntax::is_word_character(c) => Class::Word,
+        _ => Class::Gap,
+    }
+}
+
+struct Run<'t> {
+    at: usize,
+    text: &'t str,
+    class: Class,
+    /// Nothing of its class is in front of it.
+    first: bool,
+    /// Nor behind it.
+    alone: bool,
+}
+
+impl Run<'_> {
+    fn token(&self, index: usize) -> usize {
+        index * 2 + usize::from(self.class == Class::Hangul && self.first)
+    }
+
+    /// Whether a surface of just this run is found here: one Korean syllable
+    /// or Chinese character is a part of too many words to be a name inside
+    /// one.
+    fn stands_alone(&self) -> bool {
+        self.alone || !matches!(self.class, Class::Hangul | Class::Letter)
     }
 }
 
@@ -59,29 +123,42 @@ fn word(c: char) -> bool {
 fn reverse_runs<F: FnMut() -> bool>(
     text: &str,
     poll: &mut Poll<F>,
-    mut visit: impl FnMut(usize, &str, bool, &mut Poll<F>) -> bool,
+    mut visit: impl FnMut(Run<'_>, &mut Poll<F>) -> bool,
 ) -> bool {
     let mut chars = text.char_indices().rev();
     let Some((mut start, last)) = chars.next() else {
         return true;
     };
     let mut end = text.len();
-    let mut is_word = word(last);
-    for (at, c) in chars {
-        if !poll.running() {
-            return false;
-        }
-        let next = word(c);
-        if next != is_word {
-            if !visit(start, &text[start..end], is_word, poll) {
+    let mut current = class(last);
+    // Whether what follows the run is of its class.
+    let mut followed = false;
+    loop {
+        let next = chars.next().map(|(at, c)| (at, class(c)));
+        let same = next.is_some_and(|(_, class)| class == current);
+        if !same || matches!(current, Class::Hangul | Class::Letter) {
+            let run = Run {
+                at: start,
+                text: &text[start..end],
+                class: current,
+                first: !same,
+                alone: !same && !followed,
+            };
+            if !visit(run, poll) {
                 return false;
             }
             end = start;
-            is_word = next;
+            followed = same;
         }
+        let Some((at, class)) = next else {
+            return true;
+        };
+        if !poll.running() {
+            return false;
+        }
+        current = class;
         start = at;
     }
-    visit(start, &text[start..end], is_word, poll)
 }
 
 impl LiteralMatcher {
@@ -112,15 +189,16 @@ impl LiteralMatcher {
             }
             let mut state = ROOT;
             let mut depth = 0;
-            if !reverse_runs(pattern, &mut poll, |_, run, is_word, _| {
-                let token = matcher
+            if !reverse_runs(pattern, &mut poll, |run, _| {
+                let index = matcher
                     .tokens
-                    .get_index_of(run)
-                    .unwrap_or_else(|| matcher.tokens.insert_full(run.into(), None).0);
-                if is_word && run.len() == pattern.len() {
-                    matcher.tokens[token] = Some(id);
+                    .get_index_of(run.text)
+                    .unwrap_or_else(|| matcher.tokens.insert_full(run.text.into(), None).0);
+                if run.class != Class::Gap && run.text.len() == pattern.len() {
+                    matcher.tokens[index] = Some(id);
                     return true;
                 }
+                let token = run.token(index);
                 let edge = (state, token);
                 state = *matcher.edges.entry(edge).or_insert_with(|| {
                     let child = matcher.states.len();
@@ -213,18 +291,21 @@ impl LiteralMatcher {
         let mut poll = Poll { stop, ticks: 0 };
         let mut state = ROOT;
         let mut longest = Vec::new();
-        if !reverse_runs(text, &mut poll, |at, run, is_word, poll| {
+        if !reverse_runs(text, &mut poll, |run, poll| {
             // Neither edge of the string is a boundary next to a non-word.
-            if !is_word && (at == 0 || at + run.len() == text.len()) {
+            if run.class == Class::Gap && (run.at == 0 || run.at + run.text.len() == text.len()) {
                 return true;
             }
-            let Some((token, _, single)) = self.tokens.get_full(run) else {
+            let Some((index, _, single)) = self.tokens.get_full(run.text) else {
                 state = ROOT;
                 return true;
             };
-            if let Some(id) = single {
+            if let Some(id) = single
+                && run.stands_alone()
+            {
                 hit(*id);
             }
+            let token = run.token(index);
             let Some(next) = self.advance(state, token, poll) else {
                 return false;
             };
@@ -236,7 +317,7 @@ impl LiteralMatcher {
             };
             while let Some(found) = self.states[output].terminal {
                 if !all {
-                    longest.push((at, found));
+                    longest.push((run.at, found));
                     break;
                 }
                 if !poll.running() {
@@ -293,9 +374,42 @@ mod tests {
         let mut hits = Vec::new();
         assert!(matcher.visit(text, |id| hits.push(id), || false));
         hits.sort_unstable();
-        // The first `ore+` lacks a boundary after the plus. The second
-        // matches and takes precedence over its internal `+`.
-        assert_eq!(hits, [0, 1, 2, 3]);
+        // The `a` next to `한` is a word of its own; a combining mark or a
+        // joiner makes it another one. The first `ore+` lacks a boundary
+        // after the plus. The second matches and takes precedence over its
+        // internal `+`.
+        assert_eq!(hits, [0, 0, 1, 2, 3]);
+    }
+
+    fn hits(names: &[&str], text: &str) -> Vec<usize> {
+        let matcher = LiteralMatcher::build(names.iter().copied(), || false).unwrap();
+        let mut hits = Vec::new();
+        assert!(matcher.visit(text, |id| hits.push(id), || false));
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
+    #[test]
+    fn korean_names_are_found_with_a_particle_on_and_never_inside_a_word() {
+        let names = ["잉걸불 핵", "구리", "핵", "철"];
+        assert_eq!(hits(&names, "잿불 화로에 잉걸불 핵을 넣어요"), [0]);
+        assert_eq!(hits(&names, "구리로 만들어요"), [1]);
+        assert_eq!(hits(&names, "너구리가 핵심만 철저히 말해요"), [0usize; 0]);
+        assert_eq!(hits(&names, "재료: 핵, 철"), [2, 3]);
+        assert_eq!(hits(&["jei"], "jei에서 찾아요"), [0]);
+    }
+
+    #[test]
+    fn japanese_and_chinese_names_are_found_without_spaces() {
+        let names = ["コア", "エンダーパール", "灯籠の鍵"];
+        assert_eq!(hits(&names, "エンダーパールを灯籠の鍵と交換する"), [1, 2]);
+        assert_eq!(hits(&names, "スコアボードを見る"), [0usize; 0]);
+        assert_eq!(hits(&names, "古いコアが光る"), [0]);
+        let names = ["末影珍珠", "珍珠", "弓"];
+        assert_eq!(hits(&names, "使用末影珍珠传送"), [0]);
+        assert_eq!(hits(&names, "弓箭手用弓射击"), [0usize; 0]);
+        assert_eq!(hits(&names, "弓"), [2]);
     }
 
     #[test]

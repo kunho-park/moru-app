@@ -22,6 +22,8 @@ pub struct MapExport {
     pub withheld: Withheld,
     /// Texts the map keeps whatever is translated.
     pub left: Vec<Left>,
+    /// Files of the map's zip whose names lead out of it; the copy has none.
+    pub dropped: Vec<String>,
 }
 
 /// Where the copy of a job's map goes in `folder`: named like a pack's
@@ -73,6 +75,7 @@ pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String>
         translated,
         refused,
         left,
+        dropped,
     } = world::translate(source, &files, destination, &record.source, &record.target)?;
     withheld.extend(&files, refused, Vec::new());
     Ok(MapExport {
@@ -81,5 +84,6 @@ pub fn export_map(job: &JobDir, destination: &Path) -> Result<MapExport, String>
         translated,
         withheld,
         left,
+        dropped,
     })
 }

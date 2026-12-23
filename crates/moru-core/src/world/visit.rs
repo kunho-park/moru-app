@@ -15,7 +15,7 @@ use super::nbt::{LIST, Tag};
 use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief};
 use super::sentence::Part;
 use super::slots::{Slot, Use};
-use super::text::{Answer, Answers, Board, Class, Named, Unit, slug, worded};
+use super::text::{Answer, Answers, Board, Class, Named, SIGN_LINES, Unit, slug, worded};
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
 
@@ -872,17 +872,15 @@ impl<'a> Visitor<'a> {
         node.members(&mut |key, value| match key {
             "front_text" => self.sign_side(value, id, "front"),
             "back_text" => self.sign_side(value, id, "back"),
-            "Text1" => {
-                let lines = node.fields(["Text1", "Text2", "Text3", "Text4"])?;
-                let lines: Vec<N> = lines.into_iter().flatten().collect();
-                self.sign(&lines, id, "front", true)
-            }
-            "Text2" | "Text3" | "Text4" => {
-                let [first] = node.fields(["Text1"])?;
-                if first.is_some() {
+            "Text1" | "Text2" | "Text3" | "Text4" => {
+                const LINES: [&str; 4] = ["Text1", "Text2", "Text3", "Text4"];
+                let lines = node.fields(LINES)?;
+                let first = lines.iter().position(Option::is_some);
+                if first.is_none_or(|first| LINES[first] != key) {
                     return Ok(());
                 }
-                self.sign(&[value], id, "front", true)
+                let lines: Vec<N> = lines.into_iter().flatten().collect();
+                self.sign(&lines, id, "front", true)
             }
             "CustomName" | "custom_name" => {
                 let hidden = match id {
@@ -996,7 +994,7 @@ impl<'a> Visitor<'a> {
             lines.push(line);
             Ok(())
         })?;
-        lines.truncate(4);
+        lines.truncate(usize::from(SIGN_LINES));
         self.sign(&lines, id, key, self.encoded())
     }
 
@@ -1009,6 +1007,7 @@ impl<'a> Visitor<'a> {
         encoded: bool,
     ) -> Parse<()> {
         let mut board = Board {
+            lines: u8::try_from(lines.len()).unwrap_or(SIGN_LINES),
             hanging: id.is_some_and(|id| id.contains("hanging_sign")),
             ..Board::default()
         };

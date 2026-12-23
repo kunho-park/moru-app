@@ -853,7 +853,8 @@ pub(super) fn read_member(archive: &mut Packed, index: usize) -> std::io::Result
     if member.size() > MAX_MEMBER {
         return Err(std::io::Error::other("the file is too large"));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(member.size()).unwrap_or(0));
+    // The size is what the zip says, not what is there.
+    let mut bytes = Vec::with_capacity(member.size().min(1 << 24) as usize);
     member.take(MAX_MEMBER + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }

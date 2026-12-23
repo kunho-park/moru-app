@@ -112,8 +112,11 @@ pub struct Shown {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u32>,
     /// What starts it, nearest first: `function <id>`, `#<function tag>`,
-    /// `advancement <id>`, `block <dimension> <x> <y> <z>`, `trigger
-    /// <objective>`, `click`.
+    /// `advancement <id>`, `loot_table <id>`, `dialog <id>`, `trigger
+    /// <objective>`, `click <words>`, and with its place, `<dimension> <x>
+    /// <y> <z>`: `block` for a command block, or what a player sets off,
+    /// `button`, `lever`, `pressure_plate`, `tripwire`, `daylight_detector`,
+    /// `trapped_chest`, `target`, `sculk_sensor`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

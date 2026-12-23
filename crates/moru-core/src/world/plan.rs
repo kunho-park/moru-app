@@ -85,6 +85,8 @@ pub(super) struct LaneRows {
     pub rows: Entries,
     /// Keys taken, before a unit's own numbering.
     taken: HashSet<String>,
+    /// The last number given to texts of one key.
+    numbers: HashMap<String, usize>,
 }
 
 /// The texts of a unit, and the row of each that has words.
@@ -194,6 +196,14 @@ pub(super) fn spatial([x, y, z]: [i32; 3]) -> (u64, i32, i32, i32) {
         bits
     };
     (spread(x) | (spread(z) << 1), y, z, x)
+}
+
+/// `key`, `key~2`, `key~3`…
+fn numbered(key: &str, number: usize) -> String {
+    match number {
+        1 => key.to_owned(),
+        number => format!("{key}~{number}"),
+    }
 }
 
 /// Whether `text` stands in `among` as words of its own.
@@ -460,7 +470,9 @@ impl Plan {
             }
             everywhere.entry(unit).or_default().push(*place);
         }
-        let mut books: HashMap<String, SiteId> = HashMap::new();
+        // Two books with one title are two books.
+        let mut books: HashMap<(String, SiteId), usize> = HashMap::new();
+        let mut titles: HashMap<String, usize> = HashMap::new();
         let mut frozen = Vec::new();
         for (unit, places) in everywhere {
             let Site { lane, key, .. } = places[0].site;
@@ -498,20 +510,18 @@ impl Plan {
                 let Site {
                     lane, key, book, ..
                 } = own[0].site;
-                // Two books with one title are two books.
                 let key = match key.split_once('.') {
                     Some((title, part)) if *lane == Lane::Books => {
                         let owner = SiteId {
                             number: *book,
                             ..own[0].site.id
                         };
-                        let mut name = title.to_owned();
-                        let mut number = 1;
-                        while *books.entry(name.clone()).or_insert(owner) != owner {
-                            number += 1;
-                            name = format!("{title}~{number}");
-                        }
-                        format!("{name}.{part}")
+                        let number = books.entry((title.to_owned(), owner)).or_insert_with(|| {
+                            let last = titles.entry(title.to_owned()).or_insert(0);
+                            *last += 1;
+                            *last
+                        });
+                        format!("{}.{part}", numbered(title, *number))
                     }
                     _ => key.clone(),
                 };
@@ -609,6 +619,7 @@ impl Plan {
             path,
             rows: Entries::new(),
             taken: HashSet::new(),
+            numbers: HashMap::new(),
         });
         self.lanes.len() - 1
     }
@@ -616,14 +627,15 @@ impl Plan {
     /// `key`, or `key~2`… when another text has it already.
     fn free_key(&mut self, lane: Lane, area: &str, key: &str) -> String {
         let lane = self.lane(lane, area);
-        let taken = &mut self.lanes[lane].taken;
-        let mut free = key.to_owned();
-        let mut number = 1;
-        while !taken.insert(free.clone()) {
-            number += 1;
-            free = format!("{key}~{number}");
+        let LaneRows { taken, numbers, .. } = &mut self.lanes[lane];
+        let number = numbers.entry(key.to_owned()).or_insert(0);
+        loop {
+            *number += 1;
+            let free = numbered(key, *number);
+            if taken.insert(free.clone()) {
+                return free;
+            }
         }
-        free
     }
 
     fn row(

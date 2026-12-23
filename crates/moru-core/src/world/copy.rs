@@ -2,11 +2,11 @@
 //! beside its place and moved there whole, so nothing is ever replaced and a
 //! copy that fails leaves nothing behind.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use rayon::prelude::*;
 use serde::Serialize;
@@ -28,6 +28,9 @@ type Result<T, E = String> = std::result::Result<T, E>;
 /// New contents, by their path in the save.
 type Files = Vec<(String, Vec<u8>)>;
 
+/// A file larger than this goes into a zip as it is read.
+const LARGE: u64 = if cfg!(test) { 1 } else { 64 } * 1024 * 1024;
+
 /// What [`super::translate`] made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Copied {
@@ -40,6 +43,62 @@ pub struct Copied {
     pub refused: Vec<RefusedRow>,
     /// Texts the map keeps whatever is translated.
     pub left: Vec<Left>,
+    /// Files of the zip that aren't in the copy: unpacked, their names would
+    /// lead out of its folder.
+    pub dropped: Vec<String>,
+}
+
+/// Where changed files wait for the rest of the copy.
+pub(super) enum Stage {
+    Folder(PathBuf),
+    Memory(Mutex<BTreeMap<String, Vec<u8>>>),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+impl Stage {
+    fn store(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+        match self {
+            Stage::Folder(root) => {
+                let target = create_parent(root, path)?;
+                fs::write(&target, bytes).map_err(failed(&target))
+            }
+            Stage::Memory(files) => {
+                lock(files).insert(path.to_owned(), bytes);
+                Ok(())
+            }
+        }
+    }
+
+    fn content(&self, path: &str) -> Content {
+        match self {
+            Stage::Folder(root) => Content::File(root.join(path)),
+            Stage::Memory(files) => Content::Bytes(lock(files).remove(path).unwrap_or_default()),
+        }
+    }
+
+    fn clear(&self) -> Result<()> {
+        match self {
+            Stage::Folder(root) => fs::remove_dir_all(root)
+                .and_then(|()| fs::create_dir(root))
+                .map_err(failed(root)),
+            Stage::Memory(files) => {
+                lock(files).clear();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Where `path` goes below `root`, its folder made.
+fn create_parent(root: &Path, path: &str) -> Result<PathBuf> {
+    let target = root.join(path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(failed(&target))?;
+    }
+    Ok(target)
 }
 
 fn failed(path: &Path) -> impl Fn(io::Error) -> String + '_ {
@@ -91,8 +150,97 @@ pub(super) fn write(
         use std::os::unix::fs::PermissionsExt;
         stage.permissions(fs::Permissions::from_mode(0o777));
     }
-    let stage = stage.tempdir_in(parent).map_err(failed(parent))?;
+    let folder = stage.tempdir_in(parent).map_err(failed(parent))?;
+    // A folder deeper than the worlds beside it, where the game doesn't list
+    // what may be half of one.
+    let root = folder.path().join("copy");
+    fs::create_dir(&root).map_err(failed(parent))?;
+    let stage = Stage::Folder(root.clone());
+    let done = translated(save, scanned, files, &stage, locales)?;
 
+    if zipped {
+        // Unpacked beside the original, the folder must not be the original.
+        let name = destination.file_stem().unwrap_or_default();
+        let name = name.to_string_lossy();
+        let mut path = folder.path().join("copy.zip");
+        let create = |path: &Path| File::create_new(path).map(io::BufWriter::new);
+        let out = create(&path).map_err(failed(&destination))?;
+        archive_copy(save, &stage, &done.changed, &name, out).map_err(failed(&destination))?;
+        if save.outer().is_some() {
+            let around = folder.path().join("outer.zip");
+            let out = create(&around).map_err(failed(&destination))?;
+            wrap(save, Content::File(path), out).map_err(failed(&destination))?;
+            path = around;
+        }
+        save.verify()?;
+        File::open(&path)
+            .and_then(|zip| zip.sync_all())
+            .and_then(|()| tempfile::TempPath::try_from_path(path))
+            .and_then(|zip| {
+                zip.persist_noclobber(&destination)
+                    .map_err(|error| error.error)
+            })
+            .map_err(failed(&destination))?;
+    } else {
+        folder_copy(save, &root, &done.changed)?;
+        save.verify()?;
+        crate::output::publish_new_directory(&root, &destination).map_err(failed(&destination))?;
+    }
+    Ok(done.copied(destination, save, scanned))
+}
+
+/// The translated copy of a save in memory, as the zip it was.
+pub(super) fn write_bytes(
+    save: &Save,
+    scanned: &Scanned,
+    files: &[FileOutput],
+    name: &str,
+    locales: (&str, &str),
+) -> Result<(Vec<u8>, Copied)> {
+    let unwritable = |error: io::Error| format!("world-destination: {error}");
+    let stage = Stage::Memory(Mutex::default());
+    let done = translated(save, scanned, files, &stage, locales)?;
+    let mut out = Cursor::new(Vec::new());
+    archive_copy(save, &stage, &done.changed, name, &mut out).map_err(unwritable)?;
+    if save.outer().is_some() {
+        let inner = Content::Bytes(out.into_inner());
+        out = Cursor::new(Vec::new());
+        wrap(save, inner, &mut out).map_err(unwritable)?;
+    }
+    let copied = done.copied(PathBuf::from(name), save, scanned);
+    Ok((out.into_inner(), copied))
+}
+
+/// What [`translated`] left in its stage.
+struct Done {
+    changed: HashSet<String>,
+    translated: usize,
+    refused: Vec<RefusedRow>,
+    dropped: BTreeSet<String>,
+}
+
+impl Done {
+    fn copied(mut self, path: PathBuf, save: &Save, scanned: &Scanned) -> Copied {
+        self.dropped.extend(save.unsafe_names.iter().cloned());
+        Copied {
+            path,
+            changed: self.changed.len(),
+            translated: self.translated,
+            refused: self.refused,
+            left: scanned.plan.left.clone(),
+            dropped: self.dropped.into_iter().collect(),
+        }
+    }
+}
+
+/// Put every file that changes into `stage`.
+fn translated(
+    save: &Save,
+    scanned: &Scanned,
+    files: &[FileOutput],
+    stage: &Stage,
+    locales: (&str, &str),
+) -> Result<Done> {
     let rows: BTreeMap<&str, &FileOutput> = files
         .iter()
         .filter(|file| plan::is_rows(&file.source_path))
@@ -102,63 +250,33 @@ pub(super) fn write(
     // A translation with no spelling in one place stays out of all of them,
     // which is only known once the place is written.
     let mut unwritable = HashSet::new();
-    let (changed, answers, refused) = loop {
+    loop {
         let (answers, refused) = scanned.plan.answers(&translated, &unwritable);
-        let written = rewrite(save, scanned, &answers, stage.path())?;
+        let mut written = rewrite(save, scanned, &answers, stage)?;
         let before = unwritable.len();
         unwritable.extend(written.refused);
-        if unwritable.len() == before {
-            break (written.changed, answers, refused);
+        if unwritable.len() > before {
+            stage.clear()?;
+            continue;
         }
-        for entry in fs::read_dir(stage.path()).map_err(failed(parent))? {
-            let path = entry.map_err(failed(parent))?.path();
-            if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            }
-            .map_err(failed(&path))?;
-        }
-    };
-    let mut changed: HashSet<String> = changed.into_iter().collect();
-    if let Some(path) = languages(save, files, stage.path(), locales)? {
-        changed.insert(path);
+        let language = languages(save, files, stage, locales, &mut written.dropped)?;
+        return Ok(Done {
+            changed: written.changed.into_iter().chain(language).collect(),
+            translated: answers.names.len() + answers.units.len(),
+            refused,
+            dropped: written.dropped,
+        });
     }
-
-    if zipped {
-        let path = stage.path().join(".copy.zip");
-        archive_copy(save, stage.path(), &changed, &path, &destination)
-            .map_err(failed(&destination))?;
-        save.verify()?;
-        tempfile::TempPath::try_from_path(path)
-            .and_then(|zip| {
-                zip.persist_noclobber(&destination)
-                    .map_err(|error| error.error)
-            })
-            .map_err(failed(&destination))?;
-    } else {
-        folder_copy(save, stage.path(), &changed)?;
-        save.verify()?;
-        crate::output::publish_new_directory(stage.path(), &destination)
-            .map_err(failed(&destination))?;
-        let _ = stage.keep();
-    }
-    Ok(Copied {
-        path: destination,
-        changed: changed.len(),
-        translated: answers.names.len() + answers.units.len(),
-        refused,
-        left: scanned.plan.left.clone(),
-    })
 }
 
 struct Written {
     changed: Vec<String>,
     refused: Vec<Unit>,
+    dropped: BTreeSet<String>,
 }
 
 /// Write every file with translated text into `stage`.
-fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Path) -> Result<Written> {
+fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Stage) -> Result<Written> {
     // A zipped data pack is one file with many documents.
     let mut files: BTreeMap<usize, Vec<&Touched>> = BTreeMap::new();
     for touched in &scanned.touched {
@@ -169,6 +287,7 @@ fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Path) -> R
     }
     let files: Vec<(usize, Vec<&Touched>)> = files.into_iter().collect();
     let refused = Mutex::new(Vec::new());
+    let dropped = Mutex::new(BTreeSet::new());
     let changed: Vec<Vec<String>> = files
         .par_iter()
         .map_init(
@@ -178,16 +297,15 @@ fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Path) -> R
                 let bytes = reader
                     .read(*index)
                     .map_err(|error| format!("world-changed: {path}: {error}"))?;
-                let mut refuse = |found: Found| {
-                    refused
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .extend(found.refused);
-                };
+                let mut refuse = |found: Found| lock(&refused).extend(found.refused);
                 let written = match (touched.as_slice(), touched[0].document.kind) {
                     (documents, _) if documents[0].document.member.is_some() => {
-                        pack(save, path, bytes, documents, answers, &mut refuse)?
-                            .map(|bytes| vec![(path.clone(), bytes)])
+                        pack(save, path, bytes, documents, answers, &mut refuse)?.map(
+                            |(bytes, names)| {
+                                lock(&dropped).extend(names);
+                                vec![(path.clone(), bytes)]
+                            },
+                        )
                     }
                     ([region], Kind::Region { at }) => {
                         region_file(save, reader, region, at, bytes, answers, &mut refuse)?
@@ -199,7 +317,7 @@ fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Path) -> R
                 };
                 let mut changed = Vec::new();
                 for (path, bytes) in written.into_iter().flatten() {
-                    store(stage, &path, &bytes)?;
+                    stage.store(&path, bytes)?;
                     changed.push(path);
                 }
                 Ok::<_, String>(changed)
@@ -208,18 +326,9 @@ fn rewrite(save: &Save, scanned: &Scanned, answers: &Answers, stage: &Path) -> R
         .collect::<Result<_>>()?;
     Ok(Written {
         changed: changed.into_iter().flatten().collect(),
-        refused: refused
-            .into_inner()
-            .unwrap_or_else(|error| error.into_inner()),
+        refused: std::mem::take(&mut *lock(&refused)),
+        dropped: std::mem::take(&mut *lock(&dropped)),
     })
-}
-
-fn store(stage: &Path, path: &str, bytes: &[u8]) -> Result<()> {
-    let target = stage.join(path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(failed(&target))?;
-    }
-    fs::write(&target, bytes).map_err(failed(&target))
 }
 
 /// A document's new NBT or text; `None` when nothing in it changed. When the
@@ -347,7 +456,8 @@ fn region_file(
     Ok((!files.is_empty()).then_some(files))
 }
 
-/// A zipped data pack with its changed members in their places.
+/// A zipped data pack with its changed members in their places, and the
+/// members it can't keep.
 fn pack(
     save: &Save,
     path: &str,
@@ -355,7 +465,7 @@ fn pack(
     documents: &[&Touched],
     answers: &Answers,
     refuse: &mut dyn FnMut(Found),
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<(Vec<u8>, Vec<String>)>> {
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut archive = scan::open_pack(bytes).map_err(unreadable)?;
     let mut members = BTreeMap::new();
@@ -372,24 +482,14 @@ fn pack(
     if members.is_empty() {
         return Ok(None);
     }
-    let mut out = io::Cursor::new(Vec::new());
-    rezip(&mut archive, &mut out, |name| members.remove(name)).map_err(unreadable)?;
-    Ok(Some(out.into_inner()))
-}
-
-/// Copy a zip, its members' bytes, times and order kept, with the contents
-/// `change` gives in place of some.
-fn rezip<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    out: &mut (impl Write + Seek),
-    mut change: impl FnMut(&str) -> Option<Vec<u8>>,
-) -> io::Result<()> {
-    let mut writer = ZipWriter::new(out);
-    copy_members(archive, &mut writer, &mut |name| {
-        (name.to_owned(), change(name).map(Content::Bytes))
-    })?;
-    writer.finish()?;
-    Ok(())
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let dropped = copy_members(&mut archive, &mut writer, &mut |_, name| {
+        (name.to_owned(), members.remove(name).map(Content::Bytes))
+    })
+    .map_err(unreadable)?;
+    let out = writer.finish().map_err(|error| unreadable(error.into()))?;
+    let dropped = dropped.iter().map(|name| archive::member_path(path, name));
+    Ok(Some((out.into_inner(), dropped.collect())))
 }
 
 enum Content {
@@ -397,6 +497,16 @@ enum Content {
     File(PathBuf),
     /// A file of the save, by its index.
     Same(usize),
+}
+
+impl Content {
+    fn size(&self, save: Option<&Save>) -> io::Result<u64> {
+        Ok(match self {
+            Content::Bytes(bytes) => bytes.len() as u64,
+            Content::File(path) => fs::metadata(path)?.len(),
+            Content::Same(index) => save.map_or(0, |save| save.files[*index].size),
+        })
+    }
 }
 
 /// A member still to be compressed.
@@ -412,17 +522,28 @@ enum Member {
     Fresh(Fresh),
 }
 
-/// Every member of `archive`, under the name and with the content `change`
-/// gives.
+/// What becomes of a member, by its number and its name: the name it gets,
+/// and its new content.
+type Change<'c> = dyn FnMut(usize, &str) -> (String, Option<Content>) + 'c;
+
+/// Every member of `archive` as `change` has it, and the names of those no
+/// copy should have: a zip can name a file anywhere on the disk.
 fn members<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
-    change: &mut dyn FnMut(&str) -> (String, Option<Content>),
-) -> io::Result<Vec<Member>> {
+    change: &mut Change<'_>,
+) -> io::Result<(Vec<Member>, Vec<String>)> {
     let mut members = Vec::with_capacity(archive.len());
+    let mut dropped = Vec::new();
     for index in 0..archive.len() {
         let member = archive.by_index_raw(index)?;
-        let old = member.name()?.into_owned();
-        let (name, content) = change(&old);
+        let old = match member.name() {
+            Ok(name) if archive::is_safe_name(&name) => name.into_owned(),
+            _ => {
+                dropped.push(String::from_utf8_lossy(member.name_raw()).into_owned());
+                continue;
+            }
+        };
+        let (name, content) = change(index, &old);
         let Some(content) = content else {
             members.push(Member::Kept(index, (name != old).then_some(name)));
             continue;
@@ -444,21 +565,38 @@ fn members<R: Read + Seek>(
             options,
         }));
     }
-    Ok(members)
+    Ok((members, dropped))
 }
 
+/// Copy a zip, its members' bytes, times and order kept but for what
+/// `change` changes.
 fn copy_members<R: Read + Seek, W: Write + Seek>(
     archive: &mut zip::ZipArchive<R>,
     writer: &mut ZipWriter<W>,
-    change: &mut dyn FnMut(&str) -> (String, Option<Content>),
-) -> io::Result<()> {
-    for member in members(archive, change)? {
+    change: &mut Change<'_>,
+) -> io::Result<Vec<String>> {
+    let (members, dropped) = members(archive, change)?;
+    for member in members {
         match member {
             Member::Kept(index, name) => keep(archive, writer, index, name)?,
-            Member::Fresh(fresh) => fresh.write(writer, |_| Err(io::Error::other("no save")))?,
+            Member::Fresh(fresh) => fresh.write(writer, None)?,
         }
     }
-    Ok(())
+    Ok(dropped)
+}
+
+/// The zip that was chosen, with `inner` in place of the save's own in it.
+fn wrap(save: &Save, inner: Content, out: impl Write + Seek) -> io::Result<()> {
+    let Some((outer, member)) = save.outer() else {
+        return Ok(());
+    };
+    let mut inner = Some(inner);
+    let mut writer = ZipWriter::new(out);
+    copy_members(&mut outer.open()?, &mut writer, &mut |index, name| {
+        let content = inner.take_if(|_| index == member);
+        (name.to_owned(), content)
+    })?;
+    writer.finish()?.flush()
 }
 
 fn keep<R: Read + Seek, W: Write + Seek>(
@@ -479,16 +617,20 @@ impl Fresh {
     fn write<W: Write + Seek>(
         self,
         writer: &mut ZipWriter<W>,
-        same: impl FnOnce(usize) -> io::Result<Vec<u8>>,
+        reader: Option<&mut Reader<'_>>,
     ) -> io::Result<()> {
-        let bytes = match self.content {
-            Content::Bytes(bytes) => bytes,
-            Content::File(path) => fs::read(path)?,
-            Content::Same(index) => same(index)?,
-        };
-        let large = bytes.len() > u32::MAX as usize;
-        writer.start_file(self.name, self.options.large_file(large))?;
-        writer.write_all(&bytes)
+        let size = self
+            .content
+            .size(reader.as_ref().map(|reader| reader.save()))?;
+        let options = self.options.large_file(size >= u64::from(u32::MAX));
+        writer.start_file(&self.name, options)?;
+        match (self.content, reader) {
+            (Content::Bytes(bytes), _) => writer.write_all(&bytes),
+            (Content::File(path), _) => io::copy(&mut File::open(path)?, writer).map(drop),
+            (Content::Same(index), Some(reader)) => reader.copy(index, writer),
+            (Content::Same(_), None) => Err(io::Error::other("a file of no save")),
+        }
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", self.name)))
     }
 }
 
@@ -497,8 +639,9 @@ impl Fresh {
 fn languages(
     save: &Save,
     files: &[FileOutput],
-    stage: &Path,
+    stage: &Stage,
     (source, target): (&str, &str),
+    dropped: &mut BTreeSet<String>,
 ) -> Result<Option<String>> {
     let Some(index) = scan::resources(save) else {
         return Ok(None);
@@ -536,16 +679,12 @@ fn languages(
                 .ok_or_else(|| format!("{member}: not a language file"))?;
         contents.insert(name, written.into_bytes());
     }
-    let target = stage.join(path);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(failed(&target))?;
-    }
-    let mut out = File::create(&target).map_err(failed(&target))?;
-    let mut writer = ZipWriter::new(&mut out);
-    let copied = copy_members(&mut pack, &mut writer, &mut |name| {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let names = copy_members(&mut pack, &mut writer, &mut |_, name| {
         (name.to_owned(), contents.remove(name).map(Content::Bytes))
-    });
-    copied.map_err(unreadable)?;
+    })
+    .map_err(unreadable)?;
+    dropped.extend(names.iter().map(|name| archive::member_path(path, name)));
     for (name, bytes) in contents {
         let options = options_for(&name);
         writer
@@ -554,7 +693,8 @@ fn languages(
             .and_then(|()| writer.write_all(&bytes))
             .map_err(unreadable)?;
     }
-    writer.finish().map_err(|error| unreadable(error.into()))?;
+    let out = writer.finish().map_err(|error| unreadable(error.into()))?;
+    stage.store(path, out.into_inner())?;
     Ok(Some(path.clone()))
 }
 
@@ -608,34 +748,30 @@ fn unzip(save: &Save, stage: &Path, changed: &HashSet<String>) -> Result<()> {
                 if changed.contains(&file.path) {
                     return Ok(());
                 }
-                let bytes = reader
-                    .read(index)
-                    .map_err(|error| format!("world-changed: {}: {error}", file.path))?;
-                store(stage, &file.path, &bytes)
+                let target = create_parent(stage, &file.path)?;
+                let mut out = File::create(&target).map_err(failed(&target))?;
+                reader
+                    .copy(index, &mut out)
+                    .map_err(|error| format!("world-changed: {}: {error}", file.path))
             },
         )
         .collect()
 }
 
-/// The copy as a zip: the chosen zip's own members with the changed ones in
-/// place, or the world folder packed.
+/// The copy as a zip: the save's own members with the changed ones in place,
+/// or the world folder packed. The world in it is the folder `folder`.
 fn archive_copy(
     save: &Save,
-    stage: &Path,
+    stage: &Stage,
     changed: &HashSet<String>,
-    out: &Path,
-    destination: &Path,
+    folder: &str,
+    out: impl Write + Seek,
 ) -> io::Result<()> {
-    // Unpacked beside the original, the folder must not be the original.
-    let folder = destination
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
     let mut archive = None;
     let mut written = HashSet::new();
     let mut all = Vec::new();
     let prefix = match save.zip() {
-        Some((path, prefix)) => {
+        Some((zip, prefix)) => {
             // Only the save's own folder is renamed, not what holds it.
             let above = prefix
                 .trim_end_matches('/')
@@ -646,14 +782,13 @@ fn archive_copy(
             } else {
                 format!("{above}{folder}/")
             };
-            let source = zip::ZipArchive::new(io::BufReader::new(File::open(path)?))?;
-            all = members(archive.insert(source), &mut |name| {
+            (all, _) = members(archive.insert(zip.open()?), &mut |_, name| {
                 let Some(inside) = name.strip_prefix(prefix) else {
                     return (name.to_owned(), None);
                 };
                 let content = changed.contains(inside).then(|| {
                     written.insert(inside.to_owned());
-                    Content::File(stage.join(inside))
+                    stage.content(inside)
                 });
                 (format!("{new}{inside}"), content)
             })?;
@@ -661,7 +796,7 @@ fn archive_copy(
         }
         None => format!("{folder}/"),
     };
-    let mut writer = ZipWriter::new(io::BufWriter::new(File::create_new(out)?));
+    let mut writer = ZipWriter::new(out);
     if save.zip().is_none() {
         for folder in save.directories() {
             let name = format!("{prefix}{}/", folder.to_string_lossy().replace('\\', "/"));
@@ -670,7 +805,7 @@ fn archive_copy(
         all.extend(save.files.iter().enumerate().map(|(index, file)| {
             let content = if changed.contains(&file.path) {
                 written.insert(file.path.clone());
-                Content::File(stage.join(&file.path))
+                stage.content(&file.path)
             } else {
                 Content::Same(index)
             };
@@ -690,12 +825,14 @@ fn archive_copy(
     all.extend(added.into_iter().map(|path| {
         Member::Fresh(Fresh {
             name: format!("{prefix}{path}"),
-            content: Content::File(stage.join(path)),
+            content: stage.content(path),
             options: options_for(path),
         })
     }));
 
-    // Compressed on every core, a few files at a time, and written in order.
+    // Compressed on every core, a few files at a time, and written in order;
+    // what is too large to hold goes in as it is read.
+    let mut reader = save.reader();
     let mut all = all.into_iter().peekable();
     while all.peek().is_some() {
         let packed: Vec<Packed> = all
@@ -707,9 +844,12 @@ fn archive_copy(
                 || save.reader(),
                 |reader, member| match member {
                     Member::Kept(index, name) => Ok(Packed::Kept(index, name)),
+                    Member::Fresh(fresh) if fresh.content.size(Some(save))? > LARGE => {
+                        Ok(Packed::Large(fresh))
+                    }
                     Member::Fresh(fresh) => {
-                        let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
-                        fresh.write(&mut zip, |index| reader.read(index))?;
+                        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+                        fresh.write(&mut zip, Some(reader))?;
                         Ok(Packed::Zipped(zip.finish()?.into_inner()))
                     }
                 },
@@ -721,8 +861,9 @@ fn archive_copy(
                     keep(archive, &mut writer, index, name)?;
                 }
                 (Packed::Kept(..), None) => {}
+                (Packed::Large(fresh), _) => fresh.write(&mut writer, Some(&mut reader))?,
                 (Packed::Zipped(bytes), _) => {
-                    let mut one = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+                    let mut one = zip::ZipArchive::new(Cursor::new(bytes))?;
                     keep(&mut one, &mut writer, 0, None)?;
                 }
             }
@@ -735,6 +876,7 @@ enum Packed {
     Kept(usize, Option<String>),
     /// A zip of the one member.
     Zipped(Vec<u8>),
+    Large(Fresh),
 }
 
 /// How a member is stored that no zip had before. Chunks are compressed

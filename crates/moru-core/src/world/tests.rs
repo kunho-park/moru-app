@@ -1,5 +1,7 @@
 //! Authored fixtures; no player's save and no published map.
 
+mod files;
+mod patch;
 mod sample;
 mod scenes;
 
@@ -1053,7 +1055,7 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     let long = "이 표지판에는 도저히 다 들어갈 수 없을 만큼 긴 글이 적혀 있어요";
     let (lines, refused) = sign_with(["Read me", "", "", ""], &long.repeat(2));
     assert_eq!(lines, ["Read me", "", "", ""]);
-    let reason = super::Refusal::SignTooLong;
+    let reason = super::Refusal::SignTooLong { lines: 4 };
     assert_eq!(refused, [reason.to_string()]);
     let row = ("level.dat!/signs/overworld", "1_1_1.front");
     assert_eq!(
@@ -1069,14 +1071,44 @@ fn a_sign_is_one_sentence_broken_to_fit_its_board() {
     );
     assert_eq!(
         super::refusal(row.0, "1_1_1.hanging_front", "Inn", &line.repeat(4)),
-        Some(super::Refusal::HangingSignTooLong)
+        Some(super::Refusal::HangingSignTooLong { lines: 4 })
+    );
+}
+
+#[test]
+fn a_sign_a_command_gives_two_lines_has_room_for_two() {
+    // Two of the four, which are one text all the same.
+    let function = r#"setblock 1 2 3 oak_sign{Text2:'{"text":"Mind the"}',Text3:'{"text":"gap"}'}"#;
+    let world = small(3337, "1.19.4", "", function);
+    let (list, key) = ("level.dat!/signs/p/p", "f#1.2_lines_front");
+    let source = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&source)),
+        [("signs/p/p#f#1.2_lines_front", "Mind the\ngap")]
+    );
+    // What passes the check is in the copy, and what isn't was refused.
+    let (fits, long) = (
+        "발밑의 틈을\n조심하세요",
+        "발밑에 넓게 벌어진\n아주 위험한 틈을\n모두 꼭 조심하세요",
+    );
+    let refusal = |text| super::refusal(list, key, "Mind the\ngap", text);
+    assert_eq!(refusal(fits), None);
+    let too_long = super::Refusal::SignTooLong { lines: 2 };
+    assert_eq!(refusal(long), Some(too_long));
+    let copy = copy_to(&world.root, &world.out, "copy", |_, _| {
+        Some(fits.to_owned())
+    });
+    let written = copy.path.join("datapacks/p/data/p/functions/f.mcfunction");
+    assert_eq!(
+        std::fs::read_to_string(written).unwrap(),
+        r#"setblock 1 2 3 oak_sign{Text2:'{"text":"발밑의 틈을"}',Text3:'{"text":"조심하세요"}'}"#
     );
 }
 
 #[test]
 fn a_signs_room_depends_on_its_letters_and_its_age() {
     let signs = "level.dat!/signs/overworld";
-    let too_long = Some(super::Refusal::SignTooLong);
+    let too_long = Some(super::Refusal::SignTooLong { lines: 4 });
     // Forty syllables fill a sign, and a bold one holds fewer.
     let world = small(
         3465,
@@ -1308,7 +1340,10 @@ fn marks_stay_in_order_and_words_where_there_is_room_for_them() {
         refused(&copy),
         [
             ("t.page.1.styled", super::Refusal::PageTooLong),
-            ("1_1_1.front.styled", super::Refusal::SignTooLong),
+            (
+                "1_1_1.front.styled",
+                super::Refusal::SignTooLong { lines: 4 },
+            ),
         ]
         .map(|(key, why)| (key, why.to_string()))
     );

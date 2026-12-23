@@ -276,6 +276,7 @@ pub(super) fn speaker(text: &str) -> Option<Speaker<'_>> {
 
 /// Pixels a line of a sign has; a longer one is cut at its first word that
 /// doesn't fit.
+pub(super) const SIGN_LINES: u8 = 4;
 const SIGN_WIDTH: u32 = 90;
 const HANGING_SIGN_WIDTH: u32 = 60;
 /// What a sign's line kept before Java 1.8.
@@ -440,8 +441,10 @@ fn page_lines(text: &str) -> usize {
 // --- signs ---------------------------------------------------------------------
 
 /// The sign a text is on, as far as it decides how much a line holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Board {
+    /// The ones there is a place for: a command may give a sign fewer.
+    pub lines: u8,
     pub hanging: bool,
     /// Its text is bold, which makes every letter a pixel wider.
     pub bold: bool,
@@ -449,23 +452,53 @@ pub(super) struct Board {
     pub old: bool,
 }
 
+impl Default for Board {
+    fn default() -> Self {
+        Board {
+            lines: SIGN_LINES,
+            hanging: false,
+            bold: false,
+            old: false,
+        }
+    }
+}
+
 impl Board {
     const PARTS: [&str; 3] = ["hanging_", "bold_", "old_"];
+    const LINES: &str = "_lines_";
 
-    /// The last part of its row's key: `front`, `hanging_bold_back`.
+    /// The last part of its row's key: `front`, `hanging_bold_back`,
+    /// `2_lines_front`.
     pub fn key(self, side: &str) -> String {
         let own = [self.hanging, self.bold, self.old];
         let parts = Self::PARTS.iter().zip(own).filter(|(_, own)| *own);
-        parts.map(|(part, _)| *part).collect::<String>() + side
+        let key = parts.map(|(part, _)| *part).collect::<String>() + side;
+        if self.lines == SIGN_LINES {
+            key
+        } else {
+            format!("{}{}{key}", self.lines, Self::LINES)
+        }
     }
 
     pub fn of_key(mut part: &str) -> Self {
+        let fewer = part
+            .split_once(Self::LINES)
+            .and_then(|(lines, rest)| Some((lines.parse().ok()?, rest)));
+        let lines = fewer.map_or(SIGN_LINES, |(lines, rest)| {
+            part = rest;
+            lines
+        });
         let [hanging, bold, old] = Self::PARTS.map(|own| {
             let rest = part.strip_prefix(own);
             part = rest.unwrap_or(part);
             rest.is_some()
         });
-        Board { hanging, bold, old }
+        Board {
+            lines,
+            hanging,
+            bold,
+            old,
+        }
     }
 
     fn width(self) -> u32 {
@@ -489,10 +522,11 @@ impl Board {
     }
 
     pub fn too_long(self) -> Refusal {
+        let lines = self.lines;
         if self.hanging {
-            Refusal::HangingSignTooLong
+            Refusal::HangingSignTooLong { lines }
         } else {
-            Refusal::SignTooLong
+            Refusal::SignTooLong { lines }
         }
     }
 
@@ -501,14 +535,10 @@ impl Board {
     }
 }
 
-/// The lines `text` takes on a sign of `slots` lines whose text was
-/// `sources`. Line by line when it can stay so, broken anew when it can't.
-pub(super) fn fit_sign(
-    board: Board,
-    slots: usize,
-    sources: &[&str],
-    text: &str,
-) -> Option<Vec<String>> {
+/// The lines `text` takes on a sign whose text was `sources`. Line by line
+/// when it can stay so, broken anew when it can't.
+pub(super) fn fit_sign(board: Board, sources: &[&str], text: &str) -> Option<Vec<String>> {
+    let slots = usize::from(board.lines);
     let mut lines: Vec<&str> = text.split('\n').map(str::trim).collect();
     while lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
@@ -562,8 +592,12 @@ pub(super) fn fit_sign(
 /// Why a translation can't go where its source was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
-    SignTooLong,
-    HangingSignTooLong,
+    SignTooLong {
+        lines: u8,
+    },
+    HangingSignTooLong {
+        lines: u8,
+    },
     PageTooLong,
     /// The game takes no more than `limit` characters.
     TooLong {
@@ -590,11 +624,13 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::SignTooLong => f.write_str(
-                "text is too long for a sign (4 lines of about 10 full-width or 15 Latin characters); shorten it",
+            Refusal::SignTooLong { lines } => write!(
+                f,
+                "text is too long for a sign ({lines} line(s) of about 10 full-width or 15 Latin characters); shorten it",
             ),
-            Refusal::HangingSignTooLong => f.write_str(
-                "text is too long for a hanging sign (4 lines of about 6 full-width or 10 Latin characters); shorten it",
+            Refusal::HangingSignTooLong { lines } => write!(
+                f,
+                "text is too long for a hanging sign ({lines} line(s) of about 6 full-width or 10 Latin characters); shorten it",
             ),
             Refusal::PageTooLong => {
                 f.write_str("text is too long for a book page (14 lines); shorten it")

@@ -593,7 +593,7 @@ pub(super) fn refuse(class: Class, styled: bool, source: &str, text: &str) -> Op
 
 fn check_face(board: Board, source: &str, text: &str) -> Option<Refusal> {
     let sources: Vec<&str> = source.split('\n').collect();
-    if fit_sign(board, sources.len().max(4), &sources, text).is_none() {
+    if fit_sign(board, &sources, text).is_none() {
         return Some(board.too_long());
     }
     check(Class::Sign(board), source, text)
@@ -659,11 +659,11 @@ impl Face {
         let Class::Sign(board) = unit.class else {
             return Ok(());
         };
-        let slots = unit.lines.len();
         let sources: Vec<&str> = (self.first..=self.last)
             .map(|index| self.line(unit, index))
             .collect();
-        let lines = fit_sign(board, slots, &sources, target).ok_or(board.too_long())?;
+        let lines = fit_sign(board, &sources, target).ok_or(board.too_long())?;
+        let slots = unit.lines.len();
         let first = self.first.min(slots - lines.len());
         for index in 0..slots {
             let line = index

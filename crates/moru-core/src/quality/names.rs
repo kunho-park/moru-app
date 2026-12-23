@@ -100,6 +100,10 @@ fn sureness(source_locale: &str, text: &str, range: &Range<usize>, rule: &TermRu
             Mention::Loose
         };
     }
+    // `[Guide]: Come in!`
+    if !game && text[..range.start].ends_with('[') && text[range.end..].starts_with(']') {
+        return Mention::Firm;
+    }
     if !has_capital(found) || begins_sentence(text, range.start) || is_titled(text) {
         Mention::Loose
     } else if !game {

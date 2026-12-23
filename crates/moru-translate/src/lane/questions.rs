@@ -473,16 +473,32 @@ impl<'a> Lane<'a> {
         if ledger.is_empty() {
             return;
         }
-        // A row's own names as the ledger has them now, all in its answer?
-        let agrees = |key: &str, source: &str, text: &str| {
+        let texts = layout.texts();
+        // A row's own names as the ledger has them now, all in the answer?
+        // Another line of its text may have them.
+        let agrees = |index: usize, file: &Prepared<'_>, key: &str| {
+            let source = &file.source[key];
             let decided = ledger.select([(key, source)], || false).unwrap_or_default();
+            if decided.is_empty() {
+                return true;
+            }
+            let row = file.source.get_index_of(key).expect("a row of the file");
+            let lines = texts.get(&index).and_then(|texts| texts.get(&row));
+            let text = lines
+                .map_or(&[row][..], Vec::as_slice)
+                .iter()
+                .filter_map(|&line| file.source.get_index(line))
+                .filter_map(|(key, _)| file.translated.get(key).or_else(|| file.finals.get(key)))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
             let seen = moru_core::glossary::miner::clean_text(source);
             decided.iter().all(|rule| {
                 mention(&self.pair().source, &seen, rule) != Some(Mention::Firm)
                     || decided
                         .iter()
                         .filter(|other| other.source.eq_ignore_ascii_case(&rule.source))
-                        .any(|other| says(&self.pair().target, text, &other.target))
+                        .any(|other| says(&self.pair().target, &text, &other.target))
                     || self.ruled_otherwise(key, &rule.source, &rule.target)
             })
         };
@@ -492,10 +508,10 @@ impl<'a> Lane<'a> {
             tokio::task::yield_now().await;
             let differ: Vec<String> = file
                 .translated
-                .iter()
+                .keys()
                 .take_while(|_| !self.stopping())
-                .filter(|(key, text)| !agrees(key, &file.source[*key], text))
-                .map(|(key, _)| key.clone())
+                .filter(|key| !agrees(index, file, key))
+                .cloned()
                 .take(MAX_RECONCILE_ROWS - before.len())
                 .collect();
             for key in differ {
@@ -528,14 +544,10 @@ impl<'a> Lane<'a> {
         let mut kept: IndexMap<usize, Vec<(String, String, String)>> = IndexMap::new();
         for (index, key, text) in before {
             let file = &mut prepared[index];
-            let source = &file.source[&key];
-            if file
-                .translated
-                .get(&key)
-                .is_some_and(|new| agrees(&key, source, new))
-            {
+            if file.translated.contains_key(&key) && agrees(index, file, &key) {
                 continue;
             }
+            let source = &file.source[&key];
             // A failed second try is no failure: the row keeps its answer.
             file.to_translate.shift_remove(&key);
             file.entries.retain(|entry| entry.key != key);

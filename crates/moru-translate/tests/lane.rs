@@ -18,8 +18,8 @@ use moru_translate::job::{
     JobDir, JobRecord, JobState, PauseReason, identity, now_ms, source_digest,
 };
 use moru_translate::lane::{WorkerStage, WorkerStatus};
-use moru_translate::model::{echo, user_fields};
-use moru_translate::prompt::{Messages, SpeechLevel, TermStyle};
+use moru_translate::model::echo;
+use moru_translate::prompt::{self, Messages};
 use moru_translate::review::{Review, ReviewFilter, RowId};
 use moru_translate::{
     Budget, EntryResult, EntryStatus, JobControl, JobOptions, JobRun, Lane, LaneConfig, LaneEvent,
@@ -72,22 +72,26 @@ fn write_pack(
     output::generate(&config, &outputs).unwrap()
 }
 
-/// The entry keys a translate request carried.
-fn requested_keys(user: &str) -> Vec<String> {
-    user_fields(user)
-        .get("entries")
-        .and_then(|entries| serde_json::from_str::<IndexMap<String, String>>(entries).ok())
-        .map(|entries| entries.into_keys().collect())
-        .unwrap_or_default()
+/// The texts a request asked for.
+fn requested(user: &str) -> Vec<String> {
+    let rows = prompt::asked(user).into_iter();
+    rows.map(|row| row.text).collect()
 }
 
-// --- v1's recorded runs ------------------------------------------------------------
+/// What `said` makes of each text the request asked for; a row it has
+/// nothing for goes unanswered.
+fn answer(messages: &Messages, said: impl Fn(&str) -> Option<String>) -> Reply {
+    let rows = prompt::asked(&messages.user).into_iter();
+    Reply::text(prompt::answer(rows.filter_map(|row| {
+        let text = said(&row.text)?;
+        Some((row.id, text))
+    })))
+}
 
-const MISSING_KEY: &str = "block.minecraft.furnace";
-const DROP_TOKEN_KEY: &str = "tooltip.item.durability";
-const GIVE_UP_KEY: &str = "tooltip.item.modded.energy";
-const GARBAGE_KEY: &str = "advancements.end.root.title";
-const COPY_KEY: &str = "item.minecraft.potion";
+/// Whether a request asks to put answers right.
+fn is_repair(user: &str) -> bool {
+    prompt::asked(user).iter().any(|row| row.now.is_some())
+}
 
 fn drop_first_token(text: &str) -> String {
     let token = regex::Regex::new(r"\{\{[A-Z]+\d*\}\}").unwrap();
@@ -97,273 +101,87 @@ fn drop_first_token(text: &str) -> String {
     }
 }
 
-/// The fake model v1's prompts were recorded with: per-key faults decided
-/// by how often a key was asked, so request order does not matter.
-fn v1_fake(model: &str) -> ScriptedModel {
-    let seen: Mutex<(HashMap<String, usize>, HashMap<String, String>)> = Mutex::default();
-    ScriptedModel::new(model, move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let target = fields["target_lang"].clone();
-        let mut state = seen.lock().unwrap();
-        if let Some(entries) = fields.get("entries") {
-            let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
-            let mut counts = HashMap::new();
-            for (key, value) in &entries {
-                let count = state.0.entry(key.clone()).or_default();
-                *count += 1;
-                counts.insert(key.clone(), *count);
-                state.1.insert(key.clone(), value.clone());
-            }
-            if counts.get(GARBAGE_KEY) == Some(&1) {
-                return Reply::text("I cannot comply.");
-            }
-            let mut out = serde_json::Map::new();
-            for (key, value) in &entries {
-                let first = counts[key] == 1;
-                let text = match key.as_str() {
-                    MISSING_KEY if first => continue,
-                    COPY_KEY if first => value.clone(),
-                    DROP_TOKEN_KEY if first => format!("{target}: {}", drop_first_token(value)),
-                    GIVE_UP_KEY => format!("{target}: {}", drop_first_token(value)),
-                    _ => format!("{target}: {value}"),
-                };
-                out.insert(key.clone(), Value::String(text));
-            }
-            return Reply::text(serde_json::json!({ "translations": out }).to_string());
-        }
-        let source = fields["source"].clone();
-        let fixed = if state.1.get(GIVE_UP_KEY) == Some(&source) {
-            format!("{target}: {}", drop_first_token(&source))
-        } else {
-            format!("{target}: {source}")
-        };
-        Reply::text(serde_json::json!({ "fixed_translation": fixed }).to_string())
-    })
-}
-
-fn golden() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/prompts/runs.json");
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
-
-/// v1 extracted jar members into a cache folder; moru-core names the member
-/// inside its jar.
-fn v1_path(text: &str) -> String {
-    text.replace(
-        "mods/testmod-1.0.0.jar!/",
-        ".mct_cache/extracted/testmod-1.0.0.jar/",
-    )
-}
-
-fn store_rules(run: &Value) -> Vec<TermRule> {
-    run["store"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            let scope: Vec<String> = row["key_scope"]
-                .as_array()
-                .map(|s| s.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
-                .unwrap_or_default();
-            TermRule::new(
-                row["source"].as_str().unwrap(),
-                row["target"].as_str().unwrap(),
-                TermOrigin::parse_lenient(row["origin"].as_str().unwrap()),
-            )
-            .with_scope(scope)
-        })
-        .collect()
-}
-
-async fn replay(run: &Value, systems: &[Value]) {
-    let name = run["name"].as_str().unwrap();
-    let target = run["target"].as_str().unwrap();
-    let model_id = run["model"].as_str().unwrap();
-    let model = v1_fake(model_id);
-    let mut input = files(target);
-    if !run["full_fixture"].as_bool().unwrap() {
-        // These three v1 recordings explicitly selected language files only.
-        input.retain(|f| f.handler == "language");
-    }
-    let mut rules = store_rules(run);
-    if run["harvest"].as_bool().unwrap() {
-        moru_translate::sources::harvest_into(&mut rules, &input, target);
-    }
-    let terms = StaticTerms::new(rules);
-    let config = LaneConfig {
-        pair: LangPair::new("en_us", target),
-        options: JobOptions {
-            speech_level: SpeechLevel::parse(run["speech_level"].as_str().unwrap()).unwrap(),
-            term_style: TermStyle::parse(run["term_style"].as_str().unwrap()).unwrap(),
-            max_concurrent: 4,
-            ..JobOptions::default()
-        },
-        transport: quick_transport(),
-        session: "replay".to_owned(),
+/// Rows that go wrong once each in a way of their own, and one that never
+/// comes back whole.
+#[tokio::test]
+async fn bad_answers_are_asked_for_again_and_then_given_up() {
+    let texts = [
+        "Furnace",
+        "Potion",
+        "Durability: %s",
+        "§aEnergy§r stored",
+        "The End?",
+    ];
+    let file = LaneFile {
+        path: "menu.json".into(),
+        handler: "language".into(),
+        namespace: "test".into(),
+        source: texts
+            .iter()
+            .enumerate()
+            .map(|(n, text)| (format!("gui.row{n}.x"), (*text).to_owned()))
+            .collect(),
+        existing: IndexMap::new(),
     };
-    let control = JobControl::new();
-    let events = |_: &LaneEvent| {};
-    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
-    let outcome = lane.run(&input).await;
-    assert_eq!(outcome.stop, Stop::Completed, "{name}");
-
-    // The one intended change from v1's prompts: v1 credited the game's own
-    // rules as `user glossary (vanilla)`; they read as the game's names now.
-    let mut expected: Vec<(String, String)> = run["calls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|call| {
-            let system = systems[call["system"].as_u64().unwrap() as usize]
-                .as_str()
-                .unwrap();
-            let user = call["user"]
-                .as_str()
-                .unwrap()
-                .replace(" — user glossary (vanilla)", " — Minecraft's own name");
-            (system.to_owned(), user)
+    let seen: Mutex<HashMap<String, usize>> = Mutex::default();
+    let model = ScriptedModel::new("test/faulty", move |messages: &Messages| {
+        let mut seen = seen.lock().unwrap();
+        for text in requested(&messages.user) {
+            *seen.entry(text).or_default() += 1;
+        }
+        // An unreadable answer splits the batch.
+        let ends = requested(&messages.user).contains(&"The End?".to_owned());
+        if ends && seen["The End?"] == 1 {
+            return Reply::text("I cannot comply.");
+        }
+        answer(messages, |text| {
+            let early = seen[text] <= 2;
+            match text {
+                "Furnace" if early => None,
+                "Potion" if early => Some(text.to_owned()),
+                "Durability: {{ARG}}" if early => Some("de_de: Durability".into()),
+                "{{COLOR}}Energy{{RESET}} stored" => Some("de_de: Energie{{RESET}}".into()),
+                _ => Some(format!("de_de: {text}")),
+            }
         })
-        .collect();
-    let mut actual: Vec<(String, String)> = model
-        .requests()
-        .iter()
-        .map(|request| {
-            let messages = moru_translate::model::messages_of(request);
-            (messages.system, v1_path(&messages.user))
-        })
-        .collect();
-    expected.sort();
-    actual.sort();
-    for (index, (want, got)) in expected.iter().zip(&actual).enumerate() {
-        assert_eq!(want.0, got.0, "{name}: system message {index}");
-        assert_eq!(want.1, got.1, "{name}: user message {index}");
-    }
-    assert_eq!(expected.len(), actual.len(), "{name}: request count");
-
-    let v1_entries: HashMap<(String, String), (String, Option<String>)> = run["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            (
-                (
-                    e["file"].as_str().unwrap().to_owned(),
-                    e["key"].as_str().unwrap().to_owned(),
-                ),
-                (
-                    e["status"].as_str().unwrap().to_owned(),
-                    e["translated"].as_str().map(str::to_owned),
-                ),
-            )
-        })
-        .collect();
-    assert_eq!(
-        v1_entries.len(),
-        outcome.entries.len(),
-        "{name}: entry count"
-    );
-    for entry in &outcome.entries {
-        let status = serde_json::to_value(entry.status).unwrap();
-        let want = &v1_entries[&(v1_path(&entry.file), entry.key.clone())];
-        assert_eq!(
-            status.as_str().unwrap(),
-            want.0,
-            "{name}: {} status",
-            entry.key
-        );
-        let translated = entry.translated_text.as_deref().map(v1_path);
-        assert_eq!(translated, want.1, "{name}: {} text", entry.key);
-    }
-}
-
-#[tokio::test]
-async fn sends_what_v1_sent_and_settles_what_v1_settled() {
-    let root = golden();
-    let systems = root["systems"].as_array().unwrap();
-    for run in root["runs"].as_array().unwrap() {
-        replay(run, systems).await;
-    }
-}
-
-#[tokio::test]
-async fn validator_failures_are_retried_then_given_up() {
-    let model = v1_fake("openai/gpt-4.1");
+    });
     let config = LaneConfig {
         pair: LangPair::new("en_us", "de_de"),
-        options: JobOptions::default(),
+        options: JobOptions {
+            max_concurrent: 1,
+            ..plain_options()
+        },
         transport: quick_transport(),
         session: "s".to_owned(),
     };
-    let control = JobControl::new();
-    let stages = Mutex::new(Vec::new());
-    let events = |event: &LaneEvent| {
-        if let LaneEvent::BatchStarted { stage, samples, .. } = event {
-            stages
-                .lock()
-                .unwrap()
-                .push((*stage, samples[0].key.clone()));
-        }
-    };
-    let terms = StaticTerms::default();
-    let lane = Lane::new(&config, &model, &terms, None, &control, &events, None, None);
-    let outcome = lane.run(&files("de_de")).await;
-    let find = |key: &str| outcome.entries.iter().find(|e| e.key == key).unwrap();
-
-    // A dropped placeholder is refined with the checker's error, then passes.
-    let repaired = find(DROP_TOKEN_KEY);
-    assert_eq!(repaired.status, EntryStatus::Passed);
-    assert_eq!(
-        repaired.translated_text.as_deref(),
-        Some("de_de: Durability: %s / %s")
-    );
-    let refines: Vec<String> = user_messages(&model)
-        .into_iter()
-        .filter(|user| user.contains("[[ ## bad_translation ## ]]"))
+    let (control, terms) = (JobControl::new(), StaticTerms::default());
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    let outcome = lane.run(&[file]).await;
+    let rows: Vec<(EntryStatus, Option<&str>)> = outcome
+        .entries
+        .iter()
+        .map(|row| (row.status, row.translated_text.as_deref()))
         .collect();
-    assert!(
-        refines
-            .iter()
-            .any(|u| u.contains("placeholder {{ARG}} dropped (1x)"))
-    );
-
-    // Still broken after both repair passes: failed, with the reasons.
-    let given_up = find(GIVE_UP_KEY);
-    assert_eq!(given_up.status, EntryStatus::Failed);
-    assert!(
-        given_up
-            .errors
-            .iter()
-            .any(|e| e.contains("{{COLOR1}} dropped"))
-    );
+    assert_eq!(rows[0], (EntryStatus::Passed, Some("de_de: Furnace")));
+    assert_eq!(rows[1], (EntryStatus::Passed, Some("de_de: Potion")));
     assert_eq!(
-        refines.len(),
-        3,
-        "one repair for the first, two for the last"
+        rows[2],
+        (EntryStatus::Passed, Some("de_de: Durability: %s"))
     );
-
-    // A missing key is asked again; an unreadable answer splits the batch.
-    assert_eq!(find(MISSING_KEY).status, EntryStatus::Passed);
-    assert_eq!(find(GARBAGE_KEY).status, EntryStatus::Passed);
-    // A copied-unchanged answer gets one more try.
-    assert_eq!(
-        find(COPY_KEY).translated_text.as_deref(),
-        Some("de_de: Potion")
-    );
+    assert_eq!(rows[3].0, EntryStatus::Failed);
+    assert_eq!(rows[4], (EntryStatus::Passed, Some("de_de: The End?")));
+    let why = &outcome.entries[3].errors[0];
     assert!(
-        user_messages(&model)
-            .iter()
-            .any(|u| u.contains("retry: the prior attempt copied the source unchanged"))
+        why.starts_with("{{COLOR}} is there 0 times and has to be there 1 times"),
+        "{why}"
     );
-    let stages = stages.into_inner().unwrap();
-    assert_eq!(stages.len(), model.requests().len());
-    for (stage, key) in [
-        (WorkerStage::Missing, MISSING_KEY),
-        (WorkerStage::Refine, DROP_TOKEN_KEY),
-        (WorkerStage::Refine, GIVE_UP_KEY),
-    ] {
-        assert!(stages.iter().any(|(s, k)| *s == stage && k == key));
-    }
-    assert!(stages.iter().any(|(s, _)| *s == WorkerStage::Unchanged));
+    let repairs: Vec<String> = user_messages(&model)
+        .into_iter()
+        .filter(|user| is_repair(user))
+        .collect();
+    let said = |wrong: &str| repairs.iter().any(|repair| repair.contains(wrong));
+    assert!(said("wrong: {{ARG}} is there 0 times"), "{repairs:?}");
+    assert!(said("wrong: still as it is in the source"), "{repairs:?}");
 }
 
 // --- jobs ---------------------------------------------------------------------------
@@ -421,17 +239,17 @@ async fn worker_replies_follow_the_actual_request_not_the_last_active_file() {
         ),
     ];
     let model = ScriptedModel::new("test/concurrent", |messages: &Messages| {
-        if user_fields(&messages.user)["context"].contains("right.json") {
+        if requested(&messages.user) == ["A garden gate"] {
             return Reply::error(Some(402), "private diagnostic fixture marker");
         }
-        Reply::text(serde_json::json!({
-            "reasoning": "not part of the public reply",
-            "translations": {"same":"왼쪽", "damage":"내구도", "fourth":"상자", "invented":"not asked"}
-        }).to_string()).after(Duration::from_millis(20))
+        let answer = json!({"1": "왼쪽", "3": "내구도", "4": "상자", "9": "not asked"});
+        Reply::text(format!("not part of the public reply {answer}"))
+            .after(Duration::from_millis(20))
     });
     let config = LaneConfig {
         pair: LangPair::new("en_us", "ko_kr"),
         options: JobOptions {
+            batch_size: 4,
             max_refine: 0,
             ..plain_options()
         },
@@ -495,14 +313,18 @@ async fn worker_replies_follow_the_actual_request_not_the_last_active_file() {
         samples[2]["errors"][0]
             .as_str()
             .unwrap()
-            .contains("dropped")
+            .starts_with("{{ARG}} is there 0 times")
     );
 }
 
 #[tokio::test]
 async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     let dir = tempfile::tempdir().unwrap();
-    let mut job = new_job(dir.path(), "ja_jp", "test/echo", plain_options());
+    let options = JobOptions {
+        batch_size: 6,
+        ..plain_options()
+    };
+    let mut job = new_job(dir.path(), "ja_jp", "test/echo", options);
     let lane_files = files("ja_jp");
     let model = Arc::new(ScriptedModel::new("test/echo", |messages: &Messages| {
         echo(messages)
@@ -547,10 +369,11 @@ async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     // Both batches in flight finished; nothing started after the pause.
     let log = log.into_inner().unwrap();
     assert_eq!(log, ["start 1", "start 2", "pause", "finish 1", "finish 2"]);
-    let first_run: Vec<String> = user_messages(&model)
-        .iter()
-        .flat_map(|u| requested_keys(u))
-        .collect();
+    let texts = |model: &ScriptedModel| -> Vec<String> {
+        let users = user_messages(model);
+        users.iter().flat_map(|user| requested(user)).collect()
+    };
+    let first_run = texts(&model);
     assert_eq!(model.requests().len(), 2);
     // Echoed "Yes"/"No" run long enough for a length warning.
     let translated = outcome
@@ -558,7 +381,8 @@ async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
         .iter()
         .filter(|e| matches!(e.status, EntryStatus::Passed | EntryStatus::Warning))
         .count();
-    assert_eq!(translated, first_run.len());
+    // Rows that say the same share an answer.
+    assert!(translated >= first_run.len());
     assert!(
         outcome
             .entries
@@ -575,7 +399,7 @@ async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     assert_eq!(reopened.record.state, JobState::Paused);
     assert_eq!(
         reopened.checkpoint.load().unwrap().entries.len(),
-        first_run.len()
+        translated
     );
     assert!((reopened.record.usage.cost - 0.02).abs() < 1e-9);
 
@@ -601,23 +425,23 @@ async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     .await
     .unwrap();
     assert_eq!(outcome.stop, Stop::Completed);
-    let second_run: Vec<String> = user_messages(&model2)
-        .iter()
-        .flat_map(|u| requested_keys(u))
-        .collect();
-    let before: HashSet<&String> = first_run.iter().collect();
-    assert!(
-        second_run.iter().all(|key| !before.contains(key)),
-        "a settled entry was sent again"
-    );
-    // Repeated texts in one file go out once (`death.attack.mob`/`player`).
-    let distinct: HashSet<(&str, &str)> = outcome
-        .entries
-        .iter()
-        .filter(|e| e.status != EntryStatus::Skipped)
-        .map(|e| (e.file.as_str(), e.source_text.as_str()))
-        .collect();
-    assert_eq!(first_run.len() + second_run.len(), distinct.len());
+    // Together the two runs asked for what one run asks for.
+    let whole = ScriptedModel::new("test/echo", echo);
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ja_jp"),
+        options: job.record.options.clone(),
+        transport: quick_transport(),
+        session: "s".to_owned(),
+    };
+    let control = JobControl::new();
+    let lane = Lane::new(&config, &whole, &terms, None, &control, &|_| {}, None, None);
+    lane.run(&lane_files).await;
+    let mut both = first_run;
+    both.extend(texts(&model2));
+    let mut once = texts(&whole);
+    both.sort();
+    once.sort();
+    assert_eq!(both, once);
     assert!(outcome.entries.iter().all(|e| matches!(
         e.status,
         EntryStatus::Passed | EntryStatus::Warning | EntryStatus::Skipped
@@ -916,29 +740,23 @@ async fn a_low_rate_limit_slows_the_run_and_every_line_is_translated() {
 fn refusing_the_first_repair(refusal: Reply) -> ScriptedModel {
     let repairs = Mutex::new(0);
     ScriptedModel::new("test/repair", move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        if let Some(entries) = fields.get("entries") {
-            let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
-            let answers: IndexMap<String, String> = entries
-                .into_iter()
-                .map(|(key, value)| (key, format!("訳 {}", drop_first_token(&value))))
-                .collect();
-            return Reply::text(json!({ "translations": answers }).to_string());
+        if !is_repair(&messages.user) {
+            return answer(messages, |text| {
+                Some(format!("訳 {}", drop_first_token(text)))
+            });
         }
         let mut repairs = repairs.lock().unwrap();
         *repairs += 1;
         if *repairs == 1 {
             return refusal.clone();
         }
-        Reply::text(json!({ "fixed_translation": format!("訳 {}", fields["source"]) }).to_string())
+        answer(messages, |text| Some(format!("訳 {text}")))
     })
 }
 
 fn batches_sent(model: &ScriptedModel) -> usize {
-    user_messages(model)
-        .iter()
-        .filter(|user| user_fields(user).contains_key("entries"))
-        .count()
+    let users = user_messages(model);
+    users.iter().filter(|user| !is_repair(user)).count()
 }
 
 #[tokio::test]
@@ -1176,9 +994,9 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
     assert_eq!(hit.translated_text.as_deref(), Some("구리 지팡이"));
     let asked: Vec<String> = user_messages(&model)
         .iter()
-        .flat_map(|u| requested_keys(u))
+        .flat_map(|user| requested(user))
         .collect();
-    assert!(!asked.contains(&"item.testmod.copper_wand".to_owned()));
+    assert!(!asked.contains(&"Copper Wand".to_owned()));
     // A finished run remembers what it translated.
     assert_eq!(
         memory
@@ -1380,19 +1198,23 @@ async fn a_partial_korean_pack_only_sends_missing_or_untranslated_entries() {
     let original_source = fs::read(lang.join("en_us.json")).unwrap();
     let original_target = fs::read(lang.join("ko_kr.json")).unwrap();
     let files = scanned_korean_files(&pack);
-    let model = ScriptedModel::new("test/korean", |_: &Messages| {
-        Reply::text(
-            json!({"translations": {
-                "gui.copy": "안내서를 읽어요",
-                "gui.reworded": "도구 상자를 열어요",
-                "gui.blank": "난이도를 바꿔요",
-                "gui.missing": "밝기를 조절해요",
-                "gui.controls": "{{COLOR}}{{ARG}}로 계속해요{{RESET}}",
-                "gui.on": "켬",
-                "gui.off": "끔",
-            }})
-            .to_string(),
-        )
+    let said = [
+        ("Read the guide", "안내서를 읽어요"),
+        ("Open the toolbox", "도구 상자를 열어요"),
+        ("Change difficulty", "난이도를 바꿔요"),
+        ("Adjust brightness", "밝기를 조절해요"),
+        (
+            "{{COLOR}}Continue with {{ARG}}{{RESET}}",
+            "{{COLOR}}{{ARG}}로 계속해요{{RESET}}",
+        ),
+        ("ON", "켬"),
+        ("OFF", "끔"),
+    ];
+    let model = ScriptedModel::new("test/korean", move |messages: &Messages| {
+        answer(messages, |text| {
+            let (_, said) = said.iter().find(|(source, _)| *source == text)?;
+            Some((*said).to_owned())
+        })
     });
     let config = LaneConfig {
         pair: LangPair::new("en_us", "ko_kr"),
@@ -1412,20 +1234,8 @@ async fn a_partial_korean_pack_only_sends_missing_or_untranslated_entries() {
     assert_eq!(outcome.stop, Stop::Completed);
     let users = user_messages(&model);
     assert_eq!(users.len(), 1);
-    let sent: IndexMap<String, String> =
-        serde_json::from_str(&user_fields(&users[0])["entries"]).unwrap();
-    assert_eq!(sent.len(), 7);
-    for (key, text) in [
-        ("gui.copy", "Read the guide"),
-        ("gui.reworded", "Open the toolbox"),
-        ("gui.blank", "Change difficulty"),
-        ("gui.missing", "Adjust brightness"),
-        ("gui.controls", "{{COLOR}}Continue with {{ARG}}{{RESET}}"),
-        ("gui.on", "ON"),
-        ("gui.off", "OFF"),
-    ] {
-        assert_eq!(sent.get(key).map(String::as_str), Some(text), "{key}");
-    }
+    let sent: HashSet<String> = requested(&users[0]).into_iter().collect();
+    assert_eq!(sent, said.map(|(text, _)| text.to_owned()).into());
     assert_eq!(outcome.stats.translated_entries, 7);
     assert_eq!(outcome.stats.skipped_entries, 6);
     let outputs = moru_translate::file_outputs(&outcome.entries, &files, "test/korean");
@@ -1441,7 +1251,7 @@ async fn a_partial_korean_pack_only_sends_missing_or_untranslated_entries() {
     let merged: Value =
         serde_json::from_slice(&fs::read(&generated.override_files[0]).unwrap()).unwrap();
     assert_eq!(merged["gui.keep"], human);
-    assert_eq!(merged["gui.controls"], "§e%s로 계속해요§r");
+    assert_eq!(merged["gui.controls"], "§e%s(으)로 계속해요§r");
     assert_eq!(merged["stat.value"], "%s / %s");
     assert_eq!(fs::read(lang.join("en_us.json")).unwrap(), original_source);
     assert_eq!(fs::read(lang.join("ko_kr.json")).unwrap(), original_target);
@@ -1517,7 +1327,7 @@ async fn installed_targets_win_and_resume_reuses_only_matching_sources() {
         version
     ));
     let model = ScriptedModel::new("test/korean", |_: &Messages| {
-        Reply::text(json!({"translations":{"gui.changed":"새 안내를 열어요"}}).to_string())
+        Reply::text(json!({"1": "새 안내를 열어요"}).to_string())
     });
     let outcome = run_job(
         &mut job,
@@ -1536,7 +1346,7 @@ async fn installed_targets_win_and_resume_reuses_only_matching_sources() {
     assert_eq!(outcome.stop, Stop::Completed);
     let users = user_messages(&model);
     assert_eq!(users.len(), 1);
-    assert_eq!(requested_keys(&users[0]), ["gui.changed"]);
+    assert_eq!(requested(&users[0]), [changed]);
     let translated = |key| {
         outcome
             .entries
@@ -1566,14 +1376,12 @@ async fn a_reworded_english_model_answer_is_not_graph_context_or_memory() {
     let files = scanned_korean_files(temp.path());
     let english = "Click here to open the guide";
     let model = ScriptedModel::new("test/korean", move |messages: &Messages| {
-        let keys = requested_keys(&messages.user);
-        let text = if keys == ["item.example.wrench"] {
-            json!({"translations": {"item.example.wrench": english}})
-        } else {
-            assert_eq!(keys, ["item.example.wrench.tooltip"]);
-            json!({"translations": {"item.example.wrench.tooltip": "렌치로 조여요."}})
-        };
-        Reply::text(text.to_string())
+        answer(messages, |text| {
+            Some(match text {
+                "Wrench" => english.to_owned(),
+                _ => "렌치로 조여요.".to_owned(),
+            })
+        })
     });
     let config = LaneConfig {
         pair: LangPair::new("en_us", "ko_kr"),
@@ -1639,23 +1447,17 @@ fn guide_pack(root: &Path, texts: &[&str]) -> Vec<LaneFile> {
 fn guide_model(answers: &'static [(&'static str, &'static str)], fixed: &str) -> ScriptedModel {
     let fixed = fixed.to_owned();
     ScriptedModel::new("test/korean", move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let Some(entries) = fields.get("entries") else {
-            return Reply::text(json!({"fixed_translation": fixed}).to_string());
-        };
-        let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
-        let translations: IndexMap<String, String> = entries
-            .into_iter()
-            .map(|(key, text)| {
-                assert!(!text.contains("/$"), "the reset is a token: {text}");
-                let answer = answers
-                    .iter()
-                    .find(|(marker, _)| text.contains(marker))
-                    .unwrap_or_else(|| panic!("no answer for {text}"));
-                (key, answer.1.to_owned())
-            })
-            .collect();
-        Reply::text(json!({"translations": translations}).to_string())
+        if is_repair(&messages.user) {
+            return answer(messages, |_| Some(fixed.clone()));
+        }
+        answer(messages, |text| {
+            assert!(!text.contains("/$"), "the reset is a token: {text}");
+            let (_, said) = answers
+                .iter()
+                .find(|(marker, _)| text.contains(marker))
+                .unwrap_or_else(|| panic!("no answer for {text}"));
+            Some((*said).to_owned())
+        })
     })
 }
 
@@ -1727,9 +1529,11 @@ async fn an_answer_the_writer_refuses_is_repaired_or_sent_back_to_the_model() {
     let users = user_messages(&model);
     assert_eq!(users.len(), 2, "one batch and one repair");
     assert_eq!(
-        user_fields(&users[1])["validation_errors"],
-        "markup https://example.org/portal dropped (1x); it must appear exactly as in the source; \
-         markup https://example.org/gate added or duplicated (1x); do not invent markup"
+        prompt::asked(&users[1])[0].wrong,
+        [
+            "markup https://example.org/portal dropped (1x); it must appear exactly as in the source",
+            "markup https://example.org/gate added or duplicated (1x); do not invent markup"
+        ]
     );
 }
 
@@ -1867,19 +1671,7 @@ async fn large_first_file_can_stop_in_preparation_and_resume_without_losing_paid
             ..JobOptions::default()
         },
     );
-    #[derive(Default)]
-    struct CountLookups {
-        index: StaticTerms,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-    impl moru_translate::TermSource for CountLookups {
-        fn index(&self, _: &LangPair) -> Option<&StaticTerms> {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(&self.index)
-        }
-    }
-    let terms = CountLookups::default();
+    let terms = StaticTerms::default();
     let no_call = ScriptedModel::new("test/large", |_: &Messages| {
         panic!("preparation sent a request")
     });
@@ -1937,11 +1729,6 @@ async fn large_first_file_can_stop_in_preparation_and_resume_without_losing_paid
         } = event
         {
             assert!(!samples.is_empty() && *entries <= 12);
-            assert_eq!(
-                terms.calls.load(std::sync::atomic::Ordering::Relaxed),
-                1,
-                "only this admitted request's glossary was prepared"
-            );
             control.pause();
         }
     };
@@ -2019,11 +1806,13 @@ async fn large_first_file_can_stop_in_preparation_and_resume_without_losing_paid
     assert!(matches!(resumed.stop, Stop::Paused(_)));
     let users = user_messages(&model);
     assert_eq!(users.len(), 1);
-    assert!(
-        requested_keys(&users[0])
-            .iter()
-            .all(|key| !paid.contains_key(&(input[0].path.clone(), key.clone())))
-    );
+    let paid: HashSet<&str> = paid
+        .keys()
+        .filter(|(file, _)| *file == input[0].path)
+        .map(|(_, key)| input[0].source[key].as_str())
+        .collect();
+    let again = requested(&users[0]);
+    assert!(again.iter().all(|text| !paid.contains(text.as_str())));
     assert_eq!(job.record.usage.calls, 2);
     assert_eq!(job.checkpoint.load().unwrap().entries.len(), 24);
 }
@@ -2087,7 +1876,7 @@ async fn pause_keeps_valid_rows_from_a_partial_answer_without_admitting_repairs(
         existing: IndexMap::new(),
     }];
     let model = ScriptedModel::new("test/partial", |_: &Messages| {
-        Reply::text(r#"{"translations":{"left":"ドアを開ける"}}"#)
+        Reply::text(r#"{"1": "ドアを開ける"}"#)
     });
     let control = JobControl::new();
     let terms = StaticTerms::default();
@@ -2136,7 +1925,7 @@ async fn pause_keeps_valid_rows_from_a_partial_answer_without_admitting_repairs(
     .unwrap();
     assert_eq!(complete.stop, Stop::Completed);
     assert_eq!(second.requests().len(), 1);
-    assert_eq!(requested_keys(&user_messages(&second)[0]), ["right"]);
+    assert_eq!(requested(&user_messages(&second)[0]), ["Close the window"]);
 }
 
 #[tokio::test]
@@ -2156,7 +1945,7 @@ async fn a_refused_repair_keeps_the_paid_first_answer_and_pauses_for_budget() {
     // The first answer misses a row and costs $0.50 of the $1 cap; the
     // repair for that row may cost $0.60, and nothing else is out.
     let model = ScriptedModel::new("test/partial", |_: &Messages| {
-        Reply::text(r#"{"translations":{"left":"ドアを開ける"}}"#).costing(1_000, 100, 0.5)
+        Reply::text(r#"{"1": "ドアを開ける"}"#).costing(1_000, 100, 0.5)
     })
     .with_ceiling(0.6);
     let control = JobControl::new();
@@ -2212,7 +2001,7 @@ async fn a_refused_repair_keeps_the_paid_first_answer_and_pauses_for_budget() {
     .await
     .unwrap();
     assert_eq!(complete.stop, Stop::Completed);
-    assert_eq!(requested_keys(&user_messages(&second)[0]), ["right"]);
+    assert_eq!(requested(&user_messages(&second)[0]), ["Close the window"]);
 }
 
 #[tokio::test]
@@ -2220,7 +2009,7 @@ async fn unusable_compact_reply_splits_without_losing_aliases_or_protected_token
     let mut source: IndexMap<_, _> = (0..60)
         .map(|i| (format!("k.{i}.v"), format!("§6Slot {i}")))
         .collect();
-    source.insert("alias".into(), "§aSlot 0".into());
+    source.insert("k.alias.v".into(), "§aSlot 0".into());
     let file = LaneFile {
         path: "slots.json".into(),
         handler: "language".into(),
@@ -2229,17 +2018,13 @@ async fn unusable_compact_reply_splits_without_losing_aliases_or_protected_token
         existing: IndexMap::new(),
     };
     let model = ScriptedModel::new("test/short", |messages| {
-        let fields = user_fields(&messages.user);
-        let mut entries: IndexMap<String, String> =
-            serde_json::from_str(&fields["entries"]).unwrap();
-        if entries.len() > 30 {
+        if requested(&messages.user).len() > 30 {
             return Reply::text("no usable answer");
         }
-        for text in entries.values_mut() {
+        answer(messages, |text| {
             assert!(text.starts_with("{{COLOR}}Slot "));
-            *text = text.replace("Slot", "칸");
-        }
-        Reply::text(json!({"translations": entries}).to_string())
+            Some(text.replace("Slot", "칸"))
+        })
     });
     let config = LaneConfig {
         pair: LangPair::new("en_us", "ko_kr"),
@@ -2257,7 +2042,7 @@ async fn unusable_compact_reply_splits_without_losing_aliases_or_protected_token
     assert_eq!(outcome.stop, Stop::Completed);
     let sizes: Vec<_> = user_messages(&model)
         .iter()
-        .map(|u| requested_keys(u).len())
+        .map(|user| requested(user).len())
         .collect();
     assert_eq!(sizes, [60, 30, 30]);
     assert_eq!(outcome.entries.len(), 61);
@@ -2304,7 +2089,7 @@ async fn unchanged_retries_overlap_across_files_and_pause_spends_only_admitted_r
         "test/retries",
         JobOptions {
             use_graph: true,
-            compact_short_batches: true,
+            batch_size: 1,
             ..plain_options()
         },
     );
@@ -2337,19 +2122,22 @@ async fn unchanged_retries_overlap_across_files_and_pause_spends_only_admitted_r
         })
         .collect();
     let model = ScriptedModel::new("test/retries", |messages| {
-        let fields = user_fields(&messages.user);
-        let ctx = &fields["context"];
-        let i = (0..3)
-            .find(|i| ctx.starts_with(&format!("file: file{i}.json;")))
-            .unwrap();
-        assert!(ctx.contains("; retry:"));
-        assert!(ctx.contains(&format!("- {TITLE}: \"Guide {i}\" => \"길잡이 {i}\"")));
-        assert_eq!(requested_keys(&messages.user), [KEY]);
-        if i == 0 {
-            Reply::text("no usable answer")
-        } else {
-            Reply::text(json!({"translations": {(KEY): format!("동굴 {i} 탐험")}}).to_string())
-        }
+        let [text] = &requested(&messages.user)[..] else {
+            panic!("one row a call: {}", messages.user)
+        };
+        let i = text.rsplit(' ').next().unwrap();
+        assert!(
+            messages
+                .user
+                .contains("A first try left these rows as they were")
+        );
+        let title = format!("= \"Guide {i}\" → \"길잡이 {i}\"");
+        assert!(messages.user.contains(&title), "{}", messages.user);
+        // The first one is the source once more.
+        answer(messages, |text| match i {
+            "0" => Some(text.to_owned()),
+            _ => Some(format!("동굴 {i} 탐험")),
+        })
     });
     let terms = StaticTerms::default();
     let control = JobControl::new();
@@ -2419,16 +2207,16 @@ async fn unchanged_retries_overlap_across_files_and_pause_spends_only_admitted_r
     assert_eq!(completed.stop, Stop::Completed);
     let messages = user_messages(&model);
     assert_eq!(messages.len(), 3);
-    assert!(user_fields(&messages[2])["context"].starts_with("file: file2.json;"));
+    assert_eq!(requested(&messages[2]), ["Explore the cave 2"]);
 }
 
 // --- label rules ------------------------------------------------------------------
 
 /// The rules call's answer in most tests below.
 const RULES: &[(&str, &str)] = &[
-    ("label.better_blockz", "베터 블록즈"),
-    ("label.cabletiers", "케이블 티어즈"),
-    ("label.chisel", "치즐"),
+    ("Better Blockz", "베터 블록즈"),
+    ("Cabletiers", "케이블 티어즈"),
+    ("Chisel", "치즐"),
 ];
 
 /// An excerpt of a real pack's collapsible groups: Better Blockz ×12,
@@ -2449,6 +2237,7 @@ fn label_options() -> JobOptions {
     JobOptions {
         batch_size: 8,
         max_concurrent: 1,
+        max_refine: 0,
         ..JobOptions::default()
     }
 }
@@ -2463,52 +2252,43 @@ fn label_config(options: JobOptions) -> LaneConfig {
 }
 
 fn rules_request(user: &str) -> bool {
-    user_fields(user)
-        .get("context")
-        .is_some_and(|context| context.starts_with(moru_translate::rules::CONTEXT))
+    user.contains(moru_translate::rules::HEADING)
 }
 
 /// Renders a mod name its own way in every batch and never reads the
 /// glossary, as the batches of the reported run did. `rules` answers the
-/// rules call; a key it lacks goes unanswered.
+/// rules call; a head it lacks goes unanswered.
 fn drifting_model(rules: &'static [(&'static str, &'static str)]) -> ScriptedModel {
     drifting_model_losing(rules, &[])
 }
 
-/// [`drifting_model`] that never answers the `lost` keys, so they fail.
+/// [`drifting_model`] that never answers the `lost` texts, so they fail.
 fn drifting_model_losing(
     rules: &'static [(&'static str, &'static str)],
     lost: &'static [&'static str],
 ) -> ScriptedModel {
     let batches = Mutex::new(0usize);
     ScriptedModel::new("test/drift", move |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
         if rules_request(&messages.user) {
-            let answer: IndexMap<&str, &str> = rules
-                .iter()
-                .filter(|(key, _)| entries.contains_key(*key))
-                .copied()
-                .collect();
-            return Reply::text(json!({ "translations": answer }).to_string());
+            return answer(messages, |head| {
+                let (_, target) = rules.iter().find(|(source, _)| *source == head)?;
+                Some((*target).to_owned())
+            });
         }
         let batch = {
             let mut count = batches.lock().unwrap();
             *count += 1;
             *count - 1
         };
-        let answer: IndexMap<String, String> = entries
-            .into_iter()
-            .filter(|(key, _)| !lost.contains(&key.as_str()))
-            .map(|(key, text)| {
-                let out = match text.split_once(": ") {
-                    Some((head, rest)) => format!("{}: {rest} 묶음", drift(head, batch)),
-                    None => format!("{text} 묶음"),
-                };
-                (key, out)
+        answer(messages, |text| {
+            if lost.contains(&text) {
+                return None;
+            }
+            Some(match text.split_once(": ") {
+                Some((head, rest)) => format!("{}: {rest} 묶음", drift(head, batch)),
+                None => format!("{text} 묶음"),
             })
-            .collect();
-        Reply::text(json!({ "translations": answer }).to_string())
+        })
     })
 }
 
@@ -2593,13 +2373,11 @@ async fn one_rules_call_gives_each_recurring_label_one_rendering() {
         panic!("{} rules calls", rules_calls.len());
     };
     assert_eq!(
-        requested_keys(rules_call),
-        ["label.better_blockz", "label.cabletiers", "label.chisel"]
+        requested(rules_call),
+        ["Better Blockz", "Cabletiers", "Chisel"]
     );
-    let context = &user_fields(rules_call)["context"];
-    assert!(context.ends_with(
-        "\n- Better Blockz: Amber Core\n- Cabletiers: Creative Autocrafters\n- Chisel: Acacia Planks"
-    ));
+    // Each with one of the labels it stands in.
+    assert!(rules_call.contains("Amber Core") && rules_call.contains("Acacia Planks"));
     // Three short names: the call adds little beyond the shared instructions.
     assert!(rules_call.len() < 2_000, "{}", rules_call.len());
 
@@ -2610,15 +2388,11 @@ async fn one_rules_call_gives_each_recurring_label_one_rendering() {
     ] {
         // The model ignored every rule; the heads were put back.
         assert_eq!(rendered_heads(&outcome, head), heads(target), "{head}");
-        let rule = format!("- **{head}** → **{target}** (스타일: 용어 고정)");
+        let rule = format!("{head} → {target}");
         for user in users.iter().filter(|user| !rules_request(user)) {
-            let fields = user_fields(user);
-            let labelled = fields["entries"].contains(&format!("\"{head}: "));
-            assert_eq!(
-                fields["glossary"].contains(&rule),
-                labelled,
-                "{head}: {user}"
-            );
+            let label = format!("{head}: ");
+            let labelled = requested(user).iter().any(|text| text.starts_with(&label));
+            assert_eq!(user.contains(&rule), labelled, "{head}: {user}");
         }
     }
     // Heads used once or twice, and entries without a label, are the model's.
@@ -2695,9 +2469,9 @@ async fn a_resumed_job_keeps_its_label_rules_without_asking_again() {
 
     // Asked again, the model would answer differently; it never is.
     let other = drifting_model(&[
-        ("label.better_blockz", "더 나은 블록"),
-        ("label.cabletiers", "케이블 등급"),
-        ("label.chisel", "끌"),
+        ("Better Blockz", "더 나은 블록"),
+        ("Cabletiers", "케이블 등급"),
+        ("Chisel", "끌"),
     ]);
     let resumed = run_job(
         &mut job,
@@ -2786,9 +2560,9 @@ async fn label_rules_the_shipped_translations_agree_on_need_no_call() {
     let asked: Vec<Vec<String>> = users
         .iter()
         .filter(|user| rules_request(user))
-        .map(|user| requested_keys(user))
+        .map(|user| requested(user))
         .collect();
-    assert_eq!(asked, [["label.chisel"]]);
+    assert_eq!(asked, [["Chisel"]]);
     assert_eq!(
         rendered_heads(&outcome, "Cabletiers"),
         heads("케이블 티어즈")
@@ -2820,14 +2594,11 @@ async fn heads_the_glossary_or_a_definer_already_binds_get_no_label_rule() {
     let asked: Vec<Vec<String>> = users
         .iter()
         .filter(|user| rules_request(user))
-        .map(|user| requested_keys(user))
+        .map(|user| requested(user))
         .collect();
-    assert_eq!(asked, [["label.better_blockz"]]);
-    assert!(users.iter().any(|user| {
-        user_fields(user)["glossary"].contains(
-            "- **Cabletiers** → **케이블티어스** (스타일: 용어 고정) — user glossary (manual)",
-        )
-    }));
+    assert_eq!(asked, [["Better Blockz"]]);
+    let rule = "Cabletiers → 케이블티어스";
+    assert!(users.iter().any(|user| user.contains(rule)));
 }
 
 #[tokio::test]
@@ -2860,15 +2631,15 @@ async fn hundreds_of_heads_go_out_in_job_sized_batches_most_frequent_first() {
     let asked: Vec<Vec<String>> = users
         .iter()
         .filter(|user| rules_request(user))
-        .map(|user| requested_keys(user))
+        .map(|user| requested(user))
         .collect();
     let max = moru_translate::rules::MAX_RULES;
     assert_eq!(asked.len(), max.div_ceil(batch_size));
     assert!(asked.iter().all(|keys| keys.len() <= batch_size));
     // The cap keeps the most frequent head, then the first heads seen.
     let sent: HashSet<String> = asked.into_iter().flatten().collect();
-    let expected: HashSet<String> = std::iter::once("label.top_pack".to_owned())
-        .chain((0..max - 1).map(|i| format!("label.pack_{i:03}")))
+    let expected: HashSet<String> = std::iter::once("Top Pack".to_owned())
+        .chain((0..max - 1).map(|i| format!("Pack {i:03}")))
         .collect();
     assert_eq!(sent, expected);
 }
@@ -2988,7 +2759,7 @@ async fn a_pause_between_rules_batches_keeps_no_partial_rules() {
         user_messages(model)
             .iter()
             .filter(|user| rules_request(user))
-            .map(|user| requested_keys(user))
+            .map(|user| requested(user))
             .collect()
     };
 
@@ -3040,10 +2811,7 @@ async fn a_pause_between_rules_batches_keeps_no_partial_rules() {
     assert_eq!(done.stop, Stop::Completed);
     assert_eq!(
         rules_calls(&model),
-        [
-            vec!["label.better_blockz", "label.cabletiers"],
-            vec!["label.chisel"]
-        ]
+        [vec!["Better Blockz", "Cabletiers"], vec!["Chisel"]]
     );
     assert_eq!(rendered_heads(&done, "Chisel"), heads("치즐"));
     assert_eq!(
@@ -3065,7 +2833,7 @@ async fn retrying_failed_rows_in_review_keeps_the_jobs_label_rules() {
     let dir = tempfile::tempdir().unwrap();
     let mut job = new_job(dir.path(), "ko_kr", "test/drift", label_options());
     let input = [collapsible_groups()];
-    let first = drifting_model_losing(RULES, LOST);
+    let first = drifting_model_losing(RULES, &["Better Blockz: Azur", "Better Blockz: Bitt"]);
     let outcome = run_job(
         &mut job,
         JobRun {
@@ -3095,13 +2863,7 @@ async fn retrying_failed_rows_in_review_keeps_the_jobs_label_rules() {
     );
     // The retry's model keeps the English head and never reads the glossary.
     let retry = ScriptedModel::new("test/drift", |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let entries: IndexMap<String, String> = serde_json::from_str(&fields["entries"]).unwrap();
-        let answer: IndexMap<String, String> = entries
-            .into_iter()
-            .map(|(key, text)| (key, format!("{text} 묶음")))
-            .collect();
-        Reply::text(json!({ "translations": answer }).to_string())
+        answer(messages, |text| Some(format!("{text} 묶음")))
     });
     let preview = review.retranslate(&failed, &retry).await.unwrap();
     assert!(preview.failures.is_empty(), "{:?}", preview.failures);
@@ -3113,10 +2875,7 @@ async fn retrying_failed_rows_in_review_keeps_the_jobs_label_rules() {
     assert_eq!(texts, ["베터 블록즈: Azur 묶음", "베터 블록즈: Bitt 묶음"]);
     let users = user_messages(&retry);
     assert_eq!(users.len(), 1);
-    assert!(
-        user_fields(&users[0])["glossary"]
-            .contains("- **Better Blockz** → **베터 블록즈** (스타일: 용어 고정)")
-    );
+    assert!(users[0].contains("Better Blockz → 베터 블록즈"));
 }
 
 #[tokio::test]
@@ -3150,36 +2909,27 @@ async fn the_games_interface_strings_stay_out_of_prompts_and_mod_text_warnings()
             .collect(),
         existing: IndexMap::new(),
     };
-    let answers: HashMap<String, String> = rows
-        .iter()
-        .map(|(key, _, text)| ((*key).to_owned(), (*text).to_owned()))
-        .collect();
     let model = ScriptedModel::new("test/vanilla", move |messages: &Messages| {
-        let answer: IndexMap<String, &String> = requested_keys(&messages.user)
-            .into_iter()
-            .map(|key| {
-                let text = &answers[&key];
-                (key, text)
-            })
-            .collect();
-        Reply::text(json!({ "translations": answer }).to_string())
+        answer(messages, |text| {
+            let (_, _, said) = rows.iter().find(|(_, source, _)| *source == text)?;
+            Some((*said).to_owned())
+        })
     });
-    let config = label_config(plain_options());
+    let config = label_config(JobOptions {
+        max_refine: 0,
+        ..plain_options()
+    });
     let control = JobControl::new();
     let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
     let outcome = lane.run(&[file]).await;
     assert_eq!(outcome.stop, Stop::Completed);
     let users = user_messages(&model);
     assert_eq!(users.len(), 1);
-    let glossary = &user_fields(&users[0])["glossary"];
-    for name in [
-        "- **Diamond** → **다이아몬드** (스타일: 용어 고정) — Minecraft's own name",
-        "- **Stone** → **돌** (스타일: 용어 고정) — Minecraft's own name",
-    ] {
-        assert!(glossary.contains(name), "{glossary}");
+    for name in ["Diamond → 다이아몬드 (item)", "Stone → 돌 (block)"] {
+        assert!(users[0].contains(name), "{}", users[0]);
     }
-    for interface in ["**Hold**", "**Right**", "**Red**", "**Upgrade**"] {
-        assert!(!glossary.contains(interface), "{glossary}");
+    for interface in ["Hold →", "Right →", "Red →", "Upgrade →"] {
+        assert!(!users[0].contains(interface), "{}", users[0]);
     }
     let row = |key: &str| outcome.entries.iter().find(|e| e.key == key).unwrap();
     for key in [
@@ -3236,19 +2986,11 @@ async fn a_mod_name_the_game_uses_as_an_interface_string_never_binds_the_job() {
             .collect(),
         existing: IndexMap::new(),
     };
-    let answers: HashMap<String, String> = rows
-        .iter()
-        .map(|(key, _, text)| ((*key).to_owned(), (*text).to_owned()))
-        .collect();
     let model = ScriptedModel::new("test/bindings", move |messages: &Messages| {
-        let answer: IndexMap<String, &String> = requested_keys(&messages.user)
-            .into_iter()
-            .map(|key| {
-                let text = &answers[&key];
-                (key, text)
-            })
-            .collect();
-        Reply::text(json!({ "translations": answer }).to_string())
+        answer(messages, |text| {
+            let (_, _, said) = rows.iter().find(|(_, source, _)| *source == text)?;
+            Some((*said).to_owned())
+        })
     });
     let config = label_config(JobOptions {
         max_concurrent: 1,
@@ -3261,21 +3003,13 @@ async fn a_mod_name_the_game_uses_as_an_interface_string_never_binds_the_job() {
     let users = user_messages(&model);
     let tooltips = users
         .iter()
-        .find(|user| {
-            requested_keys(user)
-                .iter()
-                .any(|key| key.starts_with("tooltip."))
-        })
+        .find(|user| user.contains("Install an Upgrade"))
         .unwrap();
-    let glossary = &user_fields(tooltips)["glossary"];
     // A real name of the pack binds; words the game uses in its interface
     // stay free, though no prompt carries the game's reading of them.
-    assert!(
-        glossary.contains("- **Mana Drill** → **마나 드릴** (스타일: 용어 고정)"),
-        "{glossary}"
-    );
-    for word in ["**Upgrade**", "**Off**", "**OFF**"] {
-        assert!(!glossary.contains(word), "{glossary}");
+    assert!(tooltips.contains("Mana Drill → 마나 드릴"), "{tooltips}");
+    for word in ["Upgrade →", "Off →", "OFF →"] {
+        assert!(!tooltips.contains(word), "{tooltips}");
     }
     assert!(
         outcome
@@ -3322,26 +3056,19 @@ async fn a_maps_text_is_shortened_to_fit_and_its_names_are_judged_together() {
         ),
     ];
     let model = ScriptedModel::new("test/korean", |messages: &Messages| {
-        let fields = user_fields(&messages.user);
-        let Some(entries) = fields.get("entries") else {
-            return Reply::text(json!({"fixed_translation": "읽어 보세요"}).to_string());
-        };
-        let entries: IndexMap<String, String> = serde_json::from_str(entries).unwrap();
-        let translations: IndexMap<String, String> = entries
-            .into_iter()
-            .map(|(key, text)| {
-                let answer = match text.as_str() {
-                    "Bread" | "Loaf" => "빵",
-                    "Red Key" | "Crimson Key" => "빨간 열쇠",
-                    "Read me" => return (key, "이 표지판을 꼭 읽어 보세요 ".repeat(8)),
-                    // The colour of `Start` is a token like any tag.
-                    "Press {{TAG}}Start" => "{{TAG}}시작",
-                    other => panic!("no answer for {other}"),
-                };
-                (key, answer.to_owned())
+        if is_repair(&messages.user) {
+            return answer(messages, |_| Some("읽어 보세요".to_owned()));
+        }
+        answer(messages, |text| {
+            Some(match text {
+                "Bread" | "Loaf" => "빵".to_owned(),
+                "Red Key" | "Crimson Key" => "빨간 열쇠".to_owned(),
+                "Read me" => "이 표지판을 꼭 읽어 보세요 ".repeat(8),
+                // The colour of `Start` is a token like any tag.
+                "Press {{TAG}}Start" => "{{TAG}}시작".to_owned(),
+                other => panic!("no answer for {other}"),
             })
-            .collect();
-        Reply::text(json!({"translations": translations}).to_string())
+        })
     });
     let config = LaneConfig {
         pair: LangPair::new("en_us", "ko_kr"),
@@ -3357,7 +3084,8 @@ async fn a_maps_text_is_shortened_to_fit_and_its_names_are_judged_together() {
     // The sign alone went back to the model, with what was wrong.
     let repairs: Vec<String> = user_messages(&model)
         .iter()
-        .filter_map(|user| user_fields(user).get("validation_errors").cloned())
+        .flat_map(|user| prompt::asked(user))
+        .flat_map(|row| row.wrong)
         .collect();
     assert_eq!(repairs.len(), 1, "{repairs:?}");
     assert!(

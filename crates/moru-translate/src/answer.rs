@@ -1,11 +1,11 @@
 //! One row's answer: what the file gets of it, and what is wrong with it.
 
+use indexmap::IndexMap;
 use moru_core::entry::{TranslationFiller, translation_filler};
 use moru_core::glossary::{LangPair, TermRule};
 use moru_core::output::RowRule;
 use moru_core::placeholder::{self, PlaceholderError, ProtectedText};
 use moru_core::quality;
-use moru_core::validator::check_protected;
 
 use crate::rules::LabelRules;
 use crate::translator::Verdict;
@@ -57,6 +57,30 @@ pub(crate) fn finished(
     ))
 }
 
+/// The tokens an answer has too often or too rarely, for whoever puts it
+/// right.
+fn miscounted(source: &str, answer: &str) -> Vec<String> {
+    let mut counts: IndexMap<&str, (usize, usize)> = IndexMap::new();
+    for token in placeholder::tokens(source) {
+        counts.entry(token).or_default().0 += 1;
+    }
+    for token in placeholder::tokens(answer) {
+        counts.entry(token).or_default().1 += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, (wanted, there))| wanted != there)
+        .map(|(token, (wanted, there))| {
+            let how = match wanted {
+                0 => "leave it out",
+                _ if there > wanted => "write the words without it where the source does",
+                _ => "put it around the words it was around",
+            };
+            format!("{token} is there {there} times and has to be there {wanted} times: {how}")
+        })
+        .collect()
+}
+
 /// What is wrong with the answer to line `at` of `text`: a row, or all rows
 /// that are lines of one text, each with its answer. `terms` are the names
 /// its call listed.
@@ -79,7 +103,7 @@ pub(crate) fn judge(
         finished(pair, labels, (row.key, row.source), &row.text, answer)
     };
     let Ok(translated) = done(&text[at]) else {
-        let mut errors = check_protected(&row.text.protected, Some(answer));
+        let mut errors = miscounted(&row.text.protected, answer);
         if errors.is_empty() {
             errors.push("its percent signs do not match those of the source".to_owned());
         }

@@ -100,7 +100,7 @@ const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, �
 - No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Short sentences in Korean order, with the condition first.
 - A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`.
 - Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.";
-const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, people's names too. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
+const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, the names of characters too, but not user names. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
 - No hyphens or middle dots; a space between the words of a name (`서리 망치`).";
 
 const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, explanations, quests and guide books are in です・ます, and names, tasks, goals and buttons end in a noun or a plain verb（`灯籠を40個集める`、`保存`）. Dialogue takes the speech its speaker would use, with one first person throughout.";

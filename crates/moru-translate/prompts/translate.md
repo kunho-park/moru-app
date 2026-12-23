@@ -9,7 +9,7 @@ You translate the text of a Minecraft modpack or map from {source} into {target}
 ## Names
 - "Decided names" are binding. In every row that means that thing write exactly that rendering, also where the row has the name in colour, in the plural or in lower case. Only the grammar around it changes.
 - Names listed "where a row means that thing" are just as binding there and nowhere else: in `with great haste` or `a river in a dark forest` the words are only words.
-- A name that is not listed: translate it if its words say something, write it by its sound if it is only a sound, and then call the thing that everywhere in your answer. Names that share a word share its rendering. Names of people, mods, programs and brands are not translated.
+- A name that is not listed: translate it if its words say something, write it by its sound if it is only a sound, and then call the thing that everywhere in your answer. Names that share a word share its rendering. Who speaks in front of a line, as in `[Guide]:`, is translated too, the same in every line. User names, credits, mods, programs and brands stay in their own letters.
 - Never put the original behind a translation in brackets.
 
 ## Kinds of text
@@ -26,7 +26,7 @@ You translate the text of a Minecraft modpack or map from {source} into {target}
 
 ## Rows
 - A row is `number [what it is] "text"`. Headings and notes in brackets are for you; they are not translated.
-- `5.1`, `5.2`, `5.3` are one text cut into lines. Read them as one, write one text in {target}, and cut it again into as many lines where {target} pauses. A line need not have the words the original line had, but none is empty and nothing is said twice.
+- `5.1`, `5.2`, `5.3` are one text cut into lines. Read them as one, write one text in {target}, and cut it again into as many lines where {target} pauses. A line need not have the words the original line had, but none is empty and nothing is said twice. Words in colour are the exception: they stay in the line that has their tokens, and the rest is arranged around them.
 - `=` shows a row that is translated already, `~` one that is translated elsewhere. Fit in with them, but don't answer them.
 
 ## Answer

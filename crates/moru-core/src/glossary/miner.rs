@@ -7,7 +7,8 @@
 //!
 //! 1. the value of a name key (`item.modid.storm_hammer`),
 //! 2. a run of capitalised words, `Heart of the Machine`,
-//! 3. words that a colour, a book's macro or quotes set apart,
+//! 3. words that a colour, a book's macro or quotes set apart, and who
+//!    speaks in front of a line,
 //! 4. a capitalised word in the middle of a sentence,
 //! 5. a word that several names of one mod share, `Dread Hound` and `Dread
 //!    Knight`: it is one rendering or the family falls apart.
@@ -66,6 +67,11 @@ static HIGHLIGHT_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:(?:[§&](?:#[0-9A-Fa-f]{6}|[0-9A-Fa-fk-oK-O]))+|\$\((?:item|thing|mob|block|l:[^)]*|#?[0-9a-f]+)\))([^§&$\n]{2,48})(?:[§&$]|$)",
     )
     .expect("highlight pattern compiles")
+});
+
+/// Who says a line, in front of it: `[Guide]: Come in!`.
+static SPEAKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[^\p{L}\p{N}\[]*\[([^\[\]]{2,32})\]:?\s+\S").expect("speaker pattern compiles")
 });
 
 /// Quotes that set a name apart where there are no capitals to.
@@ -321,6 +327,13 @@ impl Found {
             if is_name_value(marked) && marked.chars().next().is_some_and(names_begin_with) {
                 self.mark(marked);
             }
+        }
+        if let Some(found) = SPEAKER_RE.captures(row)
+            && is_name_value(found[1].trim())
+            && let Some(speaker) = self.add(found[1].trim(), None)
+        {
+            speaker.marked = true;
+            speaker.kind.get_or_insert_with(|| "speaker".to_owned());
         }
         for found in QUOTED_RE.captures_iter(row) {
             let quoted = found[1].trim();

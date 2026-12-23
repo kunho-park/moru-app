@@ -754,3 +754,11 @@ fn values_numbered_in_their_own_order_stay_as_the_source_writes_them() {
         "전체 %2$s 중 %1$s"
     );
 }
+
+#[test]
+fn an_outline_shows_where_a_value_goes() {
+    assert_eq!(
+        outline("&6Light&r: %s kg\nHold {key}"),
+        "Light: … kg Hold …"
+    );
+}

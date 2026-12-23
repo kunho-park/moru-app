@@ -7,6 +7,7 @@ use moru_translate::previous::Previous;
 use super::budget::{Before, Chains, Member};
 use super::order::RunCrew;
 use super::*;
+use crate::models::{AiConnection, AiState};
 use crate::models::{free_api, in_use, is_local_provider, plan::is_plan};
 
 /// Who pays for a run's calls.
@@ -52,6 +53,15 @@ pub(crate) struct Offer {
     pub(crate) quote: Quote,
     /// In batches at the batch price, where the translator's route has them.
     pub(crate) slow: Option<Quote>,
+}
+
+/// Another AI that can go on with a job, and what is left at its price.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JobAi {
+    #[serde(flatten)]
+    pub(crate) ai: AiConnection,
+    pub(crate) crew: RunCrew,
+    pub(crate) quote: Quote,
 }
 
 impl Workbench {
@@ -125,6 +135,54 @@ impl Workbench {
             this.quote_rest(&job, &scan)
         })
         .await
+    }
+
+    /// Who else on this computer can go on with a job that stopped. Nobody
+    /// while the provider still works on batches it was sent: their answers
+    /// are paid for.
+    pub async fn job_ais(&self, id: String) -> Result<Vec<JobAi>, String> {
+        let mut ready = self.ai_connections().await?;
+        let this = self.clone();
+        blocking(move || {
+            let job = this.open_job(&id)?;
+            let its_own = |ai: &AiConnection| {
+                let model = job.record.model.split_once('/');
+                model.is_some_and(|(provider, _)| provider == ai.provider)
+            };
+            ready.retain(|ai| ai.state == AiState::Ready && ai.models.is_some() && !its_own(ai));
+            if ready.is_empty() || !job.checkpoint.open_remote().map_err(detail)?.is_empty() {
+                return Ok(Vec::new());
+            }
+            let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
+            let work = Work::left(&job, &scan.files, &scan.scenes).map_err(detail)?;
+            let limit = this.settings().translation.budget_usd;
+            let before = Before::of(&job);
+            let quoted = ready.into_iter().filter_map(|ai| {
+                let mut record = job.record.clone();
+                this.hand_over(&mut record, &ai.provider).ok()?;
+                let chains = this.chains(&record.model, &record.options).ok()?;
+                Some(JobAi {
+                    crew: RunCrew::of_job(&record),
+                    quote: chains.quote(&work, &record.options, limit, &before),
+                    ai,
+                })
+            });
+            Ok(quoted.collect())
+        })
+        .await
+    }
+
+    /// `record` with `provider`'s models for all that is left. The person's
+    /// own models are for the AI they use, and another one has its pair.
+    pub(super) fn hand_over(&self, record: &mut JobRecord, provider: &str) -> Result<(), String> {
+        let mut settings = self.settings();
+        if in_use(&settings) != provider {
+            settings = self.settings_with(provider)?;
+        }
+        self.run_crew(&settings, settings.preset)
+            .ok_or("ai-unknown: This AI lists no model for a translation.")?
+            .take_over(&settings, record);
+        Ok(())
     }
 
     /// What is left of `job` in `scan`, and what it asks.

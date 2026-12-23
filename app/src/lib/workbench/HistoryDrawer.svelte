@@ -73,7 +73,7 @@
       <div class="plate-list" role="list">
         {#each visible as job (job.id)}
           {@const del = canDelete(job)}
-          {@const active = job.status === 'running' || job.status === 'waiting' || job.status === 'paused' || job.status === 'needs' || job.status === 'finishing'}
+          {@const active = job.status !== 'queued' && job.status !== 'done'}
           {@const pct = job.progress != null ? Math.round(job.progress * 100) : null}
           <div class="history-row" role="listitem">
             <button type="button" class="history-open" onclick={() => { flow.openJob(job.id); onClose(); }}>

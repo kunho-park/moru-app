@@ -135,17 +135,21 @@ const work: WorkView = {
     { path: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', done: 1844, total: 2510 },
   ],
   live, fixes: 48, cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
-  others: [claude], problem: null,
+  rest: null, others: [], problem: null,
 };
 const idle = { crew: { terms: 0, translate: 0, review: 0, redo: 0 }, linesPerMinute: null, files: [] } as const;
 const waiting = (why: 'limit' | 'network' | 'retry', at: number, sure: boolean, detail: string): Partial<WorkView> => ({
-  ...idle, files: [], job: card({ status: 'waiting', minutesLeft: null, resumesAt: at }),
+  ...idle, files: [], others, job: card({ status: 'waiting', minutesLeft: null, resumesAt: at }),
   waiting: { why, at, sure, problem: { code: why, detail } },
 });
 const needs = (what: JobNeed, fix: NeedView['fix'], detail: string, cost: Cost | null = null): Partial<WorkView> => ({
   ...idle, files: [], job: card({ status: 'needs', need: what, minutesLeft: null }),
-  need: { what, fix, cost, lines: 8373, problem: { code: what, detail } },
+  need: { what, fix, problem: { code: what, detail } }, rest: cost && { lines: 8373, cost },
 });
+const others: WorkView['others'] = [
+  { ai: claude, cost: { ...included(0.05, 0.06), share: null }, minutes: [6, 9] },
+  { ai: ai('openrouter', { kind: 'key' }), cost: paid(0.14, 0.19), minutes: [5, 8] },
+];
 
 const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
 const done: DoneView = {
@@ -261,7 +265,7 @@ export const flowSamples = {
   '4-wait-limit-unsure': working(waiting('limit', now + 15 * minute, false, 'The usage limit has been reached')),
   '4-wait-network': working(waiting('network', now + minute, false, 'error sending request: dns error')),
   '4-need-signin': working(needs('sign_in', 'sign_in', 'signin-expired: The sign-in is no longer renewed.')),
-  '4-need-credit': working(needs('credit', 'top_up', 'HTTP 402: insufficient credits')),
+  '4-need-credit': working({ ...needs('credit', 'top_up', 'HTTP 402: insufficient credits'), others }),
   '4-need-price': working(needs('approval', 'see_price', '', paid(0.12, 0.18))),
   '4-need-budget': working(needs('budget', 'resume', '', paid(0.12, 0.18))),
   '4-need-folder': working(needs('folder', 'find_folder', 'The pack folder is no longer there.')),
@@ -270,6 +274,7 @@ export const flowSamples = {
   '4-need-trouble': working(needs('trouble', 'resume', 'HTTP 500: internal error')),
   '4-paused': working({ ...idle, files: [], job: card({ status: 'paused', minutesLeft: null }) }),
   '4-paused-limit': working({ ...idle, files: [], pausedBy: 'limit', goesOn: false, job: card({ status: 'paused', minutesLeft: null }) }),
+  '4-stopped': working({ ...idle, files: [], others, job: card({ status: 'stopped', minutesLeft: null }) }),
   '4-finishing': working({ ...idle, files: [], stages: stages(5), at: 'place', job: card({ status: 'finishing', progress: 0.97, minutesLeft: [1, 1], lines: { done: 14431, total: 14431 } }) }),
 
   '5-done': ended({}),

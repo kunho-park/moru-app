@@ -52,7 +52,7 @@ pub use claude_code::{ClaudeAccount, ClaudePays, ClaudeState, ClaudeStep};
 pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
-    ExportResult, FinishStep, JobDeletion, JobEvent, JobResult, JobScope, JobsEvent, Order,
+    ExportResult, FinishStep, JobAi, JobDeletion, JobEvent, JobResult, JobScope, JobsEvent, Order,
     PreviousPreview, Quote, ScanEvent, ScanSummary, ScopePreview, SeenPrice,
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};

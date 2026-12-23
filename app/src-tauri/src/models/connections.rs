@@ -224,13 +224,19 @@ impl Workbench {
 
     /// New translations use `provider`, whatever models were named before.
     pub async fn use_ai(&self, provider: String) -> Result<Settings, String> {
+        let settings = self.settings_with(&provider)?;
+        self.save_settings(settings).await
+    }
+
+    /// The person's settings with `provider` in use.
+    pub(crate) fn settings_with(&self, provider: &str) -> Result<Settings, String> {
         let pair = self
-            .model_pair(&provider)
+            .model_pair(provider)
             .ok_or("ai-unknown: This AI lists no model for a translation.")?;
         let mut settings = self.settings();
         // Only the server itself knows what it runs, and it may be off when
         // the app starts.
-        let own = provider == CUSTOM || LOCALS.contains(&&*provider);
+        let own = provider == CUSTOM || LOCALS.contains(&provider);
         settings.translate_model = if own { pair.fast } else { String::new() };
         settings.review_model.clear();
         settings.terms_model.clear();
@@ -243,8 +249,8 @@ impl Workbench {
         ] {
             settings.fallbacks.remove(&role);
         }
-        settings.ai = provider;
-        self.save_settings(settings).await
+        settings.ai = provider.to_owned();
+        Ok(settings)
     }
 
     fn claude_pair(&self) -> Option<ModelPair> {

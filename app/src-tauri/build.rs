@@ -98,6 +98,7 @@ fn main() {
             "take_existing",
             "review_job",
             "job_quote",
+            "job_ais",
             "retranslate_quote",
             "take_step",
             "relocate_job",

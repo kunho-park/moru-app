@@ -1,7 +1,9 @@
 import { beforeEach, expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type { DesktopClient, Job, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
+import { flowCopy } from './flowCopy';
+import { workRecoveryAction } from './flowView';
+import type { AiConnection, DesktopClient, Job, JobAi, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real flow runs here.
@@ -140,9 +142,45 @@ test('a job that needs a word shows its price, and going on agrees to that price
   flow.openJob(job.id);
   await Promise.resolve();
   await Promise.resolve();
-  expect(flow.work?.need).toMatchObject({ what: 'approval', fix: 'see_price', lines: 100, cost: { capUsd: 3 } });
+  expect(flow.work).toMatchObject({ need: { what: 'approval', fix: 'see_price' }, rest: { lines: 100, cost: { capUsd: 3 } } });
   await flow.fix();
   expect(orders('resume_job')).toEqual([{ id: job.id, order: { capUsd: 3, unpriced: false } }]);
+});
+
+test('another AI goes on with the same job at the price that showed with it', async () => {
+  const waits: Job = { ...job, now: { state: 'waiting', why: 'limit', at_ms: Date.now() + 60_000, sure: true, error: null } };
+  const other = (provider: string, kind: AiConnection['kind'], of: Partial<Quote>): JobAi => ({
+    provider, kind, state: 'ready', account: null, detail: null, models: { fast: `${provider}/a`, strong: `${provider}/b` },
+    crew: { ...crew, translate: `${provider}/a` }, quote: { ...quote, lines: 60, ...of },
+  });
+  const { flow, orders } = await opened([waits], {
+    job_ais: () => [other('openrouter', 'key', { cap_usd: 0.7 }), other('claude-code', 'plan', { pays: 'plan', expected_usd: null, cap_usd: null })],
+  });
+  flow.openJob(job.id);
+  await Bun.sleep(0);
+  // The one that costs nothing more comes first, and is the only one a single button may start.
+  expect(flow.work?.others.map(({ ai, cost }) => [ai.provider, cost.payer.kind, cost.capUsd])).toEqual([['claude-code', 'plan', null], ['openrouter', 'key', 0.7]]);
+  expect(workRecoveryAction(flow.work!, 'ko', flowCopy('ko'))).toMatchObject({ kind: 'resume-other', provider: 'claude-code' });
+  await flow.resumeWith('openrouter');
+  expect(orders('resume_job')).toEqual([{ id: job.id, order: { ai: 'openrouter', capUsd: 0.7, unpriced: false } }]);
+  expect(flow.work).toMatchObject({ job: { status: 'queued' }, others: [] });
+});
+
+test('a job that was given up goes on, and shows a price first only when nobody agreed to one', async () => {
+  let shown = false;
+  const { flow, orders } = await opened([{ ...job, state: 'cancelled', now: { state: 'stopped' } }], {
+    resume_job: ({ order }) => {
+      if ((order as { capUsd?: number }).capUsd === undefined) throw new Error('price-unseen: The price of this run was not shown yet.');
+      shown = true;
+      return job;
+    },
+  });
+  flow.openJob(job.id);
+  expect([flow.step, workRecoveryAction(flow.work!, 'ko', flowCopy('ko')).kind]).toEqual(['work', 'resume']);
+  await flow.resume();
+  expect([flow.work?.rest?.cost.capUsd, flow.work?.problem, shown]).toEqual([3, null, false]);
+  await flow.resume();
+  expect([orders('resume_job').length, flow.work?.job.status]).toEqual([2, 'queued']);
 });
 
 test('a job that ended while the person was elsewhere waits on the first screen until it is opened', async () => {

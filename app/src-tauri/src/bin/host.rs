@@ -314,6 +314,9 @@ enum Command {
         #[serde(default)]
         review: bool,
     },
+    JobAis {
+        id: String,
+    },
     TakeStep {
         id: String,
         step: FinishStep,
@@ -698,6 +701,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ResumeJob { id, order } => reply.finish(backend.resume_job(id, order).await),
         ReviewJob { id, order } => reply.finish(backend.review_job(id, order).await),
         JobQuote { id, scope, review } => reply.finish(backend.job_quote(id, scope, review).await),
+        JobAis { id } => reply.finish(backend.job_ais(id).await),
         TakeStep {
             id,
             step,

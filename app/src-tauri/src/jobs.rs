@@ -53,7 +53,7 @@ pub(crate) use keeper::{Keeper, Now};
 pub use order::{Order, SeenPrice};
 pub(crate) use order::{RunCrew, over_usd};
 pub use previous::PreviousPreview;
-pub use quotes::Quote;
+pub use quotes::{JobAi, Quote};
 pub use removal::JobDeletion;
 pub(crate) use removal::sweep_deleted;
 pub use scope::{JobScope, ScopePreview};

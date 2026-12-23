@@ -37,6 +37,7 @@ pub(crate) struct Refusal {
 
 /// An OpenAI-compatible server: `custom/…` models are paid ones to the app,
 /// at a price nobody knows; `ollama/…` ones are local.
+#[derive(Clone)]
 pub(crate) struct ModelServer {
     pub(crate) origin: Url,
     state: Arc<ServerState>,
@@ -224,6 +225,14 @@ async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
 
 async fn answer(mut stream: TcpStream, state: Arc<ServerState>) -> Option<()> {
     let (first, body) = read_request(&mut stream).await?;
+    let models = match first.split(' ').nth(1)? {
+        "/api/tags" => Some(json!({"models": [{"name": "fixture"}]})),
+        "/v1/models" => Some(json!({"data": [{"id": "fixture"}]})),
+        _ => None,
+    };
+    if let Some(models) = models {
+        return respond(&mut stream, 200, "application/json", &models.to_string()).await;
+    }
     let ollama = first.starts_with("POST /api/chat ");
     if !ollama && !first.starts_with("POST /v1/chat/completions ") {
         return respond(&mut stream, 404, "application/json", "{}").await;

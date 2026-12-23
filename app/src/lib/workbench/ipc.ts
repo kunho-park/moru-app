@@ -209,6 +209,8 @@ export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | n
 /** The choices a run starts with and the price its button showed; one left out is the person's usual. */
 export type Order = {
   preset?: Preset; review?: ReviewDepth; apply?: boolean; share?: boolean; slow?: boolean; scope?: Scope;
+  /** The provider that takes a job over that goes on. */
+  ai?: string;
   capUsd?: number | null; unpriced?: boolean;
 };
 export type SeenPrice = { capUsd: number | null; unpriced: boolean };
@@ -491,6 +493,8 @@ export type AiConnection = {
   detail: string | null;
   models: { fast: string; strong: string } | null;
 };
+/** An AI that can go on with a job, and what is left at its price. */
+export type JobAi = AiConnection & { crew: JobCrew; quote: Quote };
 /** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
  * AI's credit or sign-in, a model that is gone, the pack's folder, another version of the pack, nothing left to
  * translate, a refused batch, a full disk, or a run that failed again and again. */
@@ -559,6 +563,8 @@ type Commands = {
   /** Read a finished translation over again. */
   review_job: [JobArg & { order: Order }, Job];
   job_quote: [JobArg & { scope: Scope | null; review: boolean }, Quote];
+  /** Who else here can go on with a job that stopped. */
+  job_ais: [JobArg, JobAi[]];
   /** `gameClosed`: the person's own word. */
   take_step: [JobArg & { step: FinishStep; gameClosed: boolean }, Job];
   relocate_job: [JobArg, Job | null];

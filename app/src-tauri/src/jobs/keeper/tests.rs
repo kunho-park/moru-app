@@ -1,11 +1,15 @@
 use std::collections::BTreeSet;
 
+use std::sync::atomic::AtomicBool;
+
+use moru_translate::job::{RemoteEnd, RemoteRecord};
+
 use super::super::fixtures::{
-    Answer, Heard, ModelServer, Refusal, Told, events, go_on, listen, open, open_told, run,
+    Answer, Heard, ModelServer, Refusal, Told, events, go_on, listen, open, open_told, react, run,
     unpriced, write_pack,
 };
 use super::super::order::{Approved, LIMIT_UNHELD, NEEDS_APPROVAL, PRICE_UNSEEN};
-use super::super::quotes::Pays;
+use super::super::quotes::{JobAi, Pays};
 use super::*;
 
 /// Bills money at a price nobody knows.
@@ -309,7 +313,7 @@ async fn a_job_the_person_paused_stopped_or_deleted_stays_that_way() {
         let paused = Paused::by(NO_TIME).await;
         paused.server.answers(Answer::Echo);
         let controls = paused.wb.clone();
-        let _heard = super::super::fixtures::react(&paused.wb, move |event| {
+        let _heard = react(&paused.wb, move |event| {
             if event["message"]["phase"] == "memory" {
                 stop(&controls, event["id"].as_str().unwrap()).unwrap();
             }
@@ -326,6 +330,132 @@ async fn a_job_the_person_paused_stopped_or_deleted_stays_that_way() {
         .await
         .unwrap();
     assert_eq!(paused.after(100 * HOUR_MS).await, (false, 0));
+}
+
+/// What the pack has for a model without the mod everyone leaves out.
+const LINES: usize = 4;
+
+/// A job of `model` that has its first line, and `then` happens.
+async fn after_a_line(
+    model: &str,
+    then: impl Fn(&Workbench, &ModelServer, &str) + Send + Sync + 'static,
+) -> (tempfile::TempDir, ModelServer, Workbench, Job) {
+    let root = tempfile::tempdir().unwrap();
+    write_pack(&root.path().join("pack"));
+    let server = ModelServer::start().await;
+    let wb = open(root.path(), &server, model).await;
+    let mut settings = wb.settings();
+    settings.translation.batch_size = 1;
+    settings.translation.max_concurrent = Some(1);
+    wb.save_settings(settings).await.unwrap();
+    let once = AtomicBool::new(true);
+    let (controls, answers) = (wb.clone(), server.clone());
+    let _heard = react(&wb, move |event| {
+        if event["message"]["event"] == "entry_done" && once.swap(false, Ordering::SeqCst) {
+            then(&controls, &answers, event["id"].as_str().unwrap());
+        }
+    });
+    let job = run(&wb, unpriced()).await;
+    (root, server, wb, job)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_the_person_gave_up_is_picked_up_where_it_stopped() {
+    let gives_up = |wb: &Workbench, _: &ModelServer, id: &str| wb.cancel_job(id).unwrap();
+    let (_root, server, wb, job) = after_a_line(PAID, gives_up).await;
+    assert_eq!((job.state, job.now), (JobState::Cancelled, Now::Stopped));
+    let before = server.take_lines();
+    assert!(!before.is_empty() && before.len() < LINES, "{before:?}");
+    assert!(!wb.run_due(now_ms() + 100 * HOUR_MS).await);
+
+    let left = wb.job_quote(job.id.clone(), None, false).await.unwrap();
+    assert_eq!(left.lines, LINES - before.len());
+    // Nothing was approved since, and what was still holds.
+    let job = go_on(&wb, &job.id, Order::default()).await;
+    assert_eq!((job.state, job.now), (JobState::Completed, Now::Done));
+    let rest = server.take_lines();
+    assert!(before.is_disjoint(&rest), "{before:?} and {rest:?}");
+    assert_eq!(before.len() + rest.len(), LINES);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_ai_goes_on_where_the_first_had_to_stop() {
+    let out_of_credit =
+        |_: &Workbench, server: &ModelServer, _: &str| server.answers(Answer::Refuse(NO_CREDIT));
+    let (_root, server, wb, job) = after_a_line(PAID, out_of_credit).await;
+    assert_eq!(job.state, JobState::Paused);
+    let before = server.take_lines();
+    assert!(!before.is_empty(), "it had begun");
+
+    let others = wb.job_ais(job.id.clone()).await.unwrap();
+    let local = |ai: &&JobAi| ai.ai.provider == "ollama";
+    let local = others.iter().find(local).expect("it runs here");
+    assert!(others.iter().all(|ai| ai.ai.provider != "custom"));
+    assert_eq!(local.crew.translate, "ollama/fixture");
+    assert_eq!(local.crew.depth, job.crew.depth);
+    assert_eq!(local.quote.pays, Pays::Nothing);
+    assert_eq!(local.quote.lines, LINES - before.len());
+
+    server.answers(Answer::Echo);
+    let with = |ai: &str| Order {
+        ai: Some(ai.into()),
+        ..Order::default()
+    };
+    let job = go_on(&wb, &job.id, with("ollama")).await;
+    assert_eq!(job.state, JobState::Completed);
+    assert_eq!(job.crew, local.crew);
+    let rest = server.take_lines();
+    assert!(before.is_disjoint(&rest), "{before:?} and {rest:?}");
+    assert_eq!(before.len() + rest.len(), LINES);
+    // The next translation is with the AI the person chose.
+    assert_eq!(wb.settings().translate_model, PAID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ai_that_bills_takes_over_only_at_a_price_that_was_shown() {
+    let pause = |wb: &Workbench, _: &ModelServer, id: &str| wb.pause_job(id).unwrap();
+    let (_root, server, wb, job) = after_a_line("ollama/fixture", pause).await;
+    assert_eq!(job.now, Now::Paused { why: None });
+    let others = wb.job_ais(job.id.clone()).await.unwrap();
+    let paid = |ai: &&JobAi| ai.ai.provider == "custom";
+    let paid = others.iter().find(paid).expect("its server answers");
+    assert_eq!(paid.crew.translate, PAID);
+    assert_eq!(paid.quote.unpriced.as_deref(), Some(PAID));
+
+    let hand = |price: Order| Order {
+        ai: Some("custom".into()),
+        ..price
+    };
+    let refused = wb.resume_job(job.id.clone(), hand(Order::default())).await;
+    assert_eq!(refused.err().as_deref(), Some(PRICE_UNSEEN));
+    let same = super::super::fixtures::now(&wb, &job.id);
+    assert_eq!(
+        (same.state, same.crew.translate),
+        (JobState::Paused, job.crew.translate)
+    );
+
+    // Batches the first one still works on are paid for: nobody else starts
+    // on their lines.
+    let journal = wb.open_job(&job.id).unwrap().checkpoint;
+    let sent: RemoteRecord = serde_json::from_value(serde_json::json!({
+        "intent": "a1", "provider": "ollama", "model": "ollama/fixture", "custom_ids": ["a"],
+        "reserved_usd": 0.1, "submitted_ms": 1,
+    }))
+    .unwrap();
+    journal.record_remote(&sent).unwrap();
+    assert!(wb.job_ais(job.id.clone()).await.unwrap().is_empty());
+    let refused = wb.resume_job(job.id.clone(), hand(unpriced())).await;
+    assert!(refused.err().unwrap().starts_with("batches-out: "));
+    journal
+        .record_remote_end("a1", RemoteEnd::Unsent, None)
+        .unwrap();
+
+    server.take_lines();
+    let job = go_on(&wb, &job.id, hand(unpriced())).await;
+    assert_eq!(
+        (job.state, &*job.crew.translate),
+        (JobState::Completed, PAID)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

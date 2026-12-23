@@ -196,11 +196,10 @@ export type Crew = { terms: number; translate: number; review: number; redo: num
 export type NeedView = {
   what: JobNeed;
   fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' | 'find_folder' | 'check_again' | 'resume' | 'other_pack';
-  /** What going on comes to; null while it is worked out or when nothing is billed. */
-  cost: Cost | null;
-  lines: number | null;
   problem: Problem | null;
 };
+/** An AI that can go on with the job from here, and what is left at its price. */
+export type OtherAi = { ai: AiConnection; cost: Cost; minutes: Range | null };
 export type WorkView = {
   job: JobCard;
   /** Nothing is sent yet: the run gets ready. */
@@ -230,8 +229,10 @@ export type WorkView = {
   pausedBy: 'limit' | null;
   goesOn: boolean;
   need: NeedView | null;
-  /** AIs that could go on with it now. */
-  others: AiConnection[];
+  /** What is left and what it comes to, where that has to show before the job goes on. */
+  rest: { lines: number; cost: Cost } | null;
+  /** The ones that cost nothing more first. */
+  others: OtherAi[];
   problem: Problem | null;
 };
 
@@ -352,6 +353,7 @@ export interface Flow {
   begin(): Promise<void>;
 
   pause(): Promise<void>;
+  /** Also one that was given up. */
   resume(): Promise<void>;
   /** Give it up; what was translated stays. */
   cancel(): Promise<void>;
@@ -359,7 +361,7 @@ export interface Flow {
   setAtOnce(requests: number): Promise<void>;
   /** The need's one action. */
   fix(): Promise<void>;
-  /** Go on with another AI. */
+  /** Go on with one of the others, at the price that shows with it. */
   resumeWith(provider: string): Promise<void>;
 
   /** Put into the game, or share, now. `gameClosed`: the person's own word. */

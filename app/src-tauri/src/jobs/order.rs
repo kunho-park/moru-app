@@ -33,6 +33,9 @@ pub struct Order {
     pub share: Option<bool>,
     pub slow: Option<bool>,
     pub scope: Option<Scope>,
+    /// The provider that takes a job over from here on; only for one that
+    /// goes on.
+    pub ai: Option<String>,
     #[serde(flatten)]
     pub price: SeenPrice,
 }
@@ -104,6 +107,28 @@ impl RunCrew {
             merge: options.merge_model.as_ref().unwrap_or(review).clone(),
             depth: options.review,
         }
+    }
+
+    /// Everything `record` still has to do is this crew's. What the person
+    /// chose about the translation itself stays.
+    pub(crate) fn take_over(self, settings: &Settings, record: &mut JobRecord) {
+        let own = self.options(settings, Some(false));
+        record.options = JobOptions {
+            reasoning_effort: own.reasoning_effort,
+            fallbacks: own.fallbacks,
+            terms_model: own.terms_model,
+            terms_effort: own.terms_effort,
+            terms_fallbacks: own.terms_fallbacks,
+            review_model: own.review_model,
+            review_effort: own.review_effort,
+            review_fallbacks: own.review_fallbacks,
+            merge_model: own.merge_model,
+            merge_effort: own.merge_effort,
+            merge_fallbacks: own.merge_fallbacks,
+            slow: false,
+            ..std::mem::take(&mut record.options)
+        };
+        record.model = self.translate;
     }
 
     /// Have every line of a job that `translate` translated read by this

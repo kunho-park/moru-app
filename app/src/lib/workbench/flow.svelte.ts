@@ -1,12 +1,12 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   usualPreset, type ChatRun, type ChatRunOf, type CheckView, type ConnectView, type Cost, type DoneView, type Flow, type FollowUp,
-  type JobCard, type JobStatus, type NeedView, type Offer, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
+  type JobCard, type JobStatus, type NeedView, type Offer, type OtherAi, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
   type StageId, type StartView, type Step, type WorkView,
 } from './flow';
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
-  basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobNeed,
+  basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobNeed,
   type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type RowId, type Scan, type Scope,
   type ScopePreview, type SpeechLevel, type StepView, type TermStyle, type TextKind,
 } from './ipc';
@@ -67,7 +67,11 @@ export class LiveFlow implements Flow {
   #progress = new SvelteMap<string, JobProgress>();
   #unseen = new SvelteSet<string>();
   #stopping = $state.raw<{ id: string; how: 'pause' | 'cancel' } | null>(null);
-  #needs = new SvelteMap<string, Quote>();
+  /** What is left of a job that has to show its price first. */
+  #rest = new SvelteMap<string, Quote>();
+  #others = new SvelteMap<string, JobAi[]>();
+  /** A job that needs an AI while the person chooses one. */
+  #wantsAi: string | null = null;
   #finished = new SvelteMap<string, Finished>();
   #retrying = $state.raw<DoneView['retry']['running']>(null);
   #retried = $state<number | null>(null);
@@ -114,6 +118,13 @@ export class LiveFlow implements Flow {
     try {
       this.wb.settings = await this.wb.client.call('use_ai', { provider });
       this.wb.setup = false;
+      const job = this.wb.jobs.find(job => job.id === this.#wantsAi);
+      if (job && this.step === 'connect') {
+        this.openJob(job.id);
+        await this.#askOthers(job);
+        if (this.work?.others.some(other => other.ai.provider === provider && other.cost.payer.kind !== 'key')) await this.resumeWith(provider);
+        return;
+      }
       if (this.step === 'connect') this.step = this.#look?.scan ? 'start' : 'packs';
       await this.#recount();
     } catch (error) { this.#trying = { provider, problem: problemOf(error) }; }
@@ -167,14 +178,13 @@ export class LiveFlow implements Flow {
   }
 
   /** Who pays when `provider` answers. */
-  #payer(provider: string): Payer {
-    const row = this.#found?.find(row => row.provider === provider);
+  #payer(provider: string, row = this.#found?.find(row => row.provider === provider)): Payer {
     if (row?.kind === 'local' || isLocalModel(`${provider}/`)) return { kind: 'free', provider, account: null };
     if (row?.kind === 'plan' || (!row && isAccount(`${provider}/`))) return { kind: 'plan', provider, account: row?.account ?? null };
     return { kind: provider === 'claude-code' && row ? 'organization' : 'key', provider, account: row?.account ?? null };
   }
-  #cost(quote: Quote | null, model: string): Cost {
-    const payer = this.#payer(model.split('/', 1)[0] ?? '');
+  #cost(quote: Quote | null, model: string, ai?: AiConnection): Cost {
+    const payer = this.#payer(model.split('/', 1)[0] ?? '', ai);
     const left = quote?.cap_usd == null ? null : quote.cap_usd - quote.spent_usd;
     const expected = quote?.expected_usd ?? null;
     return {
@@ -262,12 +272,28 @@ export class LiveFlow implements Flow {
       if (looked) { this.step = 'done'; void this.#readFinished(job.id); }
       else if (job.after?.files.state === 'done' && !this.#finished.has(job.id) && Date.now() - job.updated_ms < 60_000) this.#unseen.add(job.id);
     } else if (looked) this.step = 'work';
+    if (['running', 'queued', 'done'].includes(job.now.state)) {
+      this.#rest.delete(job.id);
+      this.#others.delete(job.id);
+      return;
+    }
     if (job.now.state === 'needs') void this.#askPrice(job);
+    if (looked && !this.#others.has(job.id)) void this.#askOthers(job);
   }
   async #askPrice(job: Job): Promise<void> {
     if (job.now.state !== 'needs' || fixes[job.now.what] !== 'see_price') return;
-    try { this.#needs.set(job.id, await this.wb.client.call('job_quote', { id: job.id, scope: null, review: false })); }
-    catch { this.#needs.delete(job.id); }
+    await this.#price(job.id);
+  }
+  async #price(id: string): Promise<void> {
+    try { this.#rest.set(id, await this.wb.client.call('job_quote', { id, scope: null, review: false })); }
+    catch { this.#rest.delete(id); }
+  }
+  /** Who else could go on with a job that stands still. */
+  async #askOthers(job: Job): Promise<void> {
+    if (job.is_mock || job.taken || ['running', 'queued', 'done'].includes(job.now.state)) return;
+    const others = await this.wb.client.call('job_ais', { id: job.id }).catch(() => []);
+    const still = this.wb.jobs.find(other => other.id === job.id);
+    if (still && !['running', 'queued', 'done'].includes(still.now.state)) this.#others.set(job.id, others);
   }
 
   // --- what to translate ---
@@ -511,6 +537,7 @@ export class LiveFlow implements Flow {
 
   go(step: 'packs' | 'connect'): void {
     this.#problem = null;
+    this.#wantsAi = null;
     this.step = step;
     if (step === 'connect') void this.findAi();
   }
@@ -523,15 +550,16 @@ export class LiveFlow implements Flow {
     this.#unseen.delete(id);
     this.wb.showJob(id);
     this.step = job.now.state === 'done' ? 'done' : 'work';
-    if (this.step === 'done') void this.#readFinished(id);
-    else void this.#askPrice(job);
+    if (this.step === 'done') { void this.#readFinished(id); return; }
+    void this.#askPrice(job);
+    void this.#askOthers(job);
   }
   get work(): WorkView | null {
     const job = this.#jobAt;
     if (!job || job.now.state === 'done') return null;
     const heard = this.#progress.get(job.id);
     const { now } = job;
-    const quote = this.#needs.get(job.id) ?? null;
+    const rest = this.#rest.get(job.id);
     const running = now.state === 'running';
     const model = job.crew.translate;
     const busy = new Set([...(heard?.open.values() ?? [])].map(({ file }) => file));
@@ -546,12 +574,12 @@ export class LiveFlow implements Flow {
       switched: heard?.switched ?? {},
       waiting: now.state === 'waiting' ? { why: now.why, at: now.at_ms, sure: now.sure, problem: now.error ? problemOf(now.error) : null } : null,
       pausedBy: now.state === 'paused' && now.why && now.why !== 'user' ? 'limit' : null, goesOn: job.goes_on,
-      need: now.state === 'needs' ? {
-        what: now.what, fix: fixes[now.what], cost: quote && this.#cost(quote, model), lines: quote?.lines ?? null,
-        problem: now.error ? problemOf(now.error) : null,
-      } : null,
-      // A job keeps the models it began with; another AI starts a new one.
-      others: [],
+      need: now.state === 'needs' ? { what: now.what, fix: fixes[now.what], problem: now.error ? problemOf(now.error) : null } : null,
+      rest: rest ? { lines: rest.lines, cost: this.#cost(rest, model) } : null,
+      others: (this.#others.get(job.id) ?? []).map(({ crew, quote, ...ai }): OtherAi => ({
+        ai, cost: this.#cost(quote, crew.translate, ai), minutes: quote.minutes,
+      })).toSorted((a, b) => Number(a.cost.payer.kind === 'key' || a.cost.payer.kind === 'organization') -
+        Number(b.cost.payer.kind === 'key' || b.cost.payer.kind === 'organization')),
       problem: this.#problem,
     };
   }
@@ -572,17 +600,21 @@ export class LiveFlow implements Flow {
   pause(): Promise<void> { return this.#stop('pause'); }
   cancel(): Promise<void> { return this.#stop('cancel'); }
   async #goOn(job: Job, order: Order): Promise<void> {
-    await this.#tell(job, async () => this.wb.keep(await this.wb.client.call('resume_job', { id: job.id, order })));
+    await this.#tell(job, async () => {
+      const going = await this.wb.client.call('resume_job', { id: job.id, order });
+      this.wb.keep(going);
+      this.#follow(going);
+    });
   }
   async resume(): Promise<void> {
     const job = this.#jobAt;
     if (!job) return;
-    const seen = this.#needs.get(job.id);
+    const seen = this.#rest.get(job.id);
     await this.#goOn(job, seen ? { capUsd: seen.cap_usd, unpriced: seen.unpriced !== null } : {});
-    // A price nobody showed yet: it shows now, on the button that goes on.
+    // A price nobody showed yet: it shows now, by the button that goes on.
     if (this.#problem?.code === 'price-unseen') {
-      try { this.#needs.set(job.id, await this.wb.client.call('job_quote', { id: job.id, scope: null, review: false })); }
-      catch { /* The refusal stays on the screen. */ }
+      this.#problem = null;
+      await this.#price(job.id);
     }
   }
   async setGoesOn(on: boolean): Promise<void> { if (this.#job) await this.wb.setAutoResume(this.#job, on); }
@@ -597,7 +629,10 @@ export class LiveFlow implements Flow {
     switch (fixes[job.now.what]) {
       case 'sign_in': if (isAccount(`${provider}/`)) await this.signIn(provider); else this.go('connect'); break;
       case 'top_up': await this.wb.openBilling(job.crew.translate); break;
-      case 'choose_ai': this.go('connect'); break;
+      case 'choose_ai':
+        this.go('connect');
+        this.#wantsAi = job.id;
+        break;
       case 'other_pack': this.go('packs'); break;
       case 'find_folder':
         await this.#tell(job, async () => { const found = await this.wb.client.call('relocate_job', { id: job.id }); if (found) this.wb.keep(found); });
@@ -605,13 +640,10 @@ export class LiveFlow implements Flow {
       default: await this.resume();
     }
   }
-  /** The job keeps what it has; a new one of the pack takes its lines over from the memory. */
   async resumeWith(provider: string): Promise<void> {
     const job = this.#jobAt;
-    if (!job) return;
-    await this.useAi(provider);
-    const pack = this.wb.launchers?.instances.find(pack => pack.path === job.modpack);
-    if (pack) await this.pickPack(pack.id); else await this.pickFolder();
+    const quote = job && this.#others.get(job.id)?.find(ai => ai.provider === provider)?.quote;
+    if (job && quote) await this.#goOn(job, { ai: provider, capUsd: quote.cap_usd, unpriced: quote.unpriced !== null });
   }
 
   // --- done ---

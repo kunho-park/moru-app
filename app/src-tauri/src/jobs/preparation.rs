@@ -23,6 +23,8 @@ use crate::translation_defaults::MAX_CONCURRENT;
 
 pub(super) mod community;
 
+const BATCHES_OUT: &str =
+    "batches-out: The provider still works on batches it was sent. They are paid for.";
 const VERSION_CHANGED: &str =
     "version-changed: The pack is another version now. Start a new translation for it.";
 
@@ -110,10 +112,10 @@ impl Workbench {
         .await
     }
 
-    /// Go on with a job that stopped, or that has more to do under
-    /// `order.scope`. What the order leaves out stays as the job has it; a
-    /// price that was shown is the new cap, and without one the old cap
-    /// holds.
+    /// Go on with a job that stopped, whoever stopped it, or that has more to
+    /// do under `order.scope`, with `order.ai` when another AI takes over.
+    /// What the order leaves out stays as the job has it; a price that was
+    /// shown is the new cap, and without one the old cap holds.
     pub async fn resume_job(&self, id: String, order: Order) -> Result<Job, String> {
         self.go_again(id, order, false).await
     }
@@ -135,8 +137,14 @@ impl Workbench {
             }
             made_here(&job)?;
             let finished = job.record.state == JobState::Completed;
-            if job.record.state == JobState::Cancelled || (review && !finished) {
-                return Err("Only a job that stopped or finished can go on.".into());
+            if review && !finished {
+                return Err("Only a finished translation can be read over.".into());
+            }
+            if let Some(provider) = &order.ai {
+                if !job.checkpoint.open_remote().map_err(detail)?.is_empty() {
+                    return Err(BATCHES_OUT.into());
+                }
+                this.hand_over(&mut job.record, provider)?;
             }
             let before = Approved::load(&job.dir);
             let mut was = before.as_ref().map_or(Was::Unfinished, |before| before.was);
@@ -202,7 +210,8 @@ impl Workbench {
         let scope = record.options.scope.as_ref();
         let chains = self.chains(&record.model, &record.options)?;
         let shown = order.price.cap_usd.is_some() || order.price.unpriced;
-        if shown || chains.pays() != Pays::Money {
+        // What was agreed to for one AI says nothing about another.
+        if shown || chains.pays() != Pays::Money || order.ai.is_some() {
             self.check_price(&chains, &order.price)?;
             return Ok(Approved::new(order.price, scope));
         }

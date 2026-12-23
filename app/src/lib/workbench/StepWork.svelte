@@ -3,8 +3,8 @@
   import { createSubscriber } from 'svelte/reactivity';
   import type { Flow, LiveLine, StageView } from './flow';
   import { aiDisplayName, fixCategoryLabel, flowCopy, fmt, problemText, stageLabel, withInstrument } from './flowCopy';
-  import { duration, price, usd } from './flowFigures';
-  import { aiBillingNote, formatCountdown, wholeRunProgress, workRecoveryAction } from './flowView';
+  import { duration, price } from './flowFigures';
+  import { aiBillingNote, formatCapLine, formatCountdown, formatOfferPrice, formatOfferTime, wholeRunProgress, workRecoveryAction } from './flowView';
   import type { Locale } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { modelName, providerName } from './providers';
@@ -159,11 +159,10 @@
           </div>
         {/if}
 
-        {#if work.need?.cost?.usd && work.need.cost.capUsd != null}
-          {@const p = price(work.need.cost.usd, locale)}
+        {#if work.rest && recovery.kind !== 'none'}
           <div class="plate plate-pad cost-callout">
-            <strong>{p.about}</strong>
-            <span class="fact-line">US{p.usd} · {t.detailCapExact.replace('{cap}', usd(work.need.cost.capUsd))}</span>
+            <strong>{formatOfferPrice(work.rest.cost, locale, t).primary}</strong>
+            <span class="fact-line">{formatCapLine(work.rest.cost, t)}</span>
           </div>
         {/if}
 
@@ -191,9 +190,11 @@
             {#if recovery.kind === 'resume-other'}
               <button type="button" class="btn btn-secondary" onclick={() => void flow.resume()}>{t.ctaCheckNow}</button>
             {/if}
-            <button type="button" class="btn btn-danger-ghost" onclick={() => onRequestCancel ? onRequestCancel() : void flow.cancel()}>
-              {t.ctaStop}
-            </button>
+            {#if work.job.status !== 'stopped'}
+              <button type="button" class="btn btn-danger-ghost" onclick={() => onRequestCancel ? onRequestCancel() : void flow.cancel()}>
+                {t.ctaStop}
+              </button>
+            {/if}
           </div>
           {#if work.waiting}
             <div class="plate auto-resume-row">
@@ -252,14 +253,18 @@
           <div class="plate plate-pad alt-ai-panel">
             <h2 class="alt-heading">{t.otherAisTitle}</h2>
             <div class="choice-stack">
-              {#each work.others as alt (alt.provider)}
+              {#each work.others as { ai, cost, minutes } (ai.provider)}
+                {@const about = formatOfferPrice(cost, locale, t)}
                 <div class="alt-ai-row">
                   <div class="choice-text">
-                    <span class="choice-title">{aiDisplayName(alt.provider, t, providerName)}</span>
-                    <span class="choice-sub">{aiBillingNote(alt, t)}</span>
+                    <span class="choice-title">{aiDisplayName(ai.provider, t, providerName)}</span>
+                    <span class="choice-sub">
+                      {cost.payer.kind === 'key' || cost.payer.kind === 'organization'
+                        ? `${about.primary} · ${formatCapLine(cost, t)}` : aiBillingNote(ai, t)}{minutes ? ` · ${formatOfferTime(minutes, locale, t)}` : ''}
+                    </span>
                   </div>
-                  <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.resumeWith(alt.provider)}>
-                    {t.useThisAi}
+                  <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.resumeWith(ai.provider)}>
+                    {t.ctaContinueWithThis}
                   </button>
                 </div>
               {/each}

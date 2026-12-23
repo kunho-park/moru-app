@@ -187,7 +187,7 @@ export type WorkRecoveryAction =
 export function workRecoveryAction(work: WorkView, locale: Locale, t: FlowCopy): WorkRecoveryAction {
   if (work.need) {
     const { title, sub } = needCopy(work.need.what, t);
-    const lines = work.need.lines != null ? new Intl.NumberFormat(locale).format(work.need.lines) : '';
+    const lines = work.rest ? new Intl.NumberFormat(locale).format(work.rest.lines) : '';
     const danger = work.need.what === 'folder' || work.need.what === 'disk' || work.need.what === 'trouble';
     return {
       kind: 'fix',
@@ -201,13 +201,16 @@ export function workRecoveryAction(work: WorkView, locale: Locale, t: FlowCopy):
     const title = work.waiting.why === 'limit' ? t.workWaitLimitTitle
       : work.waiting.why === 'network' ? t.workWaitNetworkTitle
       : t.workWaitRetryTitle;
-    const alt = work.waiting.why === 'limit' ? work.others.find((ai) => ai.state === 'ready') : undefined;
+    // One that bills is the person's to choose, at its price.
+    const alt = work.waiting.why === 'limit' ? work.others.find(({ cost }) => cost.payer.kind === 'free' || cost.payer.kind === 'plan') : undefined;
     if (alt) {
-      const name = aiDisplayName(alt.provider, t, providerName);
-      return { kind: 'resume-other', provider: alt.provider, label: fmt(t.ctaContinueOtherAi, { name: withInstrument(name, locale) }), tone: 'warn', title };
+      const { provider } = alt.ai;
+      const name = withInstrument(aiDisplayName(provider, t, providerName), locale);
+      return { kind: 'resume-other', provider, label: fmt(t.ctaContinueOtherAi, { name }), tone: 'warn', title };
     }
     return { kind: 'check-now', label: t.ctaCheckNow, tone: 'warn', title };
   }
+  if (work.job.status === 'stopped') return { kind: 'resume', label: t.ctaResume, tone: 'info', title: t.workStoppedTitle };
   if (work.job.status === 'paused') {
     return {
       kind: 'resume',

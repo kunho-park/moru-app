@@ -23,7 +23,7 @@ use moru_desktop::{
 };
 use moru_desktop::{ClaudeAccount, ClaudeStep, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
-use moru_desktop::{FinishStep, JobScope, JobsEvent, Order, Quote, SeenPrice};
+use moru_desktop::{FinishStep, JobAi, JobScope, JobsEvent, Order, Quote, SeenPrice};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{ScanEvent, ScopePreview};
@@ -266,6 +266,7 @@ commands! {
     resume_job(id: String, order: Order) -> Job;
     review_job(id: String, order: Order) -> Job;
     job_quote(id: String, scope: Option<Scope>, review: bool) -> Quote;
+    job_ais(id: String) -> Vec<JobAi>;
     retranslate_quote(id: String, rows: Vec<RowId>) -> Quote;
     take_step(id: String, step: FinishStep, game_closed: bool) -> Job;
     relocate_job(id: String) -> Option<Job>;
@@ -666,6 +667,7 @@ fn main() -> std::process::ExitCode {
             take_existing,
             review_job,
             job_quote,
+            job_ais,
             retranslate_quote,
             take_step,
             relocate_job,

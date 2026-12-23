@@ -264,9 +264,6 @@ impl Workbench {
             if this.is_mock(&job) {
                 return Err("A scripted test job keeps what it started with.".into());
             }
-            if job.record.state == JobState::Cancelled {
-                return Err("A stopped job cannot run again.".into());
-            }
             let scope = scope.normalized();
             let before = job.record.options.scope.clone().unwrap_or_default();
             if scope == before {

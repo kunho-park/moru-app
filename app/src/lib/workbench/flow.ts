@@ -58,8 +58,8 @@ export type ConnectView = {
   /** The provider new translations use. */
   using: string | null;
   signIn: SignInView | null;
-  /** A key or a server is being tried, or what came of it. */
-  trying: { provider: string; problem: Problem | null } | null;
+  /** A key or a server is being tried, or an AI that was picked, and what came of it. */
+  trying: { provider: string; how: 'key' | 'pick'; problem: Problem | null } | null;
 };
 
 // --- jobs, wherever they show ---------------------------------------------------------
@@ -80,6 +80,8 @@ export type JobCard = {
   /** When it goes on by itself, Unix ms. */
   resumesAt: number | null;
   need: JobNeed | null;
+  /** What it goes on after by itself. */
+  waits: 'limit' | 'network' | 'retry' | null;
   /** It ended while nobody looked. */
   unseen: boolean;
   applied: boolean;
@@ -91,8 +93,9 @@ export type JobCard = {
 
 // --- 1. what to translate -------------------------------------------------------------
 
-/** `new`: never translated. `shared`: moru.gg has it. `updated`: translated, and the pack is another version now. */
-export type PackState = 'new' | 'shared' | 'updated' | 'translated';
+/** `new`: never translated. `shared`: moru.gg has it. `updated`: translated, and the pack is another version now. `open`: a
+ * job on it is not through. */
+export type PackState = 'new' | 'shared' | 'updated' | 'translated' | 'open';
 export type PackRow = PackFacts & {
   id: string;
   launcher: LauncherId;
@@ -100,10 +103,8 @@ export type PackRow = PackFacts & {
   state: PackState;
   /** Its translation is in the game. */
   applied: boolean;
-  /** New lines in an updated pack, once they were counted. */
-  newLines: number | null;
   shared: ExistingTranslation | null;
-  /** The newest job on it. */
+  /** The job its state is about. */
   job: JobCard | null;
 };
 export type LauncherFolder = { launcher: LauncherId; path: string | null; custom: boolean; packs: number; problem: Problem | null };
@@ -122,18 +123,22 @@ export type PacksView = {
 
 // --- 2. looking at it -----------------------------------------------------------------
 
-export type CheckView = { pack: PackFacts } & (
+export type CheckView = { pack: PackFacts; source: string; target: string } & Looked;
+/** What came of looking at a pack. */
+export type Looked =
   /** `total`: unknown until the folder was walked. `found`: files with text, by what it is for. */
   | { state: 'checking'; done: number; total: number | null; found: Partial<Record<TextKind, number>> }
+  /** The pack is in the language it would be translated into, or says none: the person picks the two. */
+  | { state: 'languages' }
   /** moru.gg has a translation of this pack. `lines`: what translating it anew would send. */
-  | { state: 'shared'; shared: ExistingTranslation; lines: number; taking: { bytes: number; total: number | null } | 'applying' | null;
-      problem: Problem | null }
+  | { state: 'shared'; shared: ExistingTranslation; lines: number; taking: 'downloading' | 'applying' | null; problem: Problem | null }
   /** moru.gg has a translation that fits this map, whole or in part. */
   | { state: 'shared_map'; shared: SharedMap; taking: boolean; problem: Problem | null }
-  /** Nothing to translate: a job did all of it, the pack came translated, or it holds no text. */
-  | { state: 'nothing'; why: 'translated' | 'existing' | 'empty'; lines: number; files: number; job: JobCard | null }
-  | { state: 'failed'; problem: Problem }
-);
+  /** Nothing to translate: a job did all of it, the pack came translated, or it holds no text. `fresh`: what the pack got since
+   * that job, at its price. `taken`: the job only took a translation from moru.gg. */
+  | { state: 'nothing'; why: 'translated' | 'existing' | 'empty'; lines: number; files: number; job: JobCard | null;
+      fresh: { lines: number; cost: Cost } | null; taken: boolean; problem: Problem | null }
+  | { state: 'failed'; problem: Problem };
 
 // --- 3. start -------------------------------------------------------------------------
 
@@ -176,6 +181,8 @@ export type StartView = {
   terms: TermStyle;
   /** Why the button does nothing now. `limit_unpriced`: the person set a limit, and nobody knows this model's price. */
   blocked: 'no_ai' | 'nothing' | 'counting' | 'starting' | 'limit_unpriced' | null;
+  /** The person's own limit for a translation, in US dollars. */
+  limitUsd: number | null;
   /** The job that goes first. */
   behind: JobCard | null;
   problem: Problem | null;
@@ -260,6 +267,8 @@ export type WorkView = {
   rest: { lines: number; cost: Cost } | null;
   /** The ones that cost nothing more first. */
   others: OtherAi[];
+  /** The sign-in to its AI that is under way, or how that ended. */
+  signIn: SignInView | null;
   problem: Problem | null;
 };
 
@@ -283,12 +292,12 @@ export type DoneView = {
   share: FollowUp & { url: string | null; anonymous: boolean };
   /** What was put into the game: null for a map or before it is there. `worlds`: how many got the datapack. */
   applied: { language: string | null; resourcePack: string | null; manualDatapack: boolean } | null;
-  /** The game ran while it went in: it has to start again to show it. */
-  restart: boolean;
   /** The page on moru.gg it came from, when nobody here made it. */
   takenFrom: string | null;
   /** A map's copy: the folder that opens. */
   copy: { directory: string; path: string; zip: boolean } | null;
+  /** Lines changed since it went where it is used: what still has the old ones. */
+  behind: { place: boolean; share: boolean };
   quality: {
     lines: number;
     /** Lines a reviewer read, and lines changed after they were first translated. */
@@ -304,10 +313,14 @@ export type DoneView = {
   /** A few finished lines worth showing. */
   samples: Sample[];
   planUse: PlanUse[];
-  /** Translated by 2.0, or without a full review: a reviewer can still read all of it. */
-  unreviewed: boolean;
-  /** What reviewing it all, or translating what is left again, comes to. */
-  reviewCost: Cost | null;
+  /** From before moru kept what its reviewers did: nobody read any of it. */
+  older: boolean;
+  /** Lines no reviewer read. */
+  unread: number;
+  /** Having them read: just those (`rest`), or every line once more. `cost` null: not worked out yet, or `problem` says why it
+   * cannot be. */
+  review: { rest: boolean; cost: Cost | null; problem: Problem | null } | null;
+  /** Translating what is left again. `cost` null: it could not be told, and `problem` says why. */
   retry: { cost: Cost | null; running: { done: number; total: number | null } | null; fixed: number | null; problem: Problem | null };
   /** `start`: the launcher starts this very pack. `open`: it only opens. */
   play: 'start' | 'open' | null;
@@ -361,7 +374,10 @@ export interface Flow {
   /** Translate with it from now on. */
   useAi(provider: string): Promise<void>;
   signIn(provider: string, how?: 'browser' | 'code'): Promise<void>;
+  /** Stop signing in, or let go of what did not work. */
   cancelSignIn(): void;
+  /** Where a code goes in, or where Claude Code comes from, in the browser. */
+  openPage(page: 'code' | 'claude'): Promise<void>;
   /** `url`: an OpenAI-compatible server's address. */
   saveKey(provider: string, key: string, url?: string): Promise<void>;
   /** Choose one another time. */
@@ -382,6 +398,8 @@ export interface Flow {
   /** Keep the lines of a map that moru.gg has, and translate the others. */
   translateRest(): Promise<void>;
   translateAnyway(): void;
+  /** What a pack got since its finished job, at the price that shows. */
+  translateFresh(): Promise<void>;
 
   setLanguages(source: string, target: string): void;
   choose(preset: Preset): void;
@@ -416,10 +434,15 @@ export interface Flow {
   play(): Promise<void>;
   openSite(): Promise<void>;
   openFolder(): Promise<void>;
-  saveZip(): Promise<void>;
+  /** Whether it was saved. */
+  saveZip(): Promise<boolean>;
+  /** Say where the pack of a job went. */
+  findFolder(): Promise<void>;
+  /** Put the corrected lines where the translation is used: the game or a map's copy, and moru.gg. */
+  sendFixes(): Promise<void>;
   /** Translate again what stayed in the source language. */
   retryLeft(): Promise<void>;
-  /** Have all of it reviewed. */
+  /** Have the lines nobody read reviewed, or all of an older one. */
   reviewAll(): Promise<void>;
   /** Forget a job and its files. What it put into the game stays. */
   deleteJob(id: string): Promise<void>;

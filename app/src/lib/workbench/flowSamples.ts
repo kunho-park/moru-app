@@ -1,5 +1,5 @@
 import type {
-  CheckView, ConnectView, Cost, DoneView, Flow, FollowUp, JobCard, LiveLine, NeedView, Offer, PackFacts, PackRow, PacksView, Payer,
+  ConnectView, Cost, DoneView, Flow, FollowUp, JobCard, LiveLine, Looked, NeedView, Offer, PackFacts, PackRow, PacksView, Payer,
   SignInView, StageView, StartView, Step, WorkView,
 } from './flow';
 import type { AiConnection, JobNeed, ScopeUnit } from './ipc';
@@ -37,18 +37,18 @@ const nothing: Cost = { payer: free, usd: null, capUsd: null, share: null, unpri
 
 const card = (over: Partial<JobCard> = {}): JobCard => ({
   id: 'job-hollow', pack: hollow, target: 'ko_kr', status: 'running', progress: 0.42, lines: { done: 6058, total: 14431 },
-  minutesLeft: [9, 14], resumesAt: null, need: null, unseen: false, applied: false, shared: false, left: 0,
+  minutesLeft: [9, 14], resumesAt: null, need: null, waits: null, unseen: false, applied: false, shared: false, left: 0,
   changedAt: now - 4 * minute, ...over,
 });
 const finished = card({ status: 'done', progress: 1, minutesLeft: null, lines: { done: 14431, total: 14431 }, applied: true, shared: true });
 
 const row = (id: string, pack: PackFacts, over: Partial<PackRow> = {}): PackRow => ({
-  ...pack, id, launcher: pack.launcher ?? 'curseforge', playedAt: now - 3 * day, state: 'new', applied: false, newLines: null,
+  ...pack, id, launcher: pack.launcher ?? 'curseforge', playedAt: now - 3 * day, state: 'new', applied: false,
   shared: null, job: null, ...over,
 });
 const site = {
   pack_id: 'hollow-era-2', version: '1.0.0', modpack_version: '4.1.5', target: 'ko_kr', url: 'https://moru.gg/ko/pack/hollow-era-2',
-  exact: true, lock: null, files: 312, downloads: 1842,
+  exact: true, lock: 'https://moru.gg/api/packs/hollow-era-2/lock', files: 312, downloads: 1842,
 };
 const mapShared = (lines: number) => ({
   id: 'ruins-1', name: 'The Lost Ruins of Eldoria', version: '1.2', url: 'https://moru.gg/ko/map/the-lost-ruins', exact: lines === 664, lines,
@@ -57,7 +57,7 @@ const mapShared = (lines: number) => ({
 const packs = [
   row('hollow', hollow, { state: 'shared', shared: site, playedAt: now - 2 * 60 * minute }),
   row('sky', facts('All the Sky 10', { version: '2.41', minecraft: '1.21.1', loader: 'NeoForge' }), {
-    state: 'updated', newLines: 1840, playedAt: now - day,
+    state: 'updated', playedAt: now - day,
   }),
   row('cobble', facts('Cobble Trails - Creature Adventure', { version: '1.6.2', minecraft: '1.21.1', launcher: 'modrinth' })),
   row('astral', facts('Create: Orbital', { version: '2.1.4', minecraft: '1.18.2', launcher: 'prism' }), {
@@ -65,7 +65,7 @@ const packs = [
   }),
   row('valley', facts('Society: Sunny Valley', { version: '4.1.1', loader: 'Forge' }), { playedAt: now - 7 * day }),
   row('ages', facts('Deep Ages Modern', { version: '0.13.19', loader: 'Forge', launcher: 'prism' }), {
-    state: 'translated', playedAt: now - 14 * day,
+    state: 'open', job: card({ id: 'job-ages', status: 'needs', need: 'sign_in', minutesLeft: null }), playedAt: now - 14 * day,
   }),
 ];
 const many = Array.from({ length: 142 }, (_, index): PackRow => {
@@ -106,7 +106,7 @@ const start: StartView = {
     offer('balanced', [9, 14], paid(0.24, 0.31), { minutes: [60, 180], cost: paid(0.12, 0.16) }),
     offer('best', [18, 27], paid(0.82, 1.05), { minutes: [60, 180], cost: paid(0.41, 0.53) }),
   ],
-  chosen: 'balanced', slow: false, apply: true, share: true, speech: 'auto', terms: 'auto', blocked: null, behind: null, problem: null,
+  chosen: 'balanced', slow: false, apply: true, share: true, speech: 'auto', terms: 'auto', blocked: null, limitUsd: null, behind: null, problem: null,
 };
 const priced = (minutes: readonly Offer['minutes'][], costs: readonly Cost[]) =>
   (['quick', 'balanced', 'best'] as const).map((preset, index) => offer(preset, minutes[index]!, costs[index]!));
@@ -156,11 +156,11 @@ const work: WorkView = {
     { stage: 'brief', file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', source: 'Glyphs can be combined on an Arcane Table to compose spells.' },
   ],
   cost: { ...paid(0.24, 0.31), spentUsd: 0.1 }, switched: {}, waiting: null, pausedBy: null, goesOn: true, need: null,
-  rest: null, others: [], problem: null,
+  rest: null, others: [], signIn: null, problem: null,
 };
 const idle = { crew: { terms: 0, translate: 0, review: 0, redo: 0 }, linesPerMinute: null, files: [] } as const;
 const waiting = (why: 'limit' | 'network' | 'retry', at: number, sure: boolean, detail: string): Partial<WorkView> => ({
-  ...idle, files: [], others, job: card({ status: 'waiting', minutesLeft: null, resumesAt: at }),
+  ...idle, files: [], others, job: card({ status: 'waiting', waits: why, minutesLeft: null, resumesAt: at }),
   waiting: { why, at, sure, problem: { code: why, detail } },
 });
 const needs = (what: JobNeed, fix: NeedView['fix'], detail: string, cost: Cost | null = null): Partial<WorkView> => ({
@@ -175,7 +175,7 @@ const others: WorkView['others'] = [
 const followed = (over: Partial<FollowUp> = {}): FollowUp => ({ state: 'done', hold: null, at: null, problem: null, ...over });
 const done: DoneView = {
   job: finished, place: followed(), takenOut: false, share: { ...followed(), url: site.url, anonymous: true },
-  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, restart: false, copy: null, takenFrom: null, planUse: [],
+  applied: { language: 'ko_kr', resourcePack: 'moru-ko_kr.zip', manualDatapack: false }, copy: null, behind: { place: false, share: false }, takenFrom: null, planUse: [],
   samples: [
     { file: 'config/ftbquests/quests/chapters/pale_king.snbt', key: 'quest.12.desc', kind: 'quests',
       source: 'Bring the Ember Core to the forge to awaken the ancient blade.', text: '잔불 코어를 대장간으로 가져와 고대 검을 깨우세요.', corrected: true },
@@ -184,7 +184,7 @@ const done: DoneView = {
     { file: 'mods/patchouli.jar!/data/hollow/patchouli_books/guide/en_us/entries/start.json', key: 'pages.0.text', kind: 'books',
       source: 'Glyphs can be combined on an Arcane Table to compose new spells.', text: '비전 탁자에서 문양을 조합해 새로운 주문을 만들 수 있어요.', corrected: false },
   ],
-  quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], unreviewed: false, reviewCost: null,
+  quality: { lines: 14431, reviewed: 14431, corrected: 312, terms: 428, left: 0 }, left: [], older: false, unread: 0, review: null,
   retry: { cost: null, running: null, fixed: null, problem: null }, play: 'start', spentUsd: 0.27, payer: key, problem: null,
 };
 const leftOver = {
@@ -200,7 +200,7 @@ const leftOver = {
 
 type Views = Partial<Pick<Flow, 'connect' | 'packs' | 'check' | 'start' | 'work' | 'done' | 'past' | 'runsWithoutWindow' | 'dropping'>>;
 const connected: ConnectView = { found: [claude], using: 'claude-code', signIn: null, trying: null };
-const past = [card(), card({ id: 'job-sky', pack: packs[1]!, status: 'waiting', progress: 0.68, resumesAt: now + 40 * minute }),
+const past = [card(), card({ id: 'job-sky', pack: packs[1]!, status: 'waiting', waits: 'limit', progress: 0.68, resumesAt: now + 40 * minute }),
   { ...finished, id: 'job-astral', pack: packs[3]!, changedAt: now - day },
   { ...finished, id: 'job-ruins', pack: ruins, applied: false, changedAt: now - 3 * day },
   card({ id: 'job-ages', pack: packs[5]!, status: 'paused', progress: 0.24, changedAt: now - 5 * day })];
@@ -210,19 +210,19 @@ function sample(step: Step, views: Views): Flow {
   const wait = async () => {};
   return {
     step, runsWithoutWindow: true, takesDrops: true, dropping: null, calls: 0, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
-    chatRun: () => null, deleteJob: wait, translateRest: wait,
+    chatRun: () => null, deleteJob: wait, translateRest: wait, translateFresh: wait, openPage: wait, findFolder: wait, sendFixes: wait,
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
     pickPack: wait, pickFolder: wait, pickMap: wait, findPacks: wait, setLauncherFolder: wait,
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
     setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, setTone: wait, begin: wait,
     pause: wait, resume: wait, cancel: wait, setGoesOn: wait, setAtOnce: wait, fix: wait, resumeWith: wait,
-    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: wait, retryLeft: wait, reviewAll: wait,
+    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: async () => true, retryLeft: wait, reviewAll: wait,
   };
 }
 const choosing = (found: ConnectView['found'], signIn: SignInView | null = null, over: Partial<ConnectView> = {}) =>
   sample('connect', { connect: { found, using: null, signIn, trying: null, ...over }, past: [] });
 const none = [off('claude-code', 'not_installed'), off('openai-codex', 'signed_out'), off('ollama', 'offline', { kind: 'local' })];
-const checked = (view: CheckView) => sample('check', { check: view });
+const checked = (view: Looked & { pack: PackFacts }) => sample('check', { check: { ...view, source: 'en_us', target: 'ko_kr' } });
 const started = (over: Partial<StartView>) => sample('start', { start: { ...start, ...over } });
 const working = (over: Partial<WorkView>) => sample('work', { work: { ...work, ...over } });
 const ended = (over: Partial<DoneView>) => sample('done', { done: { ...done, ...over } });
@@ -238,8 +238,12 @@ export const flowSamples = {
   '0-failed': choosing(none, { provider: 'openai-codex', step: 'failed', cause: 'timed-out', detail: 'No answer came back from the browser.' }),
   '0-plan-small': choosing(none, { provider: 'chatgpt', step: 'failed', cause: 'not-eligible', detail: 'This plan does not include it.' }),
   '0-cancelled': choosing(none, { provider: 'openai-codex', step: 'cancelled' }),
-  '0-key-trying': choosing(none, null, { trying: { provider: 'openrouter', problem: null } }),
-  '0-key-refused': choosing(none, null, { trying: { provider: 'openrouter', problem: { code: 'key-refused', detail: 'HTTP 401: No auth credentials found' } } }),
+  '0-key-trying': choosing(none, null, { trying: { provider: 'openrouter', how: 'key', problem: null } }),
+  '0-key-refused': choosing(none, null, { trying: { provider: 'openrouter', how: 'key', problem: { code: 'key-refused', detail: 'HTTP 401: No auth credentials found' } } }),
+
+  '0-ai-stopped': choosing([ai('ollama', { kind: 'local' }), ...none.slice(0, 2)], null, {
+    trying: { provider: 'ollama', how: 'pick', problem: { code: 'ai-unknown', detail: 'This AI lists no model for a translation.' } },
+  }),
 
   '1-loading': sample('packs', { packs: { ...library, loading: true, packs: [] }, past: [] }),
   '1-home': sample('packs', {}),
@@ -261,18 +265,24 @@ export const flowSamples = {
 
   '2-scanning': checked({ pack: hollow, state: 'checking', done: 264, total: 412, found: { language: 214, quests: 47, books: 1128, scripts: 31 } }),
   '2-found-morugg': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: null, problem: null }),
-  '2-taking': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: { bytes: 1_800_000, total: 2_910_000 }, problem: null }),
+  '2-found-on-site': checked({ pack: hollow, state: 'shared', shared: { ...site, lock: null }, lines: 14431, taking: null, problem: null }),
+  '2-taking': checked({ pack: hollow, state: 'shared', shared: site, lines: 14431, taking: 'downloading', problem: null }),
+  '2-languages': checked({ pack: hollow, state: 'languages' }),
+  '2-fresh': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: finished, taken: false, problem: null,
+    fresh: { lines: 40, cost: paid(0.004, 0.006) } }),
   '2-map-shared': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664), taking: false, problem: null }),
   '2-map-shared-part': checked({ pack: ruins, state: 'shared_map', shared: mapShared(580), taking: false, problem: null }),
   '2-map-taking': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664), taking: true, problem: null }),
-  '2-already-done': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: { ...finished, applied: false } }),
-  '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null }),
+  '2-already-done': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: { ...finished, applied: false }, fresh: null, taken: false, problem: null }),
+  '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null, fresh: null, taken: false, problem: null }),
   '2-failed': checked({ pack: hollow, state: 'failed', problem: { code: 'folder-gone', detail: 'No such file or directory (os error 2)' } }),
 
   '3-start': started({}),
   '3-start-sub': started({ offers: priced([[4, 6], [9, 14], [18, 27]], [included(0.03, 0.04), included(0.08, 0.1), included(0.22, 0.28)]) }),
   '3-start-local': started({ offers: priced([[30, 45], [60, 90], [120, 180]], [nothing, nothing, nothing]) }),
   '3-start-unpriced': started({ offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
+  '3-start-over-limit': started({ blocked: 'limit_unpriced', limitUsd: 5,
+    offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
   '3-start-updated': started({ lines: 1840, kept: 92280, keptFrom: [{ kind: 'job', version: '2.40', rows: 92280 }] }),
   '3-start-zip': started({ pack: { ...packs[0]!, launcher: null, zip: { missingMods: 212 } }, apply: null, share: null }),
   '3-start-unreadable': started({ unreadable: ['mods/broken-lib-1.2.jar', 'kubejs/client_scripts/hud.js'] }),
@@ -305,6 +315,10 @@ export const flowSamples = {
   '4-wait-limit-unsure': working(waiting('limit', now + 15 * minute, false, 'The usage limit has been reached')),
   '4-wait-network': working(waiting('network', now + minute, false, 'error sending request: dns error')),
   '4-need-signin': working(needs('sign_in', 'sign_in', 'signin-expired: The sign-in is no longer renewed.')),
+  '4-need-signin-waiting': working({ ...needs('sign_in', 'sign_in', 'signin-expired: The sign-in is no longer renewed.'),
+    signIn: { provider: 'openai-codex', step: 'browser' } }),
+  '4-need-signin-failed': working({ ...needs('sign_in', 'sign_in', 'signin-expired: The sign-in is no longer renewed.'),
+    signIn: { provider: 'openai-codex', step: 'failed', cause: 'timed-out', detail: 'No answer came back from the browser.' } }),
   '4-need-credit': working({ ...needs('credit', 'top_up', 'HTTP 402: insufficient credits'), others }),
   '4-need-price': working(needs('approval', 'see_price', '', paid(0.12, 0.18))),
   '4-need-budget': working(needs('budget', 'resume', '', paid(0.12, 0.18))),
@@ -325,7 +339,11 @@ export const flowSamples = {
   '5-done': ended({}),
   '5-done-running': ended({ place: followed({ state: 'waiting', hold: 'game' }), applied: null, job: { ...finished, applied: false } }),
   '5-done-unsure': ended({ place: followed({ state: 'waiting', hold: 'game_unsure' }), applied: null, job: { ...finished, applied: false } }),
-  '5-done-restart': ended({ restart: true }),
+  '5-done-folder': ended({ place: followed({ state: 'waiting', hold: 'folder' }), applied: null, job: { ...finished, applied: false } }),
+  '5-done-corrected': ended({ behind: { place: true, share: true } }),
+  '5-done-quick': ended({ quality: { lines: 14431, reviewed: 1204, corrected: 96, terms: 428, left: 0 }, unread: 13227, review: { rest: false, cost: paid(0.14, 0.2), problem: null } }),
+  '5-done-cut-short': ended({ quality: { lines: 14431, reviewed: 12031, corrected: 296, terms: 428, left: 0 }, unread: 2400,
+    review: { rest: true, cost: paid(0.03, 0.05), problem: null } }),
   '5-done-map': ended({
     job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
     copy: { directory: `${ruins.path} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
@@ -349,5 +367,5 @@ export const flowSamples = {
   '5-done-zip': ended({ place: followed({ state: 'off' }), applied: null, play: null,
     job: { ...finished, applied: false, pack: { ...finished.pack, launcher: null, zip: { missingMods: 0 } } } }),
   '5-done-taken-out': ended({ place: followed({ state: 'off' }), takenOut: true, applied: null, job: { ...finished, applied: false } }),
-  '5-done-2.0': ended({ quality: null, unreviewed: true, reviewCost: paid(0.14, 0.2) }),
+  '5-done-2.0': ended({ quality: null, older: true, review: { rest: false, cost: paid(0.14, 0.2), problem: null } }),
 } satisfies Record<string, Flow>;

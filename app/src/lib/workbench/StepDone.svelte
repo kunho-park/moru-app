@@ -1,14 +1,15 @@
 <script lang="ts">
   import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
-  import type { Flow } from './flow';
+  import type { Cost, DoneView, Flow, Problem } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
-  import { price, usd } from './flowFigures';
-  import { donePrimaryAction, formatOfferPrice, planUseLine } from './flowView';
+  import { price } from './flowFigures';
+  import { donePrimaryAction, planUseLine, priceNote } from './flowView';
   import type { Locale } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { loaderLabel } from './launcherCopy';
   import PackAvatar from './PackAvatar.svelte';
+  import ProgressBar from './ProgressBar.svelte';
   import RawError from './RawError.svelte';
 
   let {
@@ -52,21 +53,35 @@
   });
 
   let previewSamples = $derived(done?.samples?.slice(0, 3) ?? []);
+  let busy = $derived(done?.place.state === 'doing' || done?.share.state === 'doing');
+  let shown = $derived<(string | null | undefined)[]>([action?.kind, action?.secondaryKind]);
 
-  function runAction(kind: NonNullable<typeof action>['kind'] | NonNullable<typeof action>['secondaryKind']) {
+  async function runAction(kind: NonNullable<typeof action>['kind'] | null) {
     if (!kind || !done) return;
     if (kind === 'play-game' || kind === 'open-launcher') void flow.play();
     else if (kind === 'other-pack') flow.go('packs');
     else if (kind === 'open-map-folder') void flow.openFolder();
-    else if (kind === 'save-zip') void flow.saveZip();
+    else if (kind === 'save-zip') { if (await flow.saveZip()) onToast?.(t.zipSaved); }
     else if (kind === 'apply-now') void flow.place(done.place.hold === 'game_unsure');
+    else if (kind === 'find-folder') void flow.findFolder();
+    else if (kind === 'send-fixes') void flow.sendFixes();
     else if (kind === 'retry-left') void flow.retryLeft();
-    else if (kind === 'review-all') void flow.reviewAll();
+    else if (kind === 'review') void flow.reviewAll();
   }
+  /** What asks an AI waits until its price shows; without one, pressing works it out again. */
+  function waits(kind: NonNullable<typeof action>['kind'] | null): boolean {
+    if (!done) return true;
+    if (kind === 'send-fixes' || kind === 'apply-now') return busy;
+    const asked = kind === 'retry-left' ? done.retry : kind === 'review' ? done.review : null;
+    return asked !== null && !asked.cost && !asked.problem;
+  }
+  function hold(share: DoneView['share']): string { return share.hold === 'network' ? t.shareWaitOffline : t.shareWaitSite; }
 
   async function copyShareUrl(url: string) {
-    try { await navigator.clipboard.writeText(url); } catch { /* ignore clipboard denial */ }
-    onToast?.(t.shareCopied);
+    try {
+      await navigator.clipboard.writeText(url);
+      onToast?.(t.shareCopied);
+    } catch { /* The address is there to read. */ }
   }
 
   function submitName(event: SubmitEvent) {
@@ -105,6 +120,12 @@
         <h1 class="hero-title">{action.headline}</h1>
 
         <!-- Placement / Map Copy facts -->
+        {#if done.behind.place || done.behind.share}
+          <ul class="behind-list">
+            {#if done.behind.place}<li><TriangleAlert size={15} class="warning-text" aria-hidden="true" />{done.copy ? t.behindCopy : t.behindGame}</li>{/if}
+            {#if done.behind.share}<li><TriangleAlert size={15} class="warning-text" aria-hidden="true" />{t.behindSite}</li>{/if}
+          </ul>
+        {/if}
         {#if done.copy}
           <p class="sub-copy">{fmt(t.mapCopySaved, { dir: done.copy.directory })}</p>
         {:else if done.place.state === 'done' && done.applied}
@@ -113,71 +134,55 @@
               ? fmt(t.placeAppliedFact, { pack: done.applied.resourcePack })
               : t.placeAppliedPlain}
           </p>
-          {#if done.restart}
-            <div class="notice-box is-warn">
-              <RefreshCw size={18} class="warning-text" aria-hidden="true" />
-              <div class="notice-box-body"><span class="notice-box-sub">{t.placeRestartNote}</span></div>
-            </div>
-          {/if}
           {#if done.applied.manualDatapack}
             <p class="fact-line">{t.placeManualDatapack}</p>
           {/if}
         {:else if done.place.state === 'doing'}
-          <p class="fact-line" role="status"><LoaderCircle size={15} class="spin" aria-hidden="true" />{t.workPlaceTitle}</p>
+          <p class="fact-line" role="status">
+            <LoaderCircle size={15} class="spin" aria-hidden="true" />{done.job.pack.map ? t.stage_place_map : t.workPlaceTitle}
+          </p>
+        {:else if done.place.state === 'waiting' && done.place.hold === 'folder'}
+          <p class="fact-line mono">{done.job.pack.path}</p>
         {:else if done.place.state === 'waiting'}
           <p class="sub-copy">{done.place.hold === 'game_unsure' ? t.placeWaitUnsure : t.placeWaitGame}</p>
         {:else if done.place.state === 'failed' && done.place.problem}
-          <div class="notice-box is-danger" role="alert">
-            <CircleAlert size={18} class="danger-text" aria-hidden="true" />
-            <div class="notice-box-body">
-              <strong class="notice-box-title">{problemText(done.place.problem.code, t)}</strong>
-              <RawError detail={done.place.problem.detail} label={t.rawDetails} />
-            </div>
-          </div>
+          {@render problem(done.place.problem)}
         {/if}
 
         {#if done.retry.running}
-          {@const doneN = done.retry.running.done}
-          {@const totalN = done.retry.running.total}
-          {@const pct = totalN ? Math.min(100, Math.round((doneN / totalN) * 100)) : 35}
+          {@const { done: tried, total } = done.retry.running}
           <div class="progress-stack" role="status">
-            <div class="progress-track"><div class="progress-fill" style:width={`${pct}%`}></div></div>
+            <ProgressBar value={total ? tried / total : null} label={t.ctaOpenReview} />
             <p class="fact-line">
-              <LoaderCircle size={15} class="spin" aria-hidden="true" />
-              {fmt(t.retryingProgress, { done: num.format(doneN), total: totalN != null ? num.format(totalN) : '—' })}
+              {total == null ? t.startStarting : fmt(t.retryingProgress, { done: num.format(tried), total: num.format(total) })}
             </p>
           </div>
-        {:else if done.retry.fixed != null && done.retry.fixed > 0}
+        {:else if done.retry.fixed}
           <p class="fact-line ok-text">{fmt(t.retryingFixed, { n: num.format(done.retry.fixed) })}</p>
         {/if}
 
-        {#if done.problem}
-          <div class="notice-box is-danger" role="alert">
-            <CircleAlert size={18} class="danger-text" aria-hidden="true" />
-            <div class="notice-box-body">
-              <strong class="notice-box-title">{problemText(done.problem.code, t)}</strong>
-              <RawError detail={done.problem.detail} label={t.rawDetails} />
-            </div>
-          </div>
-        {/if}
+        {#if done.problem}{@render problem(done.problem)}{/if}
 
         <!-- Single sage primary CTA in left column -->
         <div class="action-bar">
-          <button type="button" class="btn btn-lg btn-primary" onclick={() => runAction(action.kind)}>
+          <button type="button" class="btn btn-lg btn-primary" disabled={waits(action.kind)} onclick={() => void runAction(action.kind)}>
             {#if action.kind === 'play-game'}<Play size={17} aria-hidden="true" />
             {:else if action.kind === 'open-map-folder'}<FolderOpen size={17} aria-hidden="true" />
-            {:else if action.kind === 'review-all'}<SearchCheck size={17} aria-hidden="true" />
+            {:else if action.kind === 'review'}<SearchCheck size={17} aria-hidden="true" />
             {:else if action.kind === 'retry-left'}<RefreshCw size={17} aria-hidden="true" />{/if}
             {action.label}
           </button>
 
           {#if action.secondaryKind && action.secondaryLabel}
-            <button type="button" class="btn btn-secondary" onclick={() => runAction(action.secondaryKind)}>
+            <button type="button" class="btn btn-secondary" disabled={waits(action.secondaryKind)} onclick={() => void runAction(action.secondaryKind)}>
               {#if action.secondaryKind === 'save-zip'}<FileArchive size={16} aria-hidden="true" />{/if}
               {action.secondaryLabel}
             </button>
           {/if}
         </div>
+
+        {#if shown.includes('retry-left')}{@render cost(done.retry)}{/if}
+        {#if shown.includes('review') && done.review}{@render cost(done.review)}{/if}
 
         <div class="utility-links">
           <button type="button" class="btn btn-sm btn-ghost" onclick={onOpenReview}>
@@ -201,23 +206,7 @@
 
       <!-- Right column: non-empty quality receipt, real translated preview lines, moru.gg share -->
       <section class="split-right">
-        {#if done.unreviewed}
-          <div class="plate plate-pad v20-card">
-            <div class="eyebrow"><SearchCheck size={16} aria-hidden="true" />moru 2.1</div>
-            <h2 class="section-title">{t.v20ReviewCardTitle}</h2>
-            <p class="sub-copy">{t.v20ReviewCardSub}</p>
-            {#if done.reviewCost}
-              {@const rc = formatOfferPrice(done.reviewCost, locale, t)}
-              <p class="fact-line">
-                <strong>{rc.primary}</strong>
-                {#if done.reviewCost.capUsd != null}
-                  <span class="fact-dot" aria-hidden="true"></span>
-                  <span>{fmt(t.detailCapExact, { cap: usd(done.reviewCost.capUsd) })}</span>
-                {/if}
-              </p>
-            {/if}
-          </div>
-        {:else if statCells.length > 0}
+        {#if statCells.length > 0}
           <div class={['stat-grid', statCells.length === 3 ? 'cols-3' : statCells.length === 1 ? 'cols-1' : '']}>
             {#each statCells as cell (cell.key)}
               <div class="stat-cell">
@@ -228,8 +217,21 @@
           </div>
         {/if}
 
+        <!-- What nobody read over, by the button that has it read -->
+        {#if done.review && !shown.includes('review')}
+          <div class="plate plate-pad review-card">
+            <h2 class="section-title">{done.older ? t.v20ReviewCardTitle : fmt(t.unreadTitle, { n: num.format(done.unread) })}</h2>
+            <div class="action-bar">
+              <button type="button" class="btn btn-secondary" disabled={waits('review')} onclick={() => void runAction('review')}>
+                <SearchCheck size={16} aria-hidden="true" />{done.review.rest ? fmt(t.ctaReviewRest, { n: num.format(done.unread) }) : t.ctaReviewAll}
+              </button>
+            </div>
+            {@render cost(done.review)}
+          </div>
+        {/if}
+
         <!-- Real result lines from this job -->
-        {#if !done.unreviewed && previewSamples.length > 0}
+        {#if previewSamples.length > 0}
           <section class="plate result-preview" aria-label={t.donePreviewTitle}>
             <div class="preview-head">
               <span class="eyebrow-xs">{t.donePreviewTitle}</span>
@@ -305,7 +307,10 @@
           <div class="share-plate">
             <div class="share-url">
               <Globe size={18} aria-hidden="true" />
-              <span class="sub-copy">{t.shareWaitOffline}</span>
+              <div class="share-text">
+                <span class="sub-copy">{hold(done.share)}</span>
+                {#if done.share.problem?.detail}<RawError detail={done.share.problem.detail} label={t.rawDetails} />{/if}
+              </div>
             </div>
             <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.share()}>{t.shareRetryNow}</button>
           </div>
@@ -359,6 +364,24 @@
   </main>
 {/if}
 
+{#snippet problem(what: Problem)}
+  <div class="notice-box is-danger" role="alert">
+    <CircleAlert size={18} class="danger-text" aria-hidden="true" />
+    <div class="notice-box-body">
+      <strong class="notice-box-title">{problemText(what.code, t, what.detail)}</strong>
+      <RawError detail={what.detail} label={t.rawDetails} />
+    </div>
+  </div>
+{/snippet}
+
+{#snippet cost(asked: { cost: Cost | null; problem: Problem | null })}
+  {#if asked.problem}
+    {@render problem(asked.problem)}
+  {:else}
+    <p class="action-note">{asked.cost ? priceNote(asked.cost, locale, t) : t.pricing}</p>
+  {/if}
+{/snippet}
+
 <style>
   .pack-anchor { display: flex; align-items: center; gap: 16px; min-width: 0; }
   .avatar-status-wrap { position: relative; flex: none; }
@@ -382,7 +405,9 @@
   .progress-stack { display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
   .utility-links { display: flex; flex-wrap: wrap; gap: 2px; margin-inline-start: -8px; }
   .utility-links :global(.btn-ghost) { padding: 0 9px; gap: 6px; }
-  .v20-card { display: flex; flex-direction: column; gap: 10px; }
+  .review-card { display: flex; flex-direction: column; gap: 10px; }
+  .behind-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); color: var(--fg-2); }
+  .behind-list li { display: flex; align-items: center; gap: 8px; }
   .left-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .left-item strong { font-size: var(--fs-sm); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

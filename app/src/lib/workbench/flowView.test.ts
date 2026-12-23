@@ -1,15 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { flowCopy } from './flowCopy';
+import { flowCopy, fmt, jobLabel, packStateLabel, withInstrument } from './flowCopy';
 import { flowSamples } from './flowSamples';
 import {
   activeOfferCost,
   aiBillingNote,
   chatPriceButtonLabel,
   chosenOffer,
+  connectionAction,
   connectPrimaryAction,
   donePrimaryAction,
   formatCapLine,
   formatOfferPrice,
+  packPrimaryCta,
   startActionInfo,
   visibleConnections,
   wholeRunProgress,
@@ -55,9 +57,39 @@ describe('Step 0 connect view logic', () => {
     expect(orgPrimary.kind).toBe('use');
     if (orgPrimary.kind === 'use') expect(orgPrimary.label).toContain('Example Studio');
     expect(connectPrimaryAction(flowSamples['0-none'].connect, ko).kind).toBe('signin');
-    expect(connectPrimaryAction(flowSamples['0-code'].connect, ko).kind).toBe('open-code');
-    expect(connectPrimaryAction(flowSamples['0-plan-small'].connect, ko).kind).toBe('api-key');
-    expect(connectPrimaryAction(flowSamples['0-failed'].connect, ko).kind).toBe('retry-signin');
+    expect(connectPrimaryAction(flowSamples['0-code'].connect, ko).kind).toBe('code');
+    expect(connectPrimaryAction(flowSamples['0-browser'].connect, ko).kind).toBe('waiting');
+    expect(connectPrimaryAction(flowSamples['0-failed'].connect, ko)).toMatchObject({ kind: 'signin', provider: 'openai-codex', label: ko.retrySignIn });
+  });
+
+  test('a sign-in that was refused keeps nobody from another AI', () => {
+    const refused = flowSamples['0-plan-small'].connect;
+    // There is nothing to use yet: another account, not the same one again.
+    expect(connectPrimaryAction(refused, ko)).toMatchObject({ kind: 'signin', provider: 'openai-codex' });
+    // The key form sends the key, whatever happened to a sign-in before.
+    for (const id of ['0-plan-small', '0-failed', '0-cancelled'] as const) {
+      expect(connectPrimaryAction(flowSamples[id].connect, ko, true).kind).toBe('save-key');
+    }
+    const local = { ...flowSamples['0-local'].connect, signIn: refused.signIn };
+    expect(connectPrimaryAction(local, ko)).toMatchObject({ kind: 'use', provider: 'ollama' });
+    // One that only did not work is offered again, unless the person picked something else.
+    const failed = { ...local, signIn: flowSamples['0-failed'].connect.signIn };
+    expect(connectPrimaryAction(failed, ko)).toMatchObject({ kind: 'signin', provider: 'openai-codex' });
+    expect(connectPrimaryAction(failed, ko, false, 'ollama')).toMatchObject({ kind: 'use', provider: 'ollama' });
+  });
+
+  test('every AI in the list does something when it is pressed', () => {
+    const found = [...flowSamples['0-none'].connect.found!, ...flowSamples['0-ready'].connect.found!];
+    expect(found.map(connectionAction)).toEqual(['install', 'signin', 'again', 'use', 'signin', 'use']);
+    const claude = flowSamples['0-ready'].connect.found![0]!;
+    expect((['too_old', 'signed_out', 'expired', 'failed'] as const).map(state => connectionAction({ ...claude, state })))
+      .toEqual(['install', 'signin', 'signin', 'again']);
+  });
+
+  test('a key of the person’s own is not an organization’s', () => {
+    const own = { ...flowSamples['0-organization'].connect.found![0]!, account: null };
+    expect(aiBillingNote(own, ko)).toBe(ko.aiKeyNote);
+    expect(connectPrimaryAction({ ...flowSamples['0-organization'].connect, found: [own] }, ko)).toMatchObject({ label: 'Claude Code로 시작' });
   });
 });
 
@@ -87,6 +119,14 @@ describe('Step 3 start screen facts, CTA and cap', () => {
     expect(formatOfferPrice(unpricedActive.cost, 'ko', ko).primary).toBe(ko.priceUnknown);
     expect(formatCapLine(unpricedActive.cost, ko)).toContain('custom/my-model');
     expect(formatCapLine(unpricedActive.cost, ko)).not.toContain('US$');
+  });
+
+  test('a limit that an unknown price cannot keep stops the button and is named under it', () => {
+    const start = flowSamples['3-start-over-limit'].start!;
+    const stopped = startActionInfo(start, 'ko', ko);
+    expect(stopped.disabled).toBe(true);
+    expect(stopped.note).toBe('단가 미확인 (custom/my-model) · 상한 US$5.00 적용 불가');
+    expect(startActionInfo({ ...start, blocked: null, limitUsd: null }, 'ko', ko)).toMatchObject({ disabled: false, note: ko.capLineUnpriced.replace('{model}', 'custom/my-model') });
   });
 });
 
@@ -133,7 +173,27 @@ describe('Step 5 done CTA variants', () => {
     expect(donePrimaryAction(flowSamples['5-done-map'].done!, 'ko', ko).kind).toBe('open-map-folder');
     expect(donePrimaryAction(flowSamples['5-done-partial'].done!, 'ko', ko).kind).toBe('retry-left');
     expect(donePrimaryAction(flowSamples['5-done-unsure'].done!, 'ko', ko).kind).toBe('apply-now');
-    expect(donePrimaryAction(flowSamples['5-done-2.0'].done!, 'ko', ko).kind).toBe('review-all');
+    expect(donePrimaryAction(flowSamples['5-done-2.0'].done!, 'ko', ko)).toMatchObject({ kind: 'review', headline: ko.doneV20Title });
+  });
+
+  test('a job of today with lines nobody read is no older job', () => {
+    expect(donePrimaryAction(flowSamples['5-done-quick'].done!, 'ko', ko)).toMatchObject({ kind: 'play-game', headline: ko.doneTitle });
+  });
+
+  test('lines that were corrected go wherever the translation is used, in one press', () => {
+    const corrected = flowSamples['5-done-corrected'].done!;
+    expect(donePrimaryAction(corrected, 'ko', ko)).toMatchObject({ kind: 'send-fixes', label: '고친 줄 반영하기', secondaryKind: 'play-game' });
+    const map = { ...flowSamples['5-done-map'].done!, behind: { place: true, share: false } };
+    expect(donePrimaryAction(map, 'ko', ko)).toMatchObject({ kind: 'send-fixes', secondaryKind: 'open-map-folder' });
+    // Taken out of the game, it can still be behind on the site.
+    const out = { ...flowSamples['5-done-taken-out'].done!, behind: { place: false, share: true } };
+    expect(donePrimaryAction(out, 'ko', ko)).toMatchObject({ kind: 'apply-now', secondaryKind: 'send-fixes' });
+  });
+
+  test('says what the last step waits for', () => {
+    expect(donePrimaryAction(flowSamples['5-done-folder'].done!, 'ko', ko)).toMatchObject({ kind: 'find-folder', headline: ko.doneFolderTitle });
+    const failed = { ...flowSamples['5-done-not-in-game'].done!, job: flowSamples['5-done-map'].done!.job, copy: null };
+    expect(donePrimaryAction(failed, 'ko', ko)).toMatchObject({ label: ko.ctaMakeCopy, headline: ko.doneFailedCopyTitle });
   });
 });
 
@@ -161,5 +221,37 @@ describe('Chat price confirmation button', () => {
       cost: { payer: { kind: 'key', provider: 'custom', account: null }, usd: null, capUsd: null, share: null, unpriced: 'custom/x' },
     }, 'ko', ko);
     expect(unpricedLabel).toBe(ko.chatStartUnpriced);
+  });
+});
+
+describe('Words with names and numbers in them', () => {
+  const t = Object.fromEntries(locales.map(locale => [locale, flowCopy(locale)])) as Record<Locale, ReturnType<typeof flowCopy>>;
+
+  test('로 or 으로 follows the way a name is read', () => {
+    const read = (name: string) => withInstrument(name, 'ko').slice(name.length);
+    for (const name of ['ChatGPT', 'ChatGPT (Codex)', 'DeepSeek', 'Mistral', 'Claude Code', 'Ollama', 'OpenAI', 'OpenRouter', 'Groq', 'GPT-5', 'Gemini 3 Flash', 'DeepSeek V3.2',
+      'Llama 4 Scout', '서울', '모루']) expect(`${name} ${read(name)}`).toBe(`${name} 로`);
+    for (const name of ['Claude Sonnet', 'Qwen', 'Grok', 'GLM', 'Claude Opus 4.6', 'GPT-4.0', '번역팀', '구글 제미나이 팀']) expect(`${name} ${read(name)}`).toBe(`${name} 으로`);
+    expect(locales.slice(1).map(locale => withInstrument('ChatGPT', locale))).toEqual(['ChatGPT', 'ChatGPT', 'ChatGPT']);
+  });
+
+  test('one line is one line', () => {
+    const lines = (n: string) => locales.map(locale => fmt(t[locale].startTitleFresh, { lines: n }));
+    expect(lines('1')[1]).toBe('Translate 1 line?');
+    expect(lines('1,200')[1]).toBe('Translate 1,200 lines?');
+    expect(lines('1')[0]).toBe('1줄을 번역할까요?');
+    // Nothing with a number in it is left without its other form.
+    for (const [key, words] of Object.entries(t.en)) {
+      expect(words, key).not.toMatch(/\{\w+\} (?:\w+ )?(?:lines|files|mods|chunks|strings|downloads)\b/);
+    }
+  });
+
+  test('a job that stands still says what it waits for', () => {
+    const card = flowSamples['1-active-job'].past[0]!;
+    expect(jobLabel(card, t.ko)).toBe('번역 중');
+    expect(jobLabel({ ...card, status: 'needs', need: 'sign_in' }, t.ko)).toBe('로그인 필요');
+    expect(jobLabel({ ...card, status: 'waiting', waits: 'limit' }, t.en)).toBe('Waiting for a limit');
+    const [pack] = flowSamples['1-home'].packs.packs.filter(pack => pack.state === 'open');
+    expect([packStateLabel(pack!, t.ko), packPrimaryCta(pack!, t.ko)]).toEqual(['로그인 필요', '열기']);
   });
 });

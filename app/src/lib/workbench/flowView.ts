@@ -3,18 +3,19 @@ import { duration, price, usd } from './flowFigures';
 import { aiDisplayName, fixLabel, fmt, needCopy, withInstrument, type FlowCopy } from './flowCopy';
 import type { AiConnection, Locale } from './ipc';
 import { launcherName } from './launcherCopy';
-import { providerName } from './providers';
+import { isAccount, providerName } from './providers';
 
 // Pure view-decision helpers shared by the step components and unit tests.
 
 export type ConnectPrimary =
   | { kind: 'looking' }
+  /** The browser waits for the person; pressing calls it off. */
+  | { kind: 'waiting'; label: string }
+  | { kind: 'code'; label: string }
   | { kind: 'use'; provider: string; label: string }
-  | { kind: 'signin'; provider: string; how: 'browser' | 'code'; label: string }
-  | { kind: 'open-code'; url: string; code: string; label: string }
-  | { kind: 'browser-wait'; label: string }
-  | { kind: 'retry-signin'; provider: string; label: string }
-  | { kind: 'api-key'; label: string };
+  | { kind: 'signin'; provider: string; label: string }
+  /** The form for a key or a server: sends it, or opens it. */
+  | { kind: 'save-key' | 'form'; label: string };
 
 /** Deduplicate Claude Code so a computer never displays two Claude Code rows. */
 export function visibleConnections(found: readonly AiConnection[] | null): AiConnection[] {
@@ -52,35 +53,39 @@ export function aiStateLabel(state: AiConnection['state'], t: FlowCopy): string 
   return t[map[state]];
 }
 
-export function connectPrimaryAction(connect: ConnectView, t: FlowCopy, apiMode = false, locale: Locale = 'ko'): ConnectPrimary {
+/** What pressing one of the AIs does while it cannot translate yet. `install`: Claude Code is missing or too old. */
+export function connectionAction({ provider, state }: AiConnection): 'use' | 'signin' | 'install' | 'again' {
+  if (state === 'ready') return 'use';
+  if (state === 'not_installed' || state === 'too_old') return 'install';
+  return isAccount(`${provider}/`) && state !== 'offline' && !(provider === 'claude-code' && state === 'failed') ? 'signin' : 'again';
+}
+
+/** The big button. `form`: the key form is open. `chosen`: the AI the person picked from the list. */
+export function connectPrimaryAction(connect: ConnectView, t: FlowCopy, form = false, chosen: string | null = null, locale: Locale = 'ko'): ConnectPrimary {
   const { signIn, found } = connect;
-  if (signIn) {
-    if (signIn.step === 'device') return { kind: 'open-code', url: signIn.url, code: signIn.code, label: t.openCodeBrowser };
-    if (signIn.step === 'opening' || signIn.step === 'browser') return { kind: 'browser-wait', label: t.cancelSignIn };
-    if (signIn.step === 'failed' && signIn.cause === 'not-eligible') {
-      return { kind: 'api-key', label: t.connectWithApiKey };
-    }
-    return { kind: 'retry-signin', provider: signIn.provider, label: t.retrySignIn };
-  }
-  if (apiMode) return { kind: 'api-key', label: t.connectAndStart };
+  if (signIn?.step === 'device') return { kind: 'code', label: t.openCodeBrowser };
+  if (signIn?.step === 'opening' || signIn?.step === 'browser') return { kind: 'waiting', label: t.cancelSignIn };
+  if (form) return { kind: 'save-key', label: t.connectAndStart };
   if (found === null) return { kind: 'looking' };
   const list = visibleConnections(found);
-  const ready = list.find((item) => item.state === 'ready');
-  if (ready) {
-    const labelName = ready.provider === 'claude-code' && ready.kind === 'key' && ready.account
-      ? ready.account
-      : aiDisplayName(ready.provider, t, providerName);
-    return { kind: 'use', provider: ready.provider, label: fmt(t.startWithAi, { name: withInstrument(labelName, locale) }) };
-  }
-  const codex = list.find((item) => item.provider === 'openai-codex' || item.provider === 'chatgpt');
-  if (codex) {
-    const name = aiDisplayName(codex.provider, t, providerName);
-    return { kind: 'signin', provider: codex.provider, how: 'browser', label: fmt(t.signInWith, { name }) };
-  }
-  return { kind: 'api-key', label: t.connectWithApiKey };
+  // Trying once more is no help to an account that may not use it.
+  const again = signIn && !(signIn.step === 'failed' && signIn.cause === 'not-eligible') ? signIn.provider : null;
+  const works = list.filter(item => item.state === 'ready');
+  const ready = works.find(item => item.provider === chosen) ?? (again ? undefined : works[0]);
+  if (ready) return { kind: 'use', provider: ready.provider, label: fmt(t.startWithAi, { name: withInstrument(connectionName(ready, t), locale) }) };
+  if (again) return { kind: 'signin', provider: again, label: t.retrySignIn };
+  const other = list.find(item => item.provider !== signIn?.provider && connectionAction(item) === 'signin');
+  if (other) return { kind: 'signin', provider: other.provider, label: fmt(t.signInWith, { name: aiDisplayName(other.provider, t, providerName) }) };
+  return { kind: 'form', label: t.connectWithApiKey };
+}
+
+/** An organization that pays goes by its own name. */
+function connectionName({ provider, kind, account }: AiConnection, t: FlowCopy): string {
+  return provider === 'claude-code' && kind === 'key' && account ? account : aiDisplayName(provider, t, providerName);
 }
 
 export function packPrimaryCta(row: PackRow, t: FlowCopy): string {
+  if (row.state === 'open') return t.viewRunning;
   if (row.state === 'shared') return t.ctaTakeShared;
   if (row.state === 'updated') return t.ctaUpdatePack;
   if (row.state === 'translated') return t.ctaOpenPack;
@@ -135,6 +140,12 @@ export function formatCapLine(cost: Cost | null, t: FlowCopy): string | null {
   return null;
 }
 
+/** What a button that asks an AI comes to, for right beside it. */
+export function priceNote(cost: Cost, locale: Locale, t: FlowCopy): string {
+  const cap = formatCapLine(cost, t);
+  return cost.usd && cap ? `${formatOfferPrice(cost, locale, t).primary} · ${cap}` : cap ?? formatOfferPrice(cost, locale, t).primary;
+}
+
 export function formatOfferTime(minutes: Offer['minutes'], locale: Locale, t: FlowCopy): string {
   return minutes ? duration(minutes, locale) : t.timeUnknown;
 }
@@ -144,15 +155,17 @@ export type StartActionInfo = {
   ctaLabel: string;
   ctaKind: 'begin' | 'connect-ai' | 'restore-scope';
   disabled: boolean;
+  /** Under the button: who pays and up to what, or the limit that keeps it from starting. */
+  note: string | null;
 };
 
 export function startActionInfo(start: StartView, locale: Locale, t: FlowCopy): StartActionInfo {
   const num = new Intl.NumberFormat(locale).format(start.lines);
   if (start.blocked === 'no_ai') {
-    return { headline: t.startTitleNoAi, ctaLabel: t.startCtaConnectAi, ctaKind: 'connect-ai', disabled: false };
+    return { headline: t.startTitleNoAi, ctaLabel: t.startCtaConnectAi, ctaKind: 'connect-ai', disabled: false, note: null };
   }
   if (start.blocked === 'nothing') {
-    return { headline: t.startTitleNothing, ctaLabel: t.startCtaRestoreAll, ctaKind: 'restore-scope', disabled: false };
+    return { headline: t.startTitleNothing, ctaLabel: t.startCtaRestoreAll, ctaKind: 'restore-scope', disabled: false, note: null };
   }
   const updated = start.kept > 0 && !start.map;
   const headline = start.map
@@ -166,11 +179,15 @@ export function startActionInfo(start: StartView, locale: Locale, t: FlowCopy): 
       ? fmt(t.startCtaUpdated, { lines: num })
       : t.startCtaFresh;
   const ctaLabel = start.blocked === 'counting' ? t.startCounting : start.blocked === 'starting' ? t.startStarting : baseCta;
+  const cost = activeOfferCost(chosenOffer(start), start.slow)?.cost ?? null;
   return {
     headline,
     ctaLabel,
     ctaKind: 'begin',
-    disabled: start.blocked === 'counting' || start.blocked === 'starting' || !start.offers?.length,
+    disabled: start.blocked !== null || !start.offers?.length,
+    note: start.blocked === 'limit_unpriced' && cost?.unpriced && start.limitUsd !== null
+      ? fmt(t.capLineRefused, { model: cost.unpriced, cap: usd(start.limitUsd) })
+      : formatCapLine(cost, t),
   };
 }
 
@@ -228,10 +245,13 @@ export function workRecoveryAction(work: WorkView, locale: Locale, t: FlowCopy):
   return { kind: 'none' };
 }
 
+type DoneButton =
+  | 'play-game' | 'open-launcher' | 'other-pack' | 'open-map-folder' | 'apply-now' | 'find-folder' | 'send-fixes' | 'retry-left' | 'review'
+  | 'save-zip';
 export type DonePrimary = {
-  kind: 'play-game' | 'open-launcher' | 'other-pack' | 'open-map-folder' | 'apply-now' | 'retry-left' | 'review-all';
+  kind: DoneButton;
   label: string;
-  secondaryKind: 'other-pack' | 'save-zip' | 'retry-left' | 'play-game' | 'open-launcher' | null;
+  secondaryKind: DoneButton | null;
   secondaryLabel: string | null;
   headline: string;
   emblemTone: 'sage' | 'warn' | 'info';
@@ -239,93 +259,44 @@ export type DonePrimary = {
 
 export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): DonePrimary {
   const num = new Intl.NumberFormat(locale);
+  type Button = { kind: DoneButton; label: string };
   const launcher = done.job.pack.launcher ? launcherName(done.job.pack.launcher) : '';
-  const playAction = done.play === 'start'
-    ? { kind: 'play-game' as const, label: t.ctaLaunchGame }
-    : done.play === 'open' && launcher
-      ? { kind: 'open-launcher' as const, label: fmt(t.ctaOpenLauncher, { launcher }) }
-      : { kind: 'other-pack' as const, label: t.ctaOtherPack };
+  const other: Button = { kind: 'other-pack', label: t.ctaOtherPack };
+  const play: Button = done.play === 'start' ? { kind: 'play-game', label: t.ctaLaunchGame }
+    : done.play === 'open' && launcher ? { kind: 'open-launcher', label: fmt(t.ctaOpenLauncher, { launcher }) } : other;
+  const left = num.format(done.quality?.left ?? done.left.reduce((sum, item) => sum + item.lines, 0));
+  const retry: Button | null = done.left.length > 0 && !done.retry.running && !done.takenFrom
+    ? { kind: 'retry-left', label: fmt(t.ctaRetryLeft, { n: left }) } : null;
+  const send: Button | null = done.behind.place || done.behind.share ? { kind: 'send-fixes', label: t.ctaSendFixes } : null;
+  const say = (headline: string, emblemTone: DonePrimary['emblemTone'], first: Button, second: Button | null): DonePrimary => ({
+    ...first, headline, emblemTone,
+    secondaryKind: second && second.kind !== first.kind ? second.kind : null,
+    secondaryLabel: second && second.kind !== first.kind ? second.label : null,
+  });
 
-  const leftCount = done.quality?.left ?? done.left.reduce((sum, item) => sum + item.lines, 0);
-  const canRetry = done.left.length > 0 && !done.retry.running && !done.takenFrom;
-  if (done.copy) {
-    return {
-      kind: 'open-map-folder',
-      label: t.ctaOpenMapFolder,
-      secondaryKind: canRetry ? 'retry-left' : 'save-zip',
-      secondaryLabel: canRetry ? fmt(t.ctaRetryLeft, { n: num.format(leftCount) }) : t.ctaSaveZip,
-      headline: t.doneMapTitle,
-      emblemTone: 'sage',
-    };
+  const { place } = done;
+  const { map } = done.job.pack;
+  const now: Button = { kind: 'apply-now', label: map ? t.ctaMakeCopy : t.ctaApplyGameNow };
+  if (place.state === 'waiting' && place.hold === 'folder') {
+    return say(t.doneFolderTitle, 'warn', { kind: 'find-folder', label: t.fix_find_folder }, other);
   }
-  if (done.job.pack.zip) {
-    return {
-      kind: 'open-map-folder',
-      label: t.ctaOpenFolder,
-      secondaryKind: canRetry ? 'retry-left' : 'other-pack',
-      secondaryLabel: canRetry ? fmt(t.ctaRetryLeft, { n: num.format(leftCount) }) : t.ctaOtherPack,
-      headline: t.doneTitle,
-      emblemTone: 'sage',
-    };
+  if (place.state === 'waiting' && place.hold === 'game_unsure') {
+    return say(t.doneUnsureTitle, 'warn', { kind: 'apply-now', label: t.ctaGameIsClosed }, other);
   }
-  if (done.place.state === 'waiting' && done.place.hold === 'game_unsure') {
-    return {
-      kind: 'apply-now',
-      label: t.ctaGameIsClosed,
-      secondaryKind: 'other-pack',
-      secondaryLabel: t.ctaOtherPack,
-      headline: t.doneUnsureTitle,
-      emblemTone: 'warn',
-    };
+  if (place.state === 'waiting' && place.hold === 'game') return say(t.doneRunningTitle, 'info', now, other);
+  const folder: Button | null = done.copy ? { kind: 'open-map-folder', label: t.ctaOpenMapFolder }
+    : done.job.pack.zip ? { kind: 'open-map-folder', label: t.ctaOpenFolder } : null;
+  if (folder) {
+    const headline = done.copy ? t.doneMapTitle : t.doneTitle;
+    if (send) return say(t.behindTitle, 'warn', send, folder);
+    return say(headline, 'sage', folder, retry ?? (done.copy ? { kind: 'save-zip', label: t.ctaSaveZip } : other));
   }
-  if (done.place.state === 'waiting' && done.place.hold === 'game') {
-    return {
-      kind: 'apply-now',
-      label: t.ctaApplyGameNow,
-      secondaryKind: 'other-pack',
-      secondaryLabel: t.ctaOtherPack,
-      headline: t.doneRunningTitle,
-      emblemTone: 'info',
-    };
-  }
-  if (done.place.state === 'failed' || done.place.state === 'off') {
-    return {
-      kind: 'apply-now',
-      label: t.ctaApplyGameNow,
-      secondaryKind: 'other-pack',
-      secondaryLabel: t.ctaOtherPack,
-      headline: done.place.state === 'failed' ? t.doneFailedPlaceTitle : done.takenOut ? t.doneTakenOutTitle : t.doneTitle,
-      emblemTone: done.place.state === 'failed' ? 'warn' : done.takenOut ? 'info' : 'sage',
-    };
-  }
-  if (done.unreviewed) {
-    return {
-      kind: 'review-all',
-      label: t.ctaReviewAll,
-      secondaryKind: playAction.kind,
-      secondaryLabel: playAction.label,
-      headline: t.doneV20Title,
-      emblemTone: 'info',
-    };
-  }
-  if (canRetry) {
-    return {
-      kind: 'retry-left',
-      label: fmt(t.ctaRetryLeft, { n: num.format(leftCount) }),
-      secondaryKind: playAction.kind,
-      secondaryLabel: playAction.label,
-      headline: fmt(t.donePartialTitle, { n: num.format(leftCount) }),
-      emblemTone: 'warn',
-    };
-  }
-  return {
-    kind: playAction.kind,
-    label: playAction.label,
-    secondaryKind: playAction.kind === 'other-pack' ? null : 'other-pack',
-    secondaryLabel: playAction.kind === 'other-pack' ? null : t.ctaOtherPack,
-    headline: t.doneTitle,
-    emblemTone: 'sage',
-  };
+  if (place.state === 'failed') return say(map ? t.doneFailedCopyTitle : t.doneFailedPlaceTitle, 'warn', now, other);
+  if (place.state === 'off') return say(done.takenOut ? t.doneTakenOutTitle : t.doneTitle, done.takenOut ? 'info' : 'sage', now, send ?? other);
+  if (send) return say(t.behindTitle, 'warn', send, play);
+  if (done.older) return say(t.doneV20Title, 'info', { kind: 'review', label: t.ctaReviewAll }, play);
+  if (retry) return say(fmt(t.donePartialTitle, { n: left }), 'warn', retry, play);
+  return say(t.doneTitle, 'sage', play, other);
 }
 
 export function chatPriceButtonLabel(run: Extract<ChatRun, { state: 'price' }>, locale: Locale, t: FlowCopy): string {

@@ -63,6 +63,46 @@ export const problemKeys: Record<string, keyof typeof problemWords> = {
 };
 
 export const moreWords = {
+  // What a job waits for, in a word or two
+  waits_limit: ['한도 대기', 'Waiting for a limit', '上限の解除待ち', '等待额度恢复'],
+  waits_network: ['연결 대기', 'Waiting for network', '接続待ち', '等待网络'],
+  waits_retry: ['재시도 대기', 'Retrying soon', '再試行待ち', '等待重试'],
+  waits_approval: ['비용 확인 필요', 'Confirm the cost', '費用の確認が必要', '需确认费用'],
+  waits_budget: ['상한 도달', 'Limit reached', '上限に到達', '已达上限'],
+  waits_credit: ['크레딧 부족', 'Out of credit', 'クレジット不足', '余额不足'],
+  waits_sign_in: ['로그인 필요', 'Sign in needed', 'ログインが必要', '需要登录'],
+  waits_model: ['AI 선택 필요', 'Choose an AI', 'AI の選択が必要', '需选择 AI'],
+  waits_folder: ['폴더 확인 필요', 'Folder missing', 'フォルダーの確認が必要', '需确认文件夹'],
+  waits_version: ['버전 확인 필요', 'Version changed', 'バージョンの確認が必要', '需确认版本'],
+  waits_nothing: ['번역할 줄 없음', 'Nothing left', '翻訳する行なし', '没有可翻译的行'],
+  waits_batch: ['방식 확인 필요', 'Batch refused', '方式の確認が必要', '需确认方式'],
+  waits_disk: ['저장 공간 부족', 'Disk full', '空き容量不足', '磁盘空间不足'],
+  waits_trouble: ['오류로 멈춤', 'Stopped by errors', 'エラーで停止', '因错误停止'],
+  // Which languages a pack is translated from and into
+  languagesTitle: ['어떤 언어로 번역할까요?', 'Which language to translate into?', 'どの言語に翻訳しますか？', '要翻译成哪种语言？'],
+  // What a pack got since it was translated
+  freshTitle: ['{lines}줄이 새로 생겼어요', '{lines} new {lines|line|lines} in this pack', '新しい行が {lines} 行あります', '新增了 {lines} 行'],
+  freshCta: ['새로 생긴 {lines}줄 번역', 'Translate {lines} new {lines|line|lines}', '新しい {lines} 行を翻訳', '翻译新增的 {lines} 行'],
+  takeOnSite: ['moru.gg에서 받기', 'Get it on moru.gg', 'moru.gg で受け取る', '在 moru.gg 获取'],
+  // Prices
+  priceFailedTitle: ['비용을 계산하지 못했어요', 'Could not work out the price', '費用を計算できませんでした', '无法计算费用'],
+  pricing: ['비용 계산 중', 'Working out the price', '費用を計算中', '正在计算费用'],
+  capLineRefused: ['단가 미확인 ({model}) · 상한 US{cap} 적용 불가', 'Price unknown ({model}) · your US{cap} limit cannot hold', '単価不明 ({model}) · 上限 US{cap} を適用できません', '单价未知 ({model}) · 无法应用上限 US{cap}'],
+  // Corrected lines that are not where the translation is used yet
+  ctaSendFixes: ['고친 줄 반영하기', 'Send the corrected lines', '直した行を反映する', '应用已修改的行'],
+  behindTitle: ['고친 줄을 아직 반영하지 않았어요', 'Corrected lines are not sent yet', '直した行はまだ反映されていません', '已修改的行尚未应用'],
+  behindGame: ['게임 · 고치기 전 번역', 'In game · from before the corrections', 'ゲーム · 修正前の翻訳', '游戏内 · 修改前的译文'],
+  behindCopy: ['맵 사본 · 고치기 전 번역', 'Map copy · from before the corrections', 'マップのコピー · 修正前の翻訳', '地图副本 · 修改前的译文'],
+  behindSite: ['moru.gg · 고치기 전 번역', 'moru.gg · from before the corrections', 'moru.gg · 修正前の翻訳', 'moru.gg · 修改前的译文'],
+  // Lines no reviewer read
+  unreadTitle: ['검수 안 한 {n}줄', '{n} {n|line|lines} nobody reviewed', '校正していない {n} 行', '{n} 行尚未审校'],
+  ctaReviewRest: ['{n}줄 마저 검수하기', 'Review the {n} {n|line|lines} left', '残り {n} 行を校正', '审校剩余 {n} 行'],
+  // What a finished translation waits for
+  doneFolderTitle: ['번역은 끝났지만 모드팩 폴더를 찾지 못했어요', 'Translated, but the modpack folder is gone', '翻訳は完了しましたが、Modpack フォルダーが見つかりません', '翻译已完成，但找不到整合包文件夹'],
+  ctaMakeCopy: ['맵 사본 만들기', 'Make the translated copy', 'マップのコピーを作る', '生成地图副本'],
+  doneFailedCopyTitle: ['번역은 끝났지만 맵 사본을 만들지 못했어요', 'Translated, but the copy could not be made', '翻訳は完了しましたが、マップのコピーを作れませんでした', '翻译已完成，但未能生成地图副本'],
+  shareWaitSite: ['moru.gg 응답 대기 · 자동 재시도', 'moru.gg is not answering · retries by itself', 'moru.gg の応答待ち · 自動で再試行', '等待 moru.gg 响应 · 自动重试'],
+  zipSaved: ['ZIP으로 저장했어요', 'Saved as a ZIP', 'ZIP で保存しました', '已保存为 ZIP'],
   // A map's translation from moru.gg
   sharedMapTitle: ['moru.gg에 이 맵의 번역이 있어요', 'moru.gg has a translation of this map', 'moru.gg にこのマップの翻訳があります', 'moru.gg 上有此地图的翻译'],
   sharedMapPartTitle: ['moru.gg에 다른 버전의 번역이 있어요', 'moru.gg has a translation of another version', 'moru.gg に別バージョンの翻訳があります', 'moru.gg 上有其他版本的翻译'],
@@ -71,11 +111,11 @@ export const moreWords = {
   sharedMapDownloads: ['받은 횟수', 'Downloads', '入手回数', '下载次数'],
   sharedMapTake: ['받아서 맵 사본 만들기', 'Make a translated copy', '受け取ってコピーを作る', '获取并生成译后副本'],
   sharedMapTakePart: ['있는 번역만 받기', 'Take what is there', 'ある分だけ受け取る', '只获取现有译文'],
-  sharedMapRest: ['남은 {n}줄만 번역', 'Translate the {n} lines left', '残り {n} 行だけ翻訳', '只翻译剩余 {n} 行'],
+  sharedMapRest: ['남은 {n}줄만 번역', 'Translate the {n} {n|line|lines} left', '残り {n} 行だけ翻訳', '只翻译剩余 {n} 行'],
   sharedMapTaking: ['맵 사본을 만들고 있어요', 'Making the translated copy', 'マップのコピーを作っています', '正在生成地图副本'],
   dropHere: ['여기에 놓으세요', 'Drop it here', 'ここにドロップ', '拖放到这里'],
   dropKinds: ['모드팩 폴더 · 모드팩 ZIP · 맵 폴더 · 맵 ZIP', 'Modpack folder · Modpack ZIP · Map folder · Map ZIP', 'Modpack フォルダー · Modpack ZIP · マップフォルダー · マップ ZIP', '整合包文件夹 · 整合包 ZIP · 地图文件夹 · 地图 ZIP'],
-  zipMissingMods: ['모드 {n}개가 ZIP에 없음', '{n} mods are not in the ZIP', 'Mod {n} 個が ZIP にありません', 'ZIP 中缺少 {n} 个模组'],
+  zipMissingMods: ['모드 {n}개가 ZIP에 없음', '{n} {n|mod is|mods are} not in the ZIP', 'Mod {n} 個が ZIP にありません', 'ZIP 中缺少 {n} 个模组'],
   zipInstalled: ['런처에 설치한 모드팩은 모드까지 번역', 'The installed pack includes its mods', 'インストール済みの Modpack なら Mod も翻訳', '已安装的整合包可连同模组一起翻译'],
   // Why a line stayed in the source language
   reason_no_answer: ['쓸 만한 답이 없었어요', 'No usable answer', '使える答えがなかった', '没有可用的回答'],

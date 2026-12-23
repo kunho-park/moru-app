@@ -156,6 +156,8 @@ export class WorkbenchState {
   /** Told of every pack that was checked, and of models that changed what one costs. */
   onChecked: (scan: Scan) => void = () => {};
   onModels: () => void = () => {};
+  /** Told of a job whose lines were changed by hand. */
+  onReviewed: (id: string) => void = () => {};
   /** Jobs go on with the window closed. */
   runsWithoutWindow = $state(false);
   takesDrops = $state(false);
@@ -268,6 +270,7 @@ export class WorkbenchState {
       this.#upsert({ ...job, publication: { ...publication, changed: true } });
     }
     this.applies.reviewed(id);
+    this.onReviewed(id);
     window.clearTimeout(this.#refreshTimers.get(id));
     this.#refreshTimers.set(id, window.setTimeout(() => {
       this.#refreshTimers.delete(id);
@@ -381,10 +384,8 @@ export class WorkbenchState {
       this.example = initial.selected_is_example ?? false;
       this.settings = initial.settings;
       this.account = initial.account;
-      this.#setLocale(initial.settings.ui_locale);
-      const own = windowLanguage[this.locale];
       if (initial.settings.target) this.target = initial.settings.target;
-      else if (own !== this.pair.source) this.target = own;
+      this.#setLocale(initial.settings.ui_locale);
       this.setup = !initial.settings.translate_model && !initial.settings.ai && !initial.jobs.length && !readPreference(setupKey);
       this.connection = 'connected';
       void this.loadLaunchers();
@@ -399,6 +400,8 @@ export class WorkbenchState {
   #setLocale(locale: Locale): void {
     this.locale = Object.hasOwn(locales, locale) ? locale : 'ko';
     writePreference(localeKey, this.locale);
+    // Until the person picks one, packs are translated into the window's language. A pack that is in it asks for another.
+    if (this.settings && !this.settings.target) this.target = windowLanguage[this.locale];
   }
 
   async setLanguage(locale: Locale): Promise<void> {
@@ -410,25 +413,36 @@ export class WorkbenchState {
     this.#pendingWrites++;
     const save = this.#settingsWrite.then(async () => {
       if (!this.settings) throw new Error(this.text.offline);
-      const saved = await this.client.call('patch_settings', { patch });
-      // The check's figure counts the models at their levels: another one checks again.
-      const repriced = estimateModels(saved) !== estimateModels(this.settings);
-      if (repriced) this.scan = null;
-      // The jobs that follow the settings go on by themselves, or no longer do.
-      if (saved.translation.auto_resume !== this.settings.translation.auto_resume) void this.#reloadJobs(job => job.pause !== null);
-      this.settings = saved;
-      if (repriced) this.onModels();
-      this.#setLocale(saved.ui_locale);
+      this.took(await this.client.call('patch_settings', { patch }));
     });
     this.#settingsWrite = save.catch(() => {});
     try { await save; } finally { this.#pendingWrites--; }
+  }
+
+  /** The settings as the app has them now, whichever command changed them; whether that changes a price. */
+  took(saved: Settings): boolean {
+    const before = this.settings;
+    // The check's figure counts the models at their levels: another one checks again.
+    const repriced = estimateModels(saved) !== estimateModels(before);
+    if (repriced) this.scan = null;
+    // The jobs that follow the settings go on by themselves, or no longer do.
+    if (before && saved.translation.auto_resume !== before.translation.auto_resume) void this.#reloadJobs(job => job.pause !== null);
+    this.settings = saved;
+    this.#setLocale(saved.ui_locale);
+    if (repriced) this.onModels();
+    return repriced;
+  }
+  /** Somebody answers in the chat: the model named for it, or the AI that translates. */
+  get chats(): boolean {
+    const { settings } = this;
+    return Boolean(settings && (settings.lead_model || settings.translate_model || settings.ai));
   }
 
   /** `key`: absent keeps the saved one, empty removes it. */
   async saveCustomServer(url: string, key?: string): Promise<void> {
     this.#pendingWrites++;
     const save = this.#settingsWrite.then(async () => {
-      this.settings = await this.client.call('set_custom_server', { url, key: key ?? null });
+      this.took(await this.client.call('set_custom_server', { url, key: key ?? null }));
     });
     this.#settingsWrite = save.catch(() => {});
     try { await save; } finally { this.#pendingWrites--; }
@@ -561,9 +575,10 @@ export class WorkbenchState {
   async renameJob(id: string, name: string): Promise<void> {
     try { this.#upsert(await this.client.call('rename_job', {id, name})); } catch (error) { this.notify('error', error); }
   }
-  async saveJobLog(job: Job): Promise<void> {
-    try { if (await this.client.call('save_job_log', {id:job.id})) this.notify('saved'); }
-    catch (error) { this.notify('error', error); }
+  /** Whether it was saved. */
+  async saveJobLog(job: Job): Promise<boolean> {
+    try { return Boolean(await this.client.call('save_job_log', {id:job.id})); }
+    catch (error) { this.notify('error', error); return false; }
   }
 
   /** A translation or a retry of its failed rows runs for this job now. */
@@ -1240,8 +1255,7 @@ export class WorkbenchState {
   }
 
   #submitChat(text: string): void {
-    const model = this.settings?.lead_model;
-    if (!model) {
+    if (!this.chats) {
       if (text.toLocaleLowerCase() === this.text.examplePrompt.toLocaleLowerCase()) {
         this.#draft.text('user', text);
         this.doCommand('translate');
@@ -1256,7 +1270,7 @@ export class WorkbenchState {
    * deleting still ask in native dialogs only the person answers. */
   async sendChat(text: string): Promise<void> {
     const thread = this.thread;
-    if (!this.settings?.lead_model || thread.inFlight) return;
+    if (!this.chats || thread.inFlight) return;
     this.notice = null;
     const jobId = this.jobOf(thread);
     const state = chatState(this, jobId);

@@ -4,10 +4,12 @@
   import type { Flow } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
   import { price, usd } from './flowFigures';
-  import { activeOfferCost, chosenOffer, formatCapLine, formatOfferPrice, formatOfferTime, startActionInfo } from './flowView';
+  import { activeOfferCost, chosenOffer, formatOfferPrice, formatOfferTime, startActionInfo } from './flowView';
   import type { Locale, SpeechLevel, TermStyle } from './ipc';
   import { loaderLabel } from './launcherCopy';
+  import LanguageSelects from './LanguageSelects.svelte';
   import { mapSources, unreadableChunks } from './mapCopy';
+  import { modal } from './modal';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
   import ZipNote from './ZipNote.svelte';
@@ -24,6 +26,7 @@
   let langNames = $derived(new Intl.DisplayNames(locale, { type: 'language', fallback: 'none' }));
 
   let detailOpen = $state(false);
+  const details = modal(() => (detailOpen = false));
   let scopeTab = $state<'mods' | 'kinds'>('mods');
   let modQuery = $state('');
   let modPage = $state(0);
@@ -32,7 +35,6 @@
   let offer = $derived(start ? chosenOffer(start) : null);
   let active = $derived(start ? activeOfferCost(offer, start.slow) : null);
   let actionInfo = $derived(start ? startActionInfo(start, locale, t) : null);
-  let capLine = $derived(active ? formatCapLine(active.cost, t) : null);
 
   let packMeta = $derived.by(() => {
     if (!start) return '';
@@ -104,7 +106,7 @@
               <SlidersHorizontal size={15} class="subtle" aria-hidden="true" />
               <span>
                 {start.leftOut.mods > 0
-                  ? fmt(start.leftOut.mods === 1 ? t.factLeftOutModOne : t.factLeftOutMods, { mods: num.format(start.leftOut.mods), lines: num.format(start.leftOut.lines) })
+                  ? fmt(t.factLeftOutMods, { mods: num.format(start.leftOut.mods), lines: num.format(start.leftOut.lines) })
                   : fmt(t.factLeftOutLines, { lines: num.format(start.leftOut.lines) })}
               </span>
             </li>
@@ -175,12 +177,15 @@
               {/if}
               {actionInfo.ctaLabel}
             </button>
+            {#if start.blocked === 'limit_unpriced'}
+              <button type="button" class="btn btn-secondary" onclick={() => flow.go('connect')}>{t.fix_choose_ai}</button>
+            {/if}
             <button type="button" class="btn btn-ghost" onclick={() => (detailOpen = true)}>
               <SlidersHorizontal size={16} aria-hidden="true" />{t.detailsBtn}
             </button>
           </div>
-          {#if capLine && actionInfo.ctaKind === 'begin'}
-            <p class="action-note">{capLine}</p>
+          {#if actionInfo.note}
+            <p class={['action-note', { 'warning-text': start.blocked === 'limit_unpriced' }]}>{actionInfo.note}</p>
           {/if}
         </div>
       </section>
@@ -275,9 +280,9 @@
   </main>
 
   {#if detailOpen}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="scrim" onpointerdown={(event) => { if (event.target === event.currentTarget) detailOpen = false; }}>
-      <div class="drawer is-wide" role="dialog" aria-modal="true" aria-label={t.detailSheetTitle}>
+    <dialog class="scrim" aria-label={t.detailSheetTitle} {@attach details}
+      onpointerdown={(event) => { if (event.target === event.currentTarget) detailOpen = false; }}>
+      <div class="drawer is-wide">
         <header class="drawer-head">
           <h2 class="drawer-title">{t.detailSheetTitle}</h2>
           <button type="button" class="icon-control quiet" aria-label={base.close} onclick={() => (detailOpen = false)}>
@@ -323,24 +328,7 @@
           <section class="detail-group">
             <h3 class="detail-heading">{t.detailLangSection}</h3>
             <div class="plate-list">
-              <div class="kv-row">
-                <label class="kv-key" for="start-src-lang">{base.sourceLocale}</label>
-                <select id="start-src-lang" class="select-input" value={start.source}
-                  onchange={(event) => flow.setLanguages(event.currentTarget.value, start.target)}>
-                  {#each Object.keys(gameLocales) as code (code)}
-                    <option value={code}>{langLabel(code)} ({code})</option>
-                  {/each}
-                </select>
-              </div>
-              <div class="kv-row">
-                <label class="kv-key" for="start-dst-lang">{base.targetLocale}</label>
-                <select id="start-dst-lang" class="select-input" value={start.target}
-                  onchange={(event) => flow.setLanguages(start.source, event.currentTarget.value)}>
-                  {#each Object.keys(gameLocales) as code (code)}
-                    <option value={code}>{langLabel(code)} ({code})</option>
-                  {/each}
-                </select>
-              </div>
+              <LanguageSelects {flow} source={start.source} target={start.target} {locale} />
               <div class="kv-row">
                 <label class="kv-key" for="start-speech">{sc.speech}</label>
                 <select id="start-speech" class="select-input" value={start.speech}
@@ -421,7 +409,7 @@
           <button type="button" class="btn btn-primary" onclick={() => (detailOpen = false)}>{base.close}</button>
         </footer>
       </div>
-    </div>
+    </dialog>
   {/if}
 {/if}
 

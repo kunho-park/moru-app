@@ -731,6 +731,9 @@ button.kv-row:hover { background: var(--surface-2); }
 .progress-fill.is-warn { background: var(--warn); }
 .progress-fill.is-info { background: var(--info); }
 .progress-fill.is-danger { background: var(--danger); }
+/* Nobody knows how much there is. */
+.progress-fill.is-endless { width: 34%; animation: endless 1.6s ease-in-out infinite; }
+@keyframes endless { from { transform: translateX(-100%); } to { transform: translateX(295%); } }
 
 .stat-grid {
   display: grid;
@@ -756,6 +759,19 @@ button.kv-row:hover { background: var(--surface-2); }
 /* ==========================================================================
    Slide-Over Drawers, Modals & Toasts
    ========================================================================== */
+
+/* The browser's own dialogs, dressed as the scrim behind a drawer or a card. */
+dialog.scrim, dialog.modal-scrim {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: var(--fg);
+}
+dialog.scrim { padding: 0; }
+dialog.scrim::backdrop, dialog.modal-scrim::backdrop { background: none; }
 
 .scrim {
   position: fixed;
@@ -816,6 +832,12 @@ button.kv-row:hover { background: var(--surface-2); }
 }
 .modal-body { padding: 22px 24px; display: flex; flex-direction: column; gap: 16px; }
 .modal-foot { padding: 14px 24px; border-top: 1px solid var(--line-soft); background: var(--bg-deep); display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+
+/* Focused for the keyboard to go on from: nothing to press. */
+h1[tabindex='-1']:focus-visible { outline: none; }
+
+/* What went wrong outside of any one step. */
+.shell-notice { width: min(100% - 32px, 46rem); margin: 12px auto 0; }
 
 .toast {
   position: fixed;
@@ -988,4 +1010,5 @@ button.kv-row:hover { background: var(--surface-2); }
 @media (prefers-reduced-motion: reduce) {
   .stage-enter, .scrim, .drawer, .toast, .line-arrive, .stage-check, .spin { animation: none !important; }
   .progress-fill, .btn, .choice-card, .switch-btn::before, .switch-btn::after { transition: none !important; }
+  .progress-fill.is-endless { width: 100%; opacity: 0.4; animation: none; }
 }

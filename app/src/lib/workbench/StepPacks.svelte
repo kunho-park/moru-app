@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Check, ChevronLeft, ChevronRight, CircleAlert, FolderDown, FolderOpen, Info, LoaderCircle, Map as MapIcon, RefreshCw, Search, X } from '@lucide/svelte';
+  import { copy as baseCopy } from './copy';
   import type { Flow, LauncherFolder, PackRow } from './flow';
-  import { flowCopy, fmt, jobStatusLabel, packStateLabel, problemText } from './flowCopy';
+  import { flowCopy, fmt, jobLabel, packStateLabel, problemText } from './flowCopy';
   import { formatRelativeTime, packPrimaryCta } from './flowView';
   import type { LauncherId, Locale } from './ipc';
   import { launcherName, loaderLabel } from './launcherCopy';
@@ -23,6 +24,7 @@
   const knownLaunchers: LauncherId[] = ['curseforge', 'modrinth', 'prism', 'multimc'];
 
   let t = $derived(flowCopy(locale));
+  let base = $derived(baseCopy(locale));
   let packsView = $derived(flow.packs);
   let num = $derived(new Intl.NumberFormat(locale));
   let query = $state('');
@@ -68,6 +70,7 @@
   }
 
   function stateTone(pack: PackRow): string {
+    if (pack.state === 'open') return pack.job?.need || pack.job?.waits ? 'pill-warn' : 'pill-cream';
     if (pack.state === 'shared') return 'pill-sage';
     if (pack.state === 'updated') return 'pill-warn';
     if (pack.state === 'translated') return pack.applied ? 'pill-info' : 'pill-cream';
@@ -270,7 +273,7 @@
                 </div>
                 <div class="pack-row-state">
                   <span class={['pill', stateTone(pack)]}>
-                    {packStateLabel(pack.state, pack.applied, pack.newLines, locale, t)}
+                    {packStateLabel(pack, t)}
                   </span>
                 </div>
                 <div class="pack-row-action">
@@ -278,7 +281,7 @@
                     type="button"
                     class={['btn btn-sm', isPrimaryRow ? 'btn-primary' : pack.state === 'shared' ? 'btn-sage-soft' : 'btn-secondary']}
                     disabled={packsView.opening !== null}
-                    onclick={() => void flow.pickPack(pack.id)}
+                    onclick={() => (pack.state === 'open' && pack.job ? flow.openJob(pack.job.id) : void flow.pickPack(pack.id))}
                   >
                     {opening ? t.openingPack : packPrimaryCta(pack, t)}
                   </button>
@@ -297,11 +300,11 @@
                 })}
               </span>
               <div class="action-bar">
-                <button type="button" class="btn btn-sm btn-secondary" disabled={safePage === 0} onclick={() => (page = safePage - 1)}>
+                <button type="button" class="btn btn-sm btn-secondary" aria-label={base.previous} disabled={safePage === 0} onclick={() => (page = safePage - 1)}>
                   <ChevronLeft size={16} aria-hidden="true" />
                 </button>
                 <span class="fact-line">{num.format(safePage + 1)} / {num.format(totalPages)}</span>
-                <button type="button" class="btn btn-sm btn-secondary" disabled={safePage >= totalPages - 1} onclick={() => (page = safePage + 1)}>
+                <button type="button" class="btn btn-sm btn-secondary" aria-label={base.next} disabled={safePage >= totalPages - 1} onclick={() => (page = safePage + 1)}>
                   <ChevronRight size={16} aria-hidden="true" />
                 </button>
               </div>
@@ -367,7 +370,7 @@
               <span class="name-original truncate" title={job.pack.name}>{job.pack.name}</span>
               <span class={['pill', isWarn ? 'pill-warn' : isDone ? 'pill-sage' : 'pill-cream']}>
                 {#if isDone}<Check size={12} aria-hidden="true" />{/if}
-                {isDone && job.unseen ? t.finishedInBg : jobStatusLabel(job.status, t)}
+                {isDone && job.unseen ? t.finishedInBg : jobLabel(job, t)}
               </span>
             </div>
             {#if !isDone && pct !== null}

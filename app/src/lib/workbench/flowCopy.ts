@@ -1,5 +1,5 @@
 import type { Locale, SignInCause, TextKind, JobNeed } from './ipc';
-import type { FixCategory, JobStatus, PackState, StageId } from './flow';
+import type { FixCategory, JobCard, JobStatus, PackRow, StageId } from './flow';
 import { moreWords, problemKeys, problemWords } from './flowWords';
 
 const col: Record<Locale, number> = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 };
@@ -28,7 +28,6 @@ const words = {
   // Step 0 — Connect AI (never uses "모델" on main path)
   connectTitle: ['어떤 AI로 번역할까요?', 'Which AI should translate?', 'どの AI で翻訳しますか？', '要使用哪个 AI 进行翻译？'],
   connectLooking: ['AI 찾는 중', 'Checking AIs', 'AI を検索中', '正在查找 AI'],
-  connectOrgSub: ['조직 계정 · 사용량별 과금', 'Organization · pay per use', '組織アカウント · 従量課金', '组织账户 · 按量计费'],
   connectNoneSub: ['로그인 · API 키 · 로컬 서버', 'Sign in · API key · Local server', 'ログイン · API キー · ローカル', '登录 · API 密钥 · 本地服务'],
   connectBrowserTitle: ['브라우저에서 로그인해 주세요', 'Sign in in your browser', 'ブラウザでログインしてください', '请在浏览器中登录'],
   connectBrowserSub: ['브라우저 응답 대기 중', 'Waiting for browser', 'ブラウザの応答待ち', '等待浏览器响应'],
@@ -38,6 +37,9 @@ const words = {
   connectPlanSmallTitle: ['이 요금제에서는 사용할 수 없어요', 'This plan is not eligible', 'このプランでは利用できません', '当前套餐无法使用'],
   connectCancelledTitle: ['로그인을 취소했어요', 'Sign-in cancelled', 'ログインをキャンセルしました', '已取消登录'],
   connectKeyTryingTitle: ['연결 확인 중', 'Checking connection', '接続を確認中', '正在验证连接'],
+  connectPickFailedTitle: ['{name} 연결을 확인하지 못했어요', 'Could not connect to {name}', '{name} に接続できませんでした', '无法连接 {name}'],
+  installClaude: ['설치 페이지 열기', 'Open the install page', 'インストールページを開く', '打开安装页面'],
+  updateClaude: ['업데이트 방법 보기', 'How to update', '更新方法を見る', '查看更新方法'],
   connectKeyRefusedTitle: ['키를 확인하지 못했어요', 'Could not verify the key', 'キーを確認できませんでした', '无法验证密钥'],
   startWithAi: ['{name} 시작', 'Start with {name}', '{name} で始める', '使用 {name} 开始'],
   signInWith: ['{name} 로그인', 'Sign in with {name}', '{name} でログイン', '登录 {name}'],
@@ -90,7 +92,6 @@ const words = {
   viewFinished: ['결과 보기', 'View result', '結果を見る', '查看结果'],
   finishedInBg: ['완료', 'Finished', '完了', '已完成'],
   stateShared: ['moru.gg에 있음', 'On moru.gg', 'moru.gg にあり', 'moru.gg 已有'],
-  stateUpdated: ['새 {n}줄', '{n} new lines', '新規 {n} 行', '新增 {n} 行'],
   stateUpdatedPlain: ['업데이트됨', 'Updated', '更新あり', '有更新'],
   stateTranslated: ['번역됨', 'Translated', '翻訳済み', '已翻译'],
   stateApplied: ['게임 적용됨', 'In game', 'ゲーム適用済み', '已应用'],
@@ -113,13 +114,13 @@ const words = {
 
   // Step 2 — Check
   checkingTitle: ['모드팩을 살펴보고 있어요', 'Checking the modpack', 'Modpack を確認しています', '正在检查整合包'],
-  checkingFiles: ['파일 {done} / {total}', '{done} / {total} files', '{done} / {total} ファイル', '{done} / {total} 个文件'],
-  checkingCounted: ['파일 {done}개 확인', '{done} files checked', '{done} ファイル確認', '已检查 {done} 个文件'],
+  checkingFiles: ['파일 {done} / {total}', '{done} / {total} {total|file|files}', '{done} / {total} ファイル', '{done} / {total} 个文件'],
+  checkingCounted: ['파일 {done}개 확인', '{done} {done|file|files} checked', '{done} ファイル確認', '已检查 {done} 个文件'],
   sharedTitle: ['moru.gg에 이미 번역이 있어요', 'Already on moru.gg', 'moru.gg に翻訳があります', 'moru.gg 上已有翻译'],
-  sharedExact: ['{version} 일치 · 파일 {files}개 · {downloads}회', 'Exact {version} · {files} files · {downloads} downloads', '{version} 一致 · {files} ファイル · {downloads} 回', '{version} 一致 · {files} 个文件 · {downloads} 次'],
-  sharedOlder: ['이전 {version} · 파일 {files}개', 'Earlier {version} · {files} files', '旧 {version} · {files} ファイル', '旧版 {version} · {files} 个文件'],
+  sharedExact: ['{version} 일치 · 파일 {files}개 · {downloads}회', 'Exact {version} · {files} {files|file|files} · {downloads} {downloads|download|downloads}', '{version} 一致 · {files} ファイル · {downloads} 回', '{version} 一致 · {files} 个文件 · {downloads} 次'],
+  sharedOlder: ['이전 {version} · 파일 {files}개', 'Earlier {version} · {files} {files|file|files}', '旧 {version} · {files} ファイル', '旧版 {version} · {files} 个文件'],
   sharedCostFree: ['무료 · 바로 적용', 'Free · Instant apply', '無料 · すぐ適用', '免费 · 立即应用'],
-  sharedInstead: ['직접 번역 시 {lines}줄', 'Translate anew: {lines} lines', '新規翻訳時 {lines} 行', '自行翻译需 {lines} 行'],
+  sharedInstead: ['직접 번역 시 {lines}줄', 'Translate anew: {lines} {lines|line|lines}', '新規翻訳時 {lines} 行', '自行翻译需 {lines} 行'],
   takeSharedCta: ['바로 받아서 게임에 넣기', 'Get and apply', 'すぐ入手して適用', '立即获取并应用'],
   takingDownload: ['번역팩 받는 중', 'Downloading pack', '翻訳パックを取得中', '正在下载翻译包'],
   takingApplying: ['게임에 넣는 중', 'Applying to game', 'ゲームに適用中', '正在应用到游戏'],
@@ -127,7 +128,7 @@ const words = {
   nothingTranslatedTitle: ['이미 다 번역된 모드팩이에요', 'Already translated', '翻訳済みの Modpack です', '此整合包已全部翻译'],
   nothingExistingTitle: ['이미 선택한 언어가 들어 있어요', 'Language already included', 'すでにその言語があります', '已包含目标语言'],
   nothingEmptyTitle: ['번역할 글이 없어요', 'No translatable text', '翻訳できる文がありません', '没有可翻译的文本'],
-  nothingFacts: ['파일 {files}개 · {lines}줄', '{files} files · {lines} lines', '{files} ファイル · {lines} 行', '{files} 个文件 · {lines} 行'],
+  nothingFacts: ['파일 {files}개 · {lines}줄', '{files} {files|file|files} · {lines} {lines|line|lines}', '{files} ファイル · {lines} 行', '{files} 个文件 · {lines} 行'],
   putInGameNow: ['게임에 넣기', 'Apply to game', 'ゲームに入れる', '应用到游戏'],
   openDoneJob: ['완료된 작업 보기', 'Open completed job', '完了した作業を開く', '查看已完成任务'],
   pickOtherPack: ['다른 모드팩 고르기', 'Choose another pack', '別の Modpack を選ぶ', '选择其他整合包'],
@@ -135,13 +136,13 @@ const words = {
   checkAgain: ['다시 확인하기', 'Check again', 'もう一度確認', '重新检查'],
 
   // Step 3 — Start
-  startTitleFresh: ['{lines}줄을 번역할까요?', 'Translate {lines} lines?', '{lines} 行を翻訳しますか？', '要翻译 {lines} 行吗？'],
-  startTitleUpdated: ['새 {lines}줄만 번역할까요?', 'Translate {lines} new lines?', '新しい {lines} 行だけ翻訳しますか？', '只翻译新增的 {lines} 行吗？'],
-  startTitleMap: ['맵에서 {lines}줄을 찾았어요', 'Found {lines} lines in map', 'マップから {lines} 行見つかりました', '在地图中找到 {lines} 行'],
+  startTitleFresh: ['{lines}줄을 번역할까요?', 'Translate {lines} {lines|line|lines}?', '{lines} 行を翻訳しますか？', '要翻译 {lines} 行吗？'],
+  startTitleUpdated: ['새 {lines}줄만 번역할까요?', 'Translate {lines} new {lines|line|lines}?', '新しい {lines} 行だけ翻訳しますか？', '只翻译新增的 {lines} 行吗？'],
+  startTitleMap: ['맵에서 {lines}줄을 찾았어요', 'Found {lines} {lines|line|lines} in map', 'マップから {lines} 行見つかりました', '在地图中找到 {lines} 行'],
   startTitleNothing: ['번역할 줄이 남아 있지 않아요', 'No lines left to translate', '翻訳する行が残っていません', '没有剩余可翻译的行'],
   startTitleNoAi: ['번역할 AI를 먼저 연결해 주세요', 'Connect an AI first', '先に AI を接続してください', '请先连接一个 AI'],
   startCtaFresh: ['번역 시작', 'Start translation', '翻訳を始める', '开始翻译'],
-  startCtaUpdated: ['새 {lines}줄 번역', 'Translate {lines} new lines', '新しい {lines} 行を翻訳', '翻译新增 {lines} 行'],
+  startCtaUpdated: ['새 {lines}줄 번역', 'Translate {lines} new {lines|line|lines}', '新しい {lines} 行を翻訳', '翻译新增 {lines} 行'],
   startCtaMap: ['맵 번역 시작', 'Start map translation', 'マップの翻訳を始める', '开始翻译地图'],
   startCtaConnectAi: ['AI 연결하기', 'Connect an AI', 'AI を接続する', '连接 AI'],
   startCtaRestoreAll: ['모두 다시 포함하기', 'Include all again', 'すべて戻す', '全部重新包含'],
@@ -149,12 +150,11 @@ const words = {
   startStarting: ['시작 중…', 'Starting…', '開始中…', '启动中…'],
   factKept: ['이전 번역 유지 {n}줄', 'Kept from before · {n}', '前の翻訳を維持 {n} 行', '保留旧译文 {n} 行'],
   factExisting: ['이미 번역됨 {n}줄', 'Already translated · {n}', '翻訳済み {n} 行', '已有译文 {n} 行'],
-  factLeftOutModOne: ['라이브러리 1개 제외 ({lines}줄)', '1 library mod skipped ({lines})', 'ライブラリ 1 件除外 ({lines} 行)', '排除 1 个前置模组 ({lines} 行)'],
-  factLeftOutMods: ['라이브러리 {mods}개 제외 ({lines}줄)', '{mods} library mods skipped ({lines})', 'ライブラリ {mods} 件除外 ({lines} 行)', '排除 {mods} 个前置模组 ({lines} 行)'],
+  factLeftOutMods: ['라이브러리 {mods}개 제외 ({lines}줄)', '{mods} library {mods|mod|mods} skipped ({lines})', 'ライブラリ {mods} 件除外 ({lines} 行)', '排除 {mods} 个前置模组 ({lines} 行)'],
   factLeftOutLines: ['제외 {lines}줄', 'Left out · {lines}', '除外 {lines} 行', '已排除 {lines} 行'],
-  factUnreadable: ['읽지 못한 파일 {n}개', '{n} unreadable files', '読めないファイル {n} 件', '{n} 个无法读取的文件'],
-  factMapChunks: ['읽지 못한 청크 {n}개', '{n} unreadable chunks', '読めないチャンク {n} 件', '{n} 个无法读取的区块'],
-  factMapProtected: ['명령어 보호 {n}개 원문 유지', '{n} command strings kept', 'コマンド保護 {n} 件', '保留 {n} 条命令原文'],
+  factUnreadable: ['읽지 못한 파일 {n}개', '{n} unreadable {n|file|files}', '読めないファイル {n} 件', '{n} 个无法读取的文件'],
+  factMapChunks: ['읽지 못한 청크 {n}개', '{n} unreadable {n|chunk|chunks}', '読めないチャンク {n} 件', '{n} 个无法读取的区块'],
+  factMapProtected: ['명령어 보호 {n}개 원문 유지', '{n} command {n|string|strings} kept', 'コマンド保護 {n} 件', '保留 {n} 条命令原文'],
   factBehind: ['대기 · {pack} 다음 순서', 'Queued after {pack}', '待機 · {pack} の次', '排队 · 在 {pack} 之后'],
   capLinePaid: ['최대 US{cap} · {payer} 사용량별 과금', 'Up to US{cap} · {payer} pay per use', '最大 US{cap} · {payer} 従量課金', '上限 US{cap} · {payer} 按量计费'],
   capLineOrg: ['최대 US{cap} · {org} 조직 과금', 'Up to US{cap} · billed to {org}', '最大 US{cap} · {org} 組織課金', '上限 US{cap} · {org} 组织计费'],
@@ -190,7 +190,7 @@ const words = {
   detailScopeSection: ['번역할 범위', 'What to translate', '翻訳する範囲', '翻译范围'],
   detailAiSection: ['담당 AI 구성', 'Assigned AIs', '担当 AI の構成', 'AI 分配方案'],
   detailLoadingOffers: ['비용 · 시간 계산 중', 'Estimating cost & time', '費用・時間を計算中', '正在估算费用与耗时'],
-  detailFooterLines: ['번역 대상 {lines}줄', '{lines} lines to translate', '翻訳対象 {lines} 行', '待译 {lines} 行'],
+  detailFooterLines: ['번역 대상 {lines}줄', '{lines} {lines|line|lines} to translate', '翻訳対象 {lines} 行', '待译 {lines} 行'],
 
   // Step 4 — Working
   workStartingTitle: ['준비하고 있어요', 'Getting ready', '準備しています', '正在准备'],
@@ -212,11 +212,11 @@ const words = {
   reassureBackground: ['창 닫아도 계속 진행', 'Runs with window closed', 'ウィンドウを閉じても継続', '关闭窗口也会继续'],
   reassureKeepOpen: ['창 유지 필요 · 최소화 가능', 'Keep window open · Minimize OK', 'ウィンドウ維持 · 最小化可', '需保持窗口 · 可最小化'],
   timeLeft: ['{time} 남음', '{time} left', '残り {time}', '剩余 {time}'],
-  linesCount: ['{done} / {total}줄', '{done} / {total} lines', '{done} / {total} 行', '{done} / {total} 行'],
-  stageUnitLines: ['{n}줄', '{n} lines', '{n} 行', '{n} 行'],
+  linesCount: ['{done} / {total}줄', '{done} / {total} {total|line|lines}', '{done} / {total} 行', '{done} / {total} 行'],
+  stageUnitLines: ['{n}줄', '{n} {n|line|lines}', '{n} 行', '{n} 行'],
   stageUnitTerms: ['{n}개', '{n}', '{n} 件', '{n} 个'],
   stageUnitScenes: ['{n}건', '{n}', '{n} 件', '{n} 处'],
-  speedPerMin: ['분당 {n}줄', '{n} lines/min', '{n} 行/分', '每分钟 {n} 行'],
+  speedPerMin: ['분당 {n}줄', '{n} {n|line|lines}/min', '{n} 行/分', '每分钟 {n} 行'],
   slowedBanner: ['속도 제한 · 동시 {n}개', 'Rate limited · {n} at once', '速度制限 · 同時 {n}', '限速 · 同时 {n} 路'],
   waitUntilExact: ['{time} 뒤 자동 재개', 'Resumes in {time}', '{time} 後に自動再開', '{time} 后自动继续'],
   waitUntilUnsure: ['약 {time} 뒤 재확인', 'Rechecking in ~{time}', '約 {time} 後に再確認', '约 {time} 后重新检查'],
@@ -269,9 +269,9 @@ const words = {
   need_credit_title: ['AI 크레딧이 부족해요', 'Out of AI credit', 'AI クレジット不足', 'AI 余额不足'],
   need_credit_sub: ['충전 또는 다른 AI 선택', 'Top up or switch AI', 'チャージまたは別の AI', '充值或切换其他 AI'],
   need_approval_title: ['남은 번역을 계속할까요?', 'Approve remaining cost?', '残りの翻訳を続けますか？', '确认剩余翻译费用？'],
-  need_approval_sub: ['남은 {lines}줄 · 비용 확인 필요', '{lines} lines left · confirm cost', '残り {lines} 行 · 費用を確認', '剩余 {lines} 行 · 需确认费用'],
+  need_approval_sub: ['남은 {lines}줄 · 비용 확인 필요', '{lines} {lines|line|lines} left · confirm cost', '残り {lines} 行 · 費用を確認', '剩余 {lines} 行 · 需确认费用'],
   need_budget_title: ['예산 상한에 닿았어요', 'Spending limit reached', '上限金額に到達', '已达预算上限'],
-  need_budget_sub: ['남은 {lines}줄 계속 여부 선택', '{lines} lines left', '残り {lines} 行', '剩余 {lines} 行'],
+  need_budget_sub: ['남은 {lines}줄 계속 여부 선택', '{lines} {lines|line|lines} left', '残り {lines} 行', '剩余 {lines} 行'],
   need_folder_title: ['모드팩 폴더를 찾지 못했어요', 'Modpack folder not found', 'Modpack フォルダー未検出', '找不到整合包文件夹'],
   need_folder_sub: ['폴더 이동 · 위치 다시 지정', 'Folder moved · relocate', '移動済み · 再指定', '文件夹已移动 · 重新定位'],
   need_disk_title: ['저장 공간이 부족해요', 'Disk space full', '空き容量不足', '磁盘空间不足'],
@@ -300,7 +300,7 @@ const words = {
   doneMapTitle: ['맵 번역이 끝났어요', 'Map translation complete', 'マップの翻訳が終わりました', '地图翻译已完成'],
   doneRunningTitle: ['게임이 닫히면 바로 넣을게요', 'Waiting for the game to close', 'ゲームが閉じたらすぐ入れます', '等待游戏关闭后自动应用'],
   doneUnsureTitle: ['게임이 꺼져 있는지 확인해 주세요', 'Check if Minecraft is closed', 'ゲームが閉じているか確認してください', '请确认游戏是否已关闭'],
-  donePartialTitle: ['{n}줄이 원문으로 남았어요', '{n} lines stayed in the source language', '{n} 行が原文のまま残りました', '有 {n} 行保留了原文'],
+  donePartialTitle: ['{n}줄이 원문으로 남았어요', '{n} {n|line|lines} stayed in the source language', '{n} 行が原文のまま残りました', '有 {n} 行保留了原文'],
   doneV20Title: ['moru 2.0에서 번역한 모드팩이에요', 'Translated with moru 2.0', 'moru 2.0 で翻訳した Modpack です', '这是用 moru 2.0 翻译的整合包'],
   doneFailedPlaceTitle: ['번역은 끝났지만 게임에 넣지 못했어요', 'Translated, but could not apply to the game', '翻訳は完了しましたがゲームに入れられませんでした', '翻译已完成，但未能应用到游戏'],
   doneTakenOutTitle: ['게임에서 번역을 빼 두었어요', 'Removed from the game', 'ゲームから翻訳を外しました', '已从游戏中移除译文'],
@@ -311,7 +311,7 @@ const words = {
   ctaSaveZip: ['ZIP으로 저장', 'Save as ZIP', 'ZIP で保存', '保存为 ZIP'],
   ctaApplyGameNow: ['게임에 지금 넣기', 'Apply to game now', '今すぐゲームに入れる', '立即应用到游戏'],
   ctaGameIsClosed: ['게임 껐어요 · 지금 넣기', 'Game is closed · apply now', 'ゲームを閉じた · 今すぐ入れる', '已关闭游戏 · 立即应用'],
-  ctaRetryLeft: ['원문 {n}줄 다시 번역', 'Retry {n} source lines', '原文の {n} 行を再翻訳', '重译 {n} 行原文'],
+  ctaRetryLeft: ['원문 {n}줄 다시 번역', 'Retry {n} source {n|line|lines}', '原文の {n} 行を再翻訳', '重译 {n} 行原文'],
   ctaReviewAll: ['전체 한 번에 검수하기', 'Review entire pack', '全体をまとめて校正', '一键全文审校'],
   ctaOpenReview: ['검수하기', 'Review lines', '校正する', '审校译文'],
   ctaManualExport: ['파일 직접 내보내기', 'Export files', 'ファイルを書き出す', '手动导出文件'],
@@ -319,7 +319,6 @@ const words = {
   ctaOpenFolder: ['폴더 열기', 'Open folder', 'フォルダーを開く', '打开文件夹'],
   placeAppliedFact: ['게임 적용됨 · {pack}', 'In game · {pack}', 'ゲーム適用済み · {pack}', '已应用到游戏 · {pack}'],
   placeAppliedPlain: ['게임 적용됨', 'In game', 'ゲーム適用済み', '已应用到游戏'],
-  placeRestartNote: ['실행 중 적용됨 · 게임 재시작 필요', 'Applied while running · restart Minecraft', '起動中適用 · 再起動が必要', '运行中应用 · 需重启游戏'],
   placeManualDatapack: ['데이터팩 수동 복사 필요', 'Copy datapack to world folder manually', 'データパックは手動コピーが必要', '数据包需手动放入世界文件夹'],
   placeWaitGame: ['게임 종료 시 자동 적용', 'Applies when game closes', 'ゲーム終了後に自動適用', '关闭游戏后自动应用'],
   placeWaitUnsure: ['게임 종료 확인 필요', 'Confirm game is closed', 'ゲーム終了を確認', '需确认游戏已关闭'],
@@ -331,9 +330,8 @@ const words = {
   statTerms: ['통일된 용어', 'Unified terms', '統一用語', '统一术语'],
   statLeft: ['원문 유지', 'Kept source', '原文維持', '保留原文'],
   v20ReviewCardTitle: ['한 번에 전체 검수', 'Full-pack review', '全体をまとめて校正', '整包全面审校'],
-  v20ReviewCardSub: ['2.1 검수 기준 · 용어 통일', '2.1 review · unified terms', '2.1 基準で校正 · 用語統一', '按 2.1 标准审校 · 统一术语'],
   retryingProgress: ['원문 {done} / {total}줄 재번역 중…', 'Retrying {done} / {total}…', '原文 {done} / {total} 行を再翻訳中…', '重译中 {done} / {total}…'],
-  retryingFixed: ['{n}줄 새로 번역됨', '{n} lines translated', '{n} 行を新しく翻訳', '新翻译 {n} 行'],
+  retryingFixed: ['{n}줄 새로 번역됨', '{n} {n|line|lines} translated', '{n} 行を新しく翻訳', '新翻译 {n} 行'],
   shareDoneTitle: ['moru.gg 공유됨', 'Shared on moru.gg', 'moru.gg 共有済み', '已分享到 moru.gg'],
   shareOpenSite: ['moru.gg 열기', 'Open moru.gg', 'moru.gg を開く', '打开 moru.gg'],
   shareCopyLink: ['링크 복사', 'Copy link', 'リンクをコピー', '复制链接'],
@@ -468,22 +466,32 @@ export function flowCopy(locale: Locale): FlowCopy {
   return Object.fromEntries(Object.entries(words).map(([k, v]) => [k, v[idx]])) as FlowCopy;
 }
 
+/** `{n}` is what `vars` has for it, `{n|line|lines}` the word for one of it or for any other number. */
 export function fmt(template: string, vars: Record<string, string | number>): string {
-  let out = template;
-  for (const [k, v] of Object.entries(vars)) out = out.replaceAll(`{${k}}`, String(v));
-  return out;
+  return template.replace(/\{(\w+)(?:\|([^|}]*)\|([^}]*))?\}/g, (whole, name: string, one?: string, other = '') => {
+    const value = vars[name];
+    if (value === undefined) return whole;
+    return one === undefined ? String(value) : String(value) === '1' ? one : other;
+  });
 }
 
-/** Attach natural Korean 로/으로 particle; other locales return the name unchanged. */
+/** Whether `name`, the way Koreans read it, ends in a consonant other than ㄹ. */
+function closes(name: string): boolean {
+  const word = /[\p{L}\p{N}]+(?=[^\p{L}\p{N}]*$)/u.exec(name)?.[0] ?? '';
+  const end = word.at(-1) ?? '';
+  const syllable = end.charCodeAt(0) - 0xac00;
+  if (syllable >= 0 && syllable <= 0xd7a3 - 0xac00) return ![0, 8].includes(syllable % 28);
+  // 영, 삼, 육.
+  if (/\d/.test(end)) return '036'.includes(end);
+  // Spelled out, only M and N do: 엠, 엔.
+  if (/[A-Z]{2}$/.test(word)) return 'MN'.includes(end);
+  // 그록, 소넷 and 클로드 팀 do; 딥시크, 스파크 and 스카우트 end in a vowel of their own.
+  return /(?:[mn]|ng|(?:^|[^aeiou])[aeiouy](?:[kptb]|ck))$/i.test(word);
+}
+
+/** `name` with 로 or 으로 after it in Korean; the other languages need nothing. */
 export function withInstrument(name: string, locale: Locale): string {
-  if (locale !== 'ko' || !name) return name;
-  const last = name.trim().at(-1) ?? '';
-  const code = last.charCodeAt(0);
-  if (code >= 0xac00 && code <= 0xd7a3) {
-    const jong = (code - 0xac00) % 28;
-    return jong === 0 || jong === 8 ? `${name}로` : `${name}으로`;
-  }
-  return /[mnlkpbt]$/i.test(last) && !/e$/i.test(last) ? `${name}으로` : `${name}로`;
+  return locale === 'ko' && name ? `${name}${closes(name) ? '으로' : '로'}` : name;
 }
 
 export function stageLabel(id: StageId, t: FlowCopy): string {
@@ -498,11 +506,15 @@ export function jobStatusLabel(status: JobStatus, t: FlowCopy): string {
   return t[`job_${status}`];
 }
 
-export function packStateLabel(state: PackState, applied: boolean, newLines: number | null, locale: Locale, t: FlowCopy): string {
+/** A job in a word or two: what it waits for, when it waits. */
+export function jobLabel({ status, need, waits }: Pick<JobCard, 'status' | 'need' | 'waits'>, t: FlowCopy): string {
+  return need ? t[`waits_${need}`] : waits ? t[`waits_${waits}`] : jobStatusLabel(status, t);
+}
+
+export function packStateLabel({ state, applied, job }: Pick<PackRow, 'state' | 'applied' | 'job'>, t: FlowCopy): string {
+  if (state === 'open' && job) return jobLabel(job, t);
   if (state === 'shared') return t.stateShared;
-  if (state === 'updated') {
-    return newLines ? fmt(t.stateUpdated, { n: new Intl.NumberFormat(locale).format(newLines) }) : t.stateUpdatedPlain;
-  }
+  if (state === 'updated') return t.stateUpdatedPlain;
   if (state === 'translated') return applied ? t.stateApplied : t.stateTranslated;
   return t.stateNew;
 }

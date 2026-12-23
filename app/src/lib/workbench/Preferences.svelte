@@ -3,7 +3,7 @@
   import { tick, untrack } from 'svelte';
   import ClaudeCodeAccount from './ClaudeCodeAccount.svelte';
   import { locales, roles } from './copy';
-  import { flowCopy } from './flowCopy';
+  import { flowCopy, fmt } from './flowCopy';
   import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SettingsPatch, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
@@ -145,7 +145,7 @@
     pending++;
     saved = false;
     problem = null;
-    try { wb.settings = await task(); saved = true; }
+    try { wb.took(await task()); saved = true; }
     catch (error) { problem = errorText(error); }
     finally { pending--; }
   }
@@ -351,7 +351,7 @@
           <input class="field" aria-label={copy.presetName} placeholder={copy.presetName} maxlength="40" bind:value={presetName} disabled={busy} />
           <button class="btn btn-sm btn-secondary" type="submit" disabled={busy || !presetName.trim()}>{copy.savePreset}</button>
         </form>
-        {#if kept}<small role="status">{copy.presetKept.replace('{n}', wb.number(kept))}</small>{/if}
+        {#if kept}<small role="status">{fmt(copy.presetKept, { n: wb.number(kept) })}</small>{/if}
       </div>
 
       <div class={['role-inspector', { picking }]}>

@@ -347,9 +347,9 @@ test('the work is over once the translation is in the game, whatever sharing tak
   expect(states()).toMatchObject({ translate: 'done', place: 'doing', share: 'todo' });
   send({ event: 'job', job: at('done', 'doing') });
   expect([flow.step, flow.work, flow.done!.share.state]).toEqual(['done', null, 'doing']);
-  // It goes in again: what went in before is no news.
+  // It goes in again, and the finished job says so where it is.
   send({ event: 'job', job: at('doing', 'waiting') });
-  expect([flow.step, flow.work!.finishing!.files]).toEqual(['work', []]);
+  expect([flow.step, flow.done!.place.state]).toEqual(['done', 'doing']);
 });
 
 test('a job asked for from outside comes up over whatever is there', async () => {
@@ -412,4 +412,303 @@ test('a job that ended while the person was elsewhere waits on the first screen 
   send({ event: 'job', job: { ...done, after: { ...done.after!, share: { state: 'done', hold: null, at_ms: null, error: null } } } });
   flow.openJob(job.id);
   expect([flow.done?.job.status, flow.done?.place, flow.packs.pinned]).toEqual(['done', { state: 'waiting', hold: 'game', at: null, problem: null }, []]);
+});
+
+const step = (state: 'off' | 'waiting' | 'doing' | 'done', hold: null | 'game' | 'folder' = null) => ({ state, hold, at_ms: null, error: null });
+const read = { rows: 100, read: 100, unread: 0, corrected: {}, redone: 0, names: 9, kept_source: 0 };
+const ended: Job = {
+  ...job, state: 'completed', now: { state: 'done' }, quality: read, after: { files: step('done'), place: step('done'), share: step('off'), copy: null },
+};
+const open = { id: { file: 'a.json', key: 'k', source_digest: 'd' }, source_text: 'x', translated_text: null, status: 'failed', errors: [], revision: 0, reviewed: false, changed: false };
+const alpha = { id: 'alpha', path: folder, name: 'Alpha', launcher: 'curseforge', version: '1', minecraft_version: '1.20.1', loader: null, icon: null };
+const listed = { list_launchers: () => ({ roots: [], instances: [alpha] }), selected_instance: () => ({ ...alpha }) };
+const connected = (provider: string, over: Partial<AiConnection> = {}): AiConnection => ({
+  provider, kind: 'plan', state: 'ready', account: null, detail: null, models: { fast: `${provider}/a`, strong: `${provider}/b` }, ...over,
+});
+
+test('nothing reads the lines of a job that still puts them where they go', async () => {
+  const { flow, send, orders } = await opened([running]);
+  const reads = () => ['review_rows', 'job_samples', 'job_quote'].flatMap(orders).length;
+  flow.openJob(job.id);
+  const at = (place: 'waiting' | 'doing' | 'done', share: 'waiting' | 'doing' | 'done') =>
+    ({ ...ended, after: { files: step('done'), place: step(place), share: step(share), copy: null } });
+  send({ event: 'done', id: job.id, result: { job: at('waiting', 'waiting'), stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
+  send({ event: 'job', job: at('doing', 'waiting') });
+  send({ event: 'job', job: at('done', 'doing') });
+  await Bun.sleep(2);
+  expect([flow.step, reads()]).toEqual(['done', 0]);
+  send({ event: 'job', job: at('done', 'done') });
+  await Bun.sleep(2);
+  expect(orders('review_rows')).toEqual([{ id: job.id, filter: 'failed' }]);
+});
+
+test('leftovers that are translated again go where their own job goes, whatever is open by then', async () => {
+  let finish!: () => void;
+  const mine: Job = { ...ended, applied: true, publication: { url: 'https://moru.gg/ko/pack/a' } as Job['publication'] };
+  const { flow, orders } = await opened([mine, { ...ended, id: 'job-2' }], {
+    review_rows: ({ id }) => id === job.id ? [open] : [], retranslate_quote: () => ({ ...quote, cap_usd: 2.6 }),
+    review_retranslate: () => new Promise(resolve => { finish = () => resolve({ job: null, changes: [{ id: open.id, before: null, after: '값', revision: 0, issues: [], baseline: null }], failures: [] }); }),
+    review_commit: () => ({ id: 1, rows: 1, undone: false }), take_step: ({ id }) => ({ ...ended, id }),
+  });
+  flow.openJob(job.id);
+  await Bun.sleep(2);
+  // What a press may spend shows before it.
+  expect(flow.done!.retry.cost?.capUsd).toBe(2.6);
+  const retrying = flow.retryLeft();
+  await Bun.sleep(1);
+  expect(flow.done!.retry.running).toEqual({ done: 0, total: null });
+  flow.openJob('job-2');
+  await Bun.sleep(1);
+  expect(flow.done!.retry).toEqual({ cost: null, running: null, fixed: null, problem: null });
+  finish();
+  await retrying;
+  expect(orders('review_retranslate')[0]!.price).toEqual({ capUsd: 2.6, unpriced: false });
+  expect(orders('take_step').map(({ id, step }) => [id, step])).toEqual([[job.id, 'place'], [job.id, 'share']]);
+  expect(flow.done!.retry.fixed).toBeNull();
+});
+
+test('a price that cannot be told is said beside the button, and pressing it asks again', async () => {
+  let gone = true;
+  const priced = () => { if (gone) throw new Error('ai-missing: no'); return quote; };
+  const { flow, orders } = await opened([{ ...ended, quality: { ...read, read: 10 }, crew: { ...crew, depth: 'flagged' } }], {
+    review_rows: () => [open], retranslate_quote: priced, job_quote: priced, review_job: () => running,
+  });
+  flow.openJob(job.id);
+  await Bun.sleep(2);
+  expect([flow.done!.retry.problem?.code, flow.done!.review, flow.done!.unread]).toMatchObject(['ai-missing', { cost: null, problem: { code: 'ai-missing' } }, 90]);
+  gone = false;
+  await flow.retryLeft();
+  expect([flow.done!.retry.problem, flow.done!.retry.cost?.capUsd, flow.done!.review?.cost?.capUsd]).toEqual([null, 1.2, 1.2]);
+  expect([orders('review_retranslate'), orders('review_job')]).toEqual([[], []]);
+  await flow.reviewAll();
+  expect([orders('review_job'), flow.step]).toEqual([[{ id: job.id, order: { capUsd: 1.2, unpriced: false } }], 'work']);
+});
+
+test('a review its cap cut short goes on with the lines it left, and one from before 2.1 reads them all', async () => {
+  const cut = await opened([{ ...ended, quality: { ...read, read: 70, unread: 30 } }]);
+  cut.flow.openJob(job.id);
+  await Bun.sleep(2);
+  expect([cut.flow.done!.older, cut.flow.done!.unread]).toEqual([false, 30]);
+  await cut.flow.reviewAll();
+  expect([cut.orders('job_quote'), cut.orders('resume_job').length, cut.orders('review_job').length]).toEqual([[{ id: job.id, scope: null, review: false }], 1, 0]);
+
+  const before = await opened([{ ...ended, quality: null }]);
+  before.flow.openJob(job.id);
+  await Bun.sleep(2);
+  expect([before.flow.done!.older, before.orders('job_quote')]).toEqual([true, [{ id: job.id, scope: null, review: true }]]);
+});
+
+test('corrected lines go into the game and to the site in one press', async () => {
+  const behind: Job = { ...ended, applied: true, publication: { url: 'https://moru.gg/ko/pack/a', changed: true } as Job['publication'] };
+  const { flow, orders } = await opened([behind], {
+    apply_state: () => ({ applied: { behind: true, language: 'ko_kr', resource_pack: null, datapack: null } }),
+    take_step: () => ({ ...behind, publication: { ...behind.publication, changed: false } }),
+  });
+  flow.openJob(job.id);
+  await Bun.sleep(2);
+  expect(flow.done!.behind).toEqual({ place: true, share: true });
+  await flow.sendFixes();
+  expect(orders('take_step')).toEqual([{ id: job.id, step: 'place', gameClosed: false }, { id: job.id, step: 'share', gameClosed: false }]);
+});
+
+test('a finished pack offers what it got since then, at its price', async () => {
+  const before: Job = { ...ended, instance: { ...alpha }, applied: true };
+  const { flow, orders } = await opened([before], { ...listed, job_quote: () => ({ ...quote, lines: 40, cap_usd: 0.2 }) });
+  await flow.pickFolder();
+  expect(flow.check).toMatchObject({ state: 'nothing', why: 'translated', fresh: { lines: 40, cost: { capUsd: 0.2 } } });
+  await flow.translateFresh();
+  expect([orders('resume_job'), flow.step]).toEqual([[{ id: job.id, order: { capUsd: 0.2, unpriced: false } }], 'work']);
+  // One that only took a translation has nothing of its own to go on with.
+  const took = await opened([{ ...before, taken: { pack_id: 'a', url: 'https://moru.gg/ko/pack/a' } }], listed);
+  await took.flow.pickFolder();
+  expect(took.flow.check).toMatchObject({ state: 'nothing', fresh: null, taken: true });
+  expect(took.orders('job_quote')).toEqual([]);
+});
+
+test('a pack in the list says what its job waits for and opens that job', async () => {
+  const stopped: Job = { ...job, now: { state: 'needs', what: 'sign_in', error: null } };
+  const { flow } = await opened([stopped, { ...ended, id: 'job-0' }], listed);
+  expect(flow.packs.packs[0]).toMatchObject({ state: 'open', job: { id: job.id, need: 'sign_in' } });
+  // One that was given up says so only while nothing else was translated.
+  const given: Job = { ...job, state: 'cancelled', now: { state: 'stopped' } };
+  expect((await opened([given], listed)).flow.packs.packs[0]).toMatchObject({ state: 'open', job: { status: 'stopped' } });
+  expect((await opened([given, { ...ended, id: 'job-0' }], listed)).flow.packs.packs[0]).toMatchObject({ state: 'translated', job: { id: 'job-0' } });
+});
+
+test('a pack is never translated into the language it is in', async () => {
+  // Picking the other's language takes over its place, and only what works is kept.
+  const { flow, wb, orders } = await opened([], { patch_settings: ({ patch }) => ({ ...wb.settings, ...patch as Partial<Settings> }) });
+  await flow.pickFolder();
+  flow.setLanguages('en_us', 'en_us');
+  await Bun.sleep(1);
+  expect([wb.pair, orders('patch_settings')]).toEqual([{ source: 'ko_kr', target: 'en_us' }, [{ patch: { target: 'en_us' } }]]);
+  flow.setLanguages('en_us', 'en_us');
+  expect(wb.pair).toEqual({ source: 'en_us', target: 'ko_kr' });
+
+  // An English window: a pack in Korean says so, and one that says nothing asks.
+  const english = (written: string | null) => opened([], {
+    pack_language: () => written, scan_selected: args => ({ ...scan, ...args }), patch_settings: () => settings,
+    workspace_state: () => ({
+      version: '1', jobs: [], selected_folder: null, selected_instance: null, preview: false, web_origin: '', settings: { ...settings, ui_locale: 'en' }, account: null,
+    }),
+  });
+  const korean = await english('ko_kr');
+  await korean.flow.pickFolder();
+  expect([korean.flow.step, korean.orders('scan_selected')]).toEqual(['start', [{ source: 'ko_kr', target: 'en_us' }]]);
+  const silent = await english(null);
+  await silent.flow.pickFolder();
+  expect([silent.flow.check?.state, silent.orders('scan_selected')]).toEqual(['languages', []]);
+  silent.flow.setLanguages('en_us', 'ja_jp');
+  await Bun.sleep(1);
+  expect([silent.flow.step, silent.orders('scan_selected')]).toEqual(['start', [{ source: 'en_us', target: 'ja_jp' }]]);
+});
+
+test('whoever leaves a check is not called back by it', async () => {
+  let found!: (scan: Scan) => void;
+  const { flow, orders } = await opened([ended], { scan_selected: () => new Promise(resolve => { found = resolve; }) });
+  const leaves = [() => flow.go('packs'), () => flow.openJob(job.id)];
+  for (const [index, leave] of leaves.entries()) {
+    flow.go('packs');
+    const picking = flow.pickFolder();
+    await Bun.sleep(1);
+    expect([flow.step, flow.packs.opening]).toEqual(['check', null]);
+    leave();
+    const at = flow.step;
+    found(scan);
+    await picking;
+    expect([orders('cancel_scan').length, flow.step]).toEqual([index + 1, at]);
+  }
+});
+
+test('one sign-in at a time, and only one that went through counts', async () => {
+  const waits: ((account: unknown) => void)[] = [];
+  const { flow, orders } = await opened([], {
+    ai_connections: () => [connected('openai-codex', { state: 'signed_out', models: null })],
+    codex_login: () => new Promise(resolve => { waits.push(resolve); }), use_ai: () => settings,
+  });
+  flow.go('connect');
+  const browser = flow.signIn('openai-codex');
+  const code = flow.signIn('openai-codex', 'code');
+  await Bun.sleep(1);
+  const [first, second] = orders('codex_login');
+  expect([orders('codex_cancel'), first!.device, second!.device]).toEqual([[{ attemptId: first!.attemptId }], false, true]);
+  // The app answers the first one late: nothing comes of it.
+  waits[0]!({ state: 'signing_in', email: null, plan: null, unsaved: false });
+  await browser;
+  expect(flow.connect.signIn).toMatchObject({ step: 'opening' });
+  waits[1]!({ state: 'signed_out', email: null, plan: null, unsaved: false });
+  await code;
+  expect([flow.connect.signIn?.step, flow.step, orders('use_ai')]).toEqual(['cancelled', 'connect', []]);
+});
+
+test('what did not work with one AI is gone once another is picked', async () => {
+  const ollama = connected('ollama', { kind: 'local' });
+  const { flow } = await opened([], {
+    ai_connections: () => [ollama], set_provider_key: () => { throw new Error('key-refused: HTTP 401'); }, use_ai: () => settings,
+  });
+  flow.go('connect');
+  await flow.saveKey('openrouter', 'wrong');
+  expect(flow.connect.trying).toMatchObject({ provider: 'openrouter', how: 'key', problem: { code: 'key-refused' } });
+  flow.cancelSignIn();
+  expect(flow.connect.trying).toBeNull();
+  await flow.saveKey('openrouter', 'wrong');
+  await flow.useAi('ollama');
+  expect([flow.connect.trying, flow.step]).toEqual([null, 'packs']);
+});
+
+test('signing in again shows how it goes on the job, and leaves its models alone', async () => {
+  let answer!: (account: unknown) => void;
+  let refuse!: (error: Error) => void;
+  const codex: Job = { ...job, crew: { ...crew, translate: 'openai-codex/gpt' }, now: { state: 'needs', what: 'sign_in', error: null } };
+  const { flow, orders } = await opened([codex], { codex_login: () => new Promise((resolve, reject) => { answer = resolve; refuse = reject; }) });
+  flow.openJob(job.id);
+  let fixing = flow.fix();
+  await Bun.sleep(1);
+  expect(flow.work!.signIn?.step).toBe('opening');
+  refuse(new Error('signin-timed-out: No answer came back.'));
+  await fixing;
+  expect([flow.step, flow.work!.signIn]).toMatchObject(['work', { step: 'failed', cause: 'timed-out' }]);
+  fixing = flow.fix();
+  await Bun.sleep(1);
+  answer({ state: 'connected', email: null, plan: null, unsaved: false });
+  await fixing;
+  expect([flow.step, flow.work!.signIn, orders('use_ai')]).toEqual(['work', null, []]);
+});
+
+test('a limit that an unknown price cannot keep holds the start back', async () => {
+  const unpriced = { ...quote, expected_usd: null, cap_usd: null, unpriced: 'custom/mine' };
+  const { flow, orders } = await opened([], {
+    scan_selected: () => ({ ...scan, offers: [{ ...scan.offers[0]!, quote: unpriced }] }),
+    workspace_state: () => ({
+      version: '1', jobs: [], selected_folder: null, selected_instance: null, preview: false, web_origin: '',
+      settings: { ...settings, translation: { ...settings.translation, budget_usd: 5 } }, account: null,
+    }),
+  });
+  await flow.pickFolder();
+  expect(flow.start).toMatchObject({ blocked: 'limit_unpriced', limitUsd: 5 });
+  await flow.begin();
+  expect(orders('start_job')).toEqual([]);
+});
+
+test('other models count the price again, wherever they were chosen', async () => {
+  const { flow, wb, orders } = await opened([], { scope_preview: () => ({
+    scope: {}, files: 3, entries: 120, existing: 20, pending: 100, left_out: { files: 0, lines: 0 }, previous: null,
+    offers: [{ ...scan.offers[0]!, quote: { ...quote, cap_usd: 9 } }],
+  }) });
+  await flow.pickFolder();
+  expect(wb.took({ ...settings, theme: 'dark' })).toBe(false);
+  expect(orders('scope_preview')).toEqual([]);
+  expect(wb.took({ ...settings, translate_model: 'anthropic/other' })).toBe(true);
+  await Bun.sleep(2);
+  expect([orders('scope_preview').length, flow.start?.offers?.[0]?.cost.capUsd]).toEqual([1, 9]);
+});
+
+test('an estimate never goes past what the limit leaves', async () => {
+  const { flow } = await opened([], { scan_selected: () => ({ ...scan, offers: [{ ...scan.offers[0]!, quote: { ...quote, expected_usd: 5, cap_usd: 1 } }] }) });
+  await flow.pickFolder();
+  expect(flow.start!.offers![0]!.cost.usd).toEqual([1, 1]);
+});
+
+test('a finished job that is read once more counts from the start again', async () => {
+  const { flow, run, send } = await opened([running]);
+  flow.openJob(job.id);
+  run({ event: 'job', job: running, control_id: 'c' });
+  run({ event: 'stage', stage: 'translate', done: 100, total: 100 });
+  send({ event: 'done', id: job.id, result: { job: ended, stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
+  run({ event: 'job', job: { ...running, again: true }, control_id: 'c2' });
+  run({ event: 'stage', stage: 'review', done: 1, total: 20 });
+  expect([flow.step, flow.work!.stages.map(({ id }) => id)]).toEqual(['work', ['review', 'redo', 'place', 'share']]);
+  expect(flow.work!.job.progress).toBeLessThan(0.2);
+});
+
+test('what goes wrong shows on the screen it is about, or on whichever is open', async () => {
+  let refuse!: (error: Error) => void;
+  const { flow, wb } = await opened([ended, { ...ended, id: 'job-2' }], {
+    take_step: () => new Promise((_, reject) => { refuse = reject; }), delete_jobs: () => { throw new Error('applied: Undo it first.'); },
+    export_map: () => { throw new Error('disk-full: no'); },
+  });
+  flow.openJob(job.id);
+  const here = flow.place();
+  await Bun.sleep(1);
+  refuse(new Error('apply: options.txt'));
+  await here;
+  expect([flow.done!.problem?.code, wb.notice]).toEqual(['apply', null]);
+  const elsewhere = flow.place();
+  await Bun.sleep(1);
+  flow.openJob('job-2');
+  refuse(new Error('apply: options.txt'));
+  await elsewhere;
+  expect([flow.done!.problem, wb.notice?.detail]).toEqual([null, 'apply: options.txt']);
+  expect([await flow.saveZip(), flow.done!.problem?.code]).toEqual([false, 'disk-full']);
+});
+
+test('until a target is picked, packs are translated into the language of the window', async () => {
+  const { wb } = await opened([], { patch_settings: ({ patch }) => ({ ...wb.settings, ...patch as Partial<Settings> }) });
+  expect(wb.pair.target).toBe('ko_kr');
+  await wb.setLanguage('ja');
+  expect([wb.locale, wb.pair.target]).toEqual(['ja', 'ja_jp']);
+  await wb.saveSettingsPatch({ target: 'de_de' });
+  wb.target = 'de_de';
+  await wb.setLanguage('en');
+  expect([wb.locale, wb.pair.target]).toEqual(['en', 'de_de']);
 });

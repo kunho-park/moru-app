@@ -1,13 +1,15 @@
 <script lang="ts">
   import { BookOpen, Check, CircleAlert, Clock, Globe, HardDriveDownload, Info, LoaderCircle, MonitorCheck, Pause, Play, SlidersHorizontal, Square, TriangleAlert, WifiOff } from '@lucide/svelte';
   import { createSubscriber } from 'svelte/reactivity';
+  import { copy as baseCopy } from './copy';
   import type { Flow, LiveLine, StageView } from './flow';
-  import { aiDisplayName, fixCategoryLabel, flowCopy, fmt, problemText, stageLabel, withInstrument } from './flowCopy';
+  import { aiDisplayName, fixCategoryLabel, flowCopy, fmt, problemText, signInCauseText, stageLabel, withInstrument } from './flowCopy';
   import { duration, price } from './flowFigures';
-  import { aiBillingNote, formatCapLine, formatCountdown, formatOfferPrice, formatOfferTime, wholeRunProgress, workRecoveryAction } from './flowView';
+  import { aiBillingNote, formatCapLine, formatCountdown, formatOfferPrice, formatOfferTime, priceNote, wholeRunProgress, workRecoveryAction } from './flowView';
   import type { Locale } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { modelName, providerName } from './providers';
+  import ProgressBar from './ProgressBar.svelte';
   import RawError from './RawError.svelte';
   import { fixReason } from './reviewText';
 
@@ -40,9 +42,12 @@
   let progress = $derived(work ? wholeRunProgress(work) : null);
   let pct = $derived(progress !== null ? Math.round(progress * 100) : null);
   let recovery = $derived(work ? workRecoveryAction(work, locale, t) : { kind: 'none' as const });
+  let signIn = $derived(work?.signIn ?? null);
+  let signingIn = $derived(signIn !== null && signIn.step !== 'failed' && signIn.step !== 'cancelled');
 
   let headline = $derived.by(() => {
     if (!work) return '';
+    if (signingIn) return t.connectBrowserTitle;
     if (recovery.kind !== 'none') return recovery.title;
     if (work.job.status === 'queued') return t.workQueuedTitle;
     if (work.job.status === 'finishing') return work.at === 'share' ? t.workShareTitle : work.at === 'place' ? t.workPlaceTitle : t.workFinishingTitle;
@@ -162,9 +167,7 @@
         </div>
 
         <div class="progress-stack">
-          <div class="progress-track">
-            <div class={['progress-fill', barTone]} style:width={`${pct ?? (work.starting ? 6 : 0)}%`}></div>
-          </div>
+          <ProgressBar value={progress ?? (work.starting && recovery.kind === 'none' ? null : 0)} label={headline} tone={barTone} />
           {#if progressFacts.length > 0}
             <div class="fact-line">
               {#each progressFacts as item, idx (idx)}
@@ -200,22 +203,26 @@
           </div>
         {/if}
 
-        {#if work.need?.problem?.detail}
+        {#if work.problem}
+          {@render problem(problemText(work.problem.code, t, work.problem.detail), work.problem.detail)}
+        {:else if signIn?.step === 'failed'}
+          {@render problem(signInCauseText(signIn.cause, t, baseCopy(locale)), signIn.detail)}
+        {:else if signingIn}
+          <!-- What was wrong is being put right. -->
+        {:else if work.need?.problem?.detail}
           <RawError detail={work.need.problem.detail} label={t.rawDetails} />
         {:else if work.waiting?.problem?.detail}
           <RawError detail={work.waiting.problem.detail} label={t.rawDetails} />
-        {:else if work.problem?.detail}
-          <div class="notice-box is-danger" role="alert">
-            <CircleAlert size={18} class="danger-text" aria-hidden="true" />
-            <div class="notice-box-body">
-              <strong class="notice-box-title">{problemText(work.problem.code, t)}</strong>
-              <RawError detail={work.problem.detail} label={t.rawDetails} />
-            </div>
-          </div>
         {/if}
 
         <!-- Consistent left-column commit anchor -->
-        {#if recovery.kind !== 'none'}
+        {#if signingIn}
+          <div class="action-bar">
+            <button type="button" class="btn btn-lg btn-secondary" onclick={() => flow.cancelSignIn()}>
+              <LoaderCircle size={17} class="spin" aria-hidden="true" />{t.cancelSignIn}
+            </button>
+          </div>
+        {:else if recovery.kind !== 'none'}
           <div class="action-bar">
             <button type="button" class="btn btn-lg btn-primary" onclick={runRecovery}>
               {#if recovery.kind === 'resume'}<Play size={17} aria-hidden="true" />{/if}
@@ -288,13 +295,11 @@
             <h2 class="alt-heading">{t.otherAisTitle}</h2>
             <div class="choice-stack">
               {#each work.others as { ai, cost, minutes } (ai.provider)}
-                {@const about = formatOfferPrice(cost, locale, t)}
                 <div class="alt-ai-row">
                   <div class="choice-text">
                     <span class="choice-title">{aiDisplayName(ai.provider, t, providerName)}</span>
                     <span class="choice-sub">
-                      {cost.payer.kind === 'key' || cost.payer.kind === 'organization'
-                        ? `${about.primary} · ${formatCapLine(cost, t)}` : aiBillingNote(ai, t)}{minutes ? ` · ${formatOfferTime(minutes, locale, t)}` : ''}
+                      {cost.payer.kind === 'key' || cost.payer.kind === 'organization' ? priceNote(cost, locale, t) : aiBillingNote(ai, t)}{minutes ? ` · ${formatOfferTime(minutes, locale, t)}` : ''}
                     </span>
                   </div>
                   <button type="button" class="btn btn-sm btn-secondary" onclick={() => void flow.resumeWith(ai.provider)}>
@@ -500,6 +505,16 @@
     </div>
   </main>
 {/if}
+
+{#snippet problem(words: string, detail: string)}
+  <div class="notice-box is-danger" role="alert">
+    <CircleAlert size={18} class="danger-text" aria-hidden="true" />
+    <div class="notice-box-body">
+      <strong class="notice-box-title">{words}</strong>
+      <RawError {detail} label={t.rawDetails} />
+    </div>
+  </div>
+{/snippet}
 
 {#snippet streamItem(line: LiveLine)}
   {@const reason = line.kind === 'fix' ? fixReason(line, fixCategoryLabel(line.category, t)) : null}

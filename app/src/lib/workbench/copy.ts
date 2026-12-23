@@ -29,6 +29,7 @@ const words = {
   working: ['진행 중', 'In progress', '進行中', '进行中'],
   past: ['지난 작업', 'Past jobs', '過去の作業', '历史任务'],
   noMatches: ['검색 결과 없음', 'No matches', '一致する項目なし', '没有匹配项'],
+  noFinishedJob: ['끝난 작업 없음', 'No finished job', '完了した作業なし', '没有已完成的任务'],
   noJob: ['선택한 작업 없음', 'No job selected', '作業未選択', '未选择任务'],
   thisJob: ['이 작업', 'This job', 'この作業', '当前任务'],
   running: ['번역 중', 'Translating', '翻訳中', '翻译中'],
@@ -100,7 +101,7 @@ const words = {
   batch_refused: ['배치 거절', 'Batch refused', 'バッチ拒否', '批次被拒绝'],
   batch_unknown: ['배치 상태 미상', 'Batch status unknown', 'バッチ状態不明', '批次状态未知'],
   unreachable: ['제공자 연결 안 됨', "Can't reach the provider", 'プロバイダーに接続できない', '无法连接提供商'],
-  budgetLeft: ['남은 줄 {n}', '{n} lines left', '残り {n} 行', '剩余 {n} 行'],
+  budgetLeft: ['남은 줄 {n}', '{n} {n|line|lines} left', '残り {n} 行', '剩余 {n} 行'],
   availableAt: ['다시 이용 가능', 'Available again', '利用再開', '可恢复时间'],
   resume: ['이어서 번역', 'Resume translation', '翻訳を再開', '继续翻译'],
   cancelJob: ['작업 그만두기', 'Stop job', '作業を中止', '停止任务'],
@@ -299,7 +300,7 @@ const words = {
   kindMenus: ['메뉴', 'Menus', 'メニュー', '菜单'],
   kindData: ['발전 과제 · 데이터', 'Advancements and data', '進捗・データ', '进度与数据'],
   kindWorld: ['맵 속 글', 'Text in the map', 'マップ内の文', '地图内的文本'],
-  leftOut: ['뺀 {n}줄', '{n} lines left out', '除外 {n} 行', '已排除 {n} 行'],
+  leftOut: ['뺀 {n}줄', '{n} {n|line|lines} left out', '除外 {n} 行', '已排除 {n} 行'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 
 export type Key = keyof typeof words;

@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { Check, CircleAlert, Download, Globe, LoaderCircle } from '@lucide/svelte';
+  import { Check, CircleAlert, Download, ExternalLink, Globe, LoaderCircle } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
-  import type { Flow } from './flow';
+  import type { Flow, Problem } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
+  import { priceNote } from './flowView';
   import type { Locale, TextKind } from './ipc';
+  import LanguageSelects from './LanguageSelects.svelte';
   import { loaderLabel } from './launcherCopy';
   import PackAvatar from './PackAvatar.svelte';
+  import ProgressBar from './ProgressBar.svelte';
   import RawError from './RawError.svelte';
   import SharedMapView from './SharedMapView.svelte';
 
@@ -43,12 +46,9 @@
         </div>
 
         {#if check.state === 'checking'}
-          {@const pct = check.total && check.total > 0 ? Math.min(100, Math.round((check.done / check.total) * 100)) : null}
           <h1 class="hero-title">{t.checkingTitle}</h1>
           <div class="progress-stack">
-            <div class="progress-track">
-              <div class={['progress-fill', { indeterminate: pct === null }]} style:width={pct !== null ? `${pct}%` : '38%'}></div>
-            </div>
+            <ProgressBar value={check.total ? check.done / check.total : null} label={t.checkingTitle} />
             <p class="fact-line">
               {check.total != null
                 ? fmt(t.checkingFiles, { done: num.format(check.done), total: num.format(check.total) })
@@ -57,6 +57,12 @@
           </div>
           <div class="action-bar">
             <button type="button" class="btn btn-secondary" onclick={() => flow.cancelCheck()}>{base.cancel}</button>
+          </div>
+
+        {:else if check.state === 'languages'}
+          <h1 class="hero-title">{t.languagesTitle}</h1>
+          <div class="action-bar">
+            <button type="button" class="btn btn-ghost" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
           </div>
 
         {:else if check.state === 'shared'}
@@ -74,30 +80,19 @@
             {/if}
           </p>
 
-          {#if check.problem}
-            <div class="notice-box is-danger" role="alert">
-              <CircleAlert size={18} class="danger-text" aria-hidden="true" />
-              <div class="notice-box-body">
-                <strong class="notice-box-title">{problemText(check.problem.code, t)}</strong>
-                <RawError detail={check.problem.detail} label={t.rawDetails} />
-              </div>
-            </div>
-          {/if}
+          {@render problem(check.problem)}
 
           {#if check.taking}
-            {@const pct = check.taking === 'applying' ? 92
-              : check.taking.total ? Math.min(100, Math.round((check.taking.bytes / check.taking.total) * 100)) : 50}
+            {@const label = check.taking === 'applying' ? t.takingApplying : t.takingDownload}
             <div class="progress-stack" role="status">
-              <div class="progress-track"><div class="progress-fill" style:width={`${pct}%`}></div></div>
-              <p class="fact-line">
-                <LoaderCircle size={15} class="spin" aria-hidden="true" />
-                {check.taking === 'applying' ? t.takingApplying : `${t.takingDownload} · ${pct}%`}
-              </p>
+              <ProgressBar value={null} {label} />
+              <p class="fact-line">{label}</p>
             </div>
           {:else}
             <div class="action-bar">
               <button type="button" class="btn btn-lg btn-primary" onclick={() => void flow.takeShared()}>
-                <Download size={18} aria-hidden="true" />{t.takeSharedCta}
+                {#if shared.lock}<Download size={18} aria-hidden="true" />{t.takeSharedCta}
+                {:else}<ExternalLink size={18} aria-hidden="true" />{t.takeOnSite}{/if}
               </button>
               <button type="button" class="btn btn-ghost" onclick={() => flow.translateAnyway()}>
                 {t.translateAnywayCta}
@@ -109,23 +104,39 @@
           <SharedMapView {flow} {locale} view={check} part="action" />
 
         {:else if check.state === 'nothing'}
+          {@const { job, fresh } = check}
+          {@const lines = num.format(fresh?.lines ?? 0)}
           <h1 class="hero-title">
-            {check.why === 'translated' ? t.nothingTranslatedTitle
+            {fresh ? fmt(t.freshTitle, { lines })
+              : check.why === 'translated' ? t.nothingTranslatedTitle
               : check.why === 'existing' ? t.nothingExistingTitle
               : t.nothingEmptyTitle}
           </h1>
           <p class="fact-line">
             {fmt(t.nothingFacts, { files: num.format(check.files), lines: num.format(check.lines) })}
           </p>
-          <div class="action-bar">
-            {#if check.why === 'translated' && check.job}
-              <button type="button" class="btn btn-lg btn-primary" onclick={() => flow.openJob(check.job!.id)}>
-                {check.job.applied ? t.openDoneJob : t.putInGameNow}
-              </button>
-              <button type="button" class="btn btn-ghost" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
-            {:else}
-              <button type="button" class="btn btn-lg btn-primary" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
-            {/if}
+          {@render problem(check.problem)}
+          <div class="commit-block">
+            <div class="action-bar">
+              {#if job}
+                {@const label = job.applied || job.pack.map || job.pack.zip ? t.openDoneJob : t.putInGameNow}
+                {#if fresh}
+                  <button type="button" class="btn btn-lg btn-primary" onclick={() => void flow.translateFresh()}>
+                    {fmt(t.freshCta, { lines })}
+                  </button>
+                  <button type="button" class="btn btn-ghost" onclick={() => flow.openJob(job.id)}>{label}</button>
+                {:else}
+                  <button type="button" class="btn btn-lg btn-primary" onclick={() => flow.openJob(job.id)}>{label}</button>
+                  {#if check.taken}
+                    <button type="button" class="btn btn-ghost" onclick={() => flow.translateAnyway()}>{t.translateAnywayCta}</button>
+                  {/if}
+                  <button type="button" class="btn btn-ghost" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
+                {/if}
+              {:else}
+                <button type="button" class="btn btn-lg btn-primary" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
+              {/if}
+            </div>
+            {#if fresh}<p class="action-note">{priceNote(fresh.cost, locale, t)}</p>{/if}
           </div>
 
         {:else if check.state === 'failed'}
@@ -164,7 +175,7 @@
               <span class="pill pill-sage"><Globe size={13} aria-hidden="true" />moru.gg</span>
               {#if check.shared.exact}<span class="pill pill-cream"><Check size={12} aria-hidden="true" />{check.shared.modpack_version}</span>{/if}
             </div>
-            <p class="shared-strong">{t.sharedCostFree}</p>
+            <p class="shared-strong">{check.shared.lock ? t.sharedCostFree : t.priceFree}</p>
             <p class="fact-line">{fmt(t.sharedInstead, { lines: num.format(check.lines) })}</p>
           </div>
 
@@ -192,16 +203,35 @@
             </div>
           </div>
         {/if}
+
+        {#if check.state === 'languages' || check.state === 'failed' || (check.state === 'nothing' && !check.job)}
+          <div class="plate-list">
+            <LanguageSelects {flow} source={check.source} target={check.target} {locale} />
+          </div>
+        {/if}
       </section>
     </div>
   </main>
 {/if}
+
+{#snippet problem(what: Problem | null)}
+  {#if what}
+    <div class="notice-box is-danger" role="alert">
+      <CircleAlert size={18} class="danger-text" aria-hidden="true" />
+      <div class="notice-box-body">
+        <strong class="notice-box-title">{problemText(what.code, t, what.detail)}</strong>
+        <RawError detail={what.detail} label={t.rawDetails} />
+      </div>
+    </div>
+  {/if}
+{/snippet}
 
 <style>
   .pack-anchor { display: flex; align-items: center; gap: 14px; min-width: 0; }
   .pack-anchor-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .progress-stack { display: flex; flex-direction: column; gap: 10px; max-width: 440px; }
+  .commit-block { display: flex; flex-direction: column; gap: 8px; }
   .sub-copy { margin: 0; color: var(--fg-2); font-size: var(--fs-base); line-height: var(--leading-body); }
   .shared-card { display: flex; flex-direction: column; gap: 12px; }
   .shared-head { display: flex; align-items: center; gap: 8px; }

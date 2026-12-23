@@ -41,6 +41,7 @@ export class JobProgress {
   switched = $state.raw<Partial<Record<'translate' | 'terms' | 'review', string>>>({});
   /** Nothing is sent yet: the run gets ready. */
   starting = $state(true);
+  over = false;
   linesPerMinute = $state<number | null>(null);
   minutesLeft = $state.raw<Range | null>(null);
   #lines = 0;
@@ -145,8 +146,9 @@ export class JobProgress {
     this.#pace(now);
   }
 
-  /** The run is over: nothing is out any more. */
-  end(): void {
+  /** The run is over: nothing is out any more. `through`: and neither is anything left of the job. */
+  end(through: boolean): void {
+    this.over = through;
     this.open.clear();
     this.starting = false;
     this.slowed = null;

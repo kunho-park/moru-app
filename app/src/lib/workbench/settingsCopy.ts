@@ -56,7 +56,7 @@ export const settingsCopy = {
     sameAsTranslate: 'Same as translation model',
     sameAsReview: 'Same as review model', sameAsLead: 'Same as chat model', chosen: 'Already chosen', localOnlyTag: 'Local only', cloudOnlyTag: 'Cloud only',
     presets: 'Presets', cheap: 'Cheap', balanced: 'Balanced', quality: 'Quality', localOnly: 'Local only',
-    savePreset: 'Save current roles', presetName: 'Preset name', deletePreset: 'Delete preset', presetKept: '{n} roles kept',
+    savePreset: 'Save current roles', presetName: 'Preset name', deletePreset: 'Delete preset', presetKept: '{n} {n|role|roles} kept',
     fallback: 'Fallback', addFallback: 'Add fallback model', removeFallback: 'Remove fallback model', fallbackSlot: 'Fallback {n}',
     status: 'Status', connected: 'Connected', needsKey: 'No key', needsAddress: 'No address', needsLogin: 'Sign-in needed', notRunning: 'Not running', chatNeeds: 'Needs tools · 64K',
     compaction: 'Chat compaction', compactionAuto: 'Automatic (50% of window)', compactionTokens: 'Custom', compactionUnit: 'K tokens', windowUnknown: 'Window size unknown',

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { BookOpen, Check, ChevronLeft, ChevronRight, CircleX, History, Image as ImageIcon, Map as MapIcon, Merge, Pencil, RefreshCw, ScanText, Search, TriangleAlert, Undo2, X } from '@lucide/svelte';
+  import { BookOpen, Check, ChevronLeft, ChevronRight, CircleX, History, Image as ImageIcon, Map as MapIcon, Merge, Pencil, RefreshCw, Search, TriangleAlert, Undo2, X } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { copy as baseCopy } from './copy';
   import { flowCopy, fmt, kindLabel } from './flowCopy';
@@ -9,7 +9,7 @@
   import Notice from './Notice.svelte';
   import ReviewBatchTools from './ReviewBatchTools.svelte';
   import type { ReviewDesk, ReviewTool } from './ReviewDesk.svelte';
-  import ReviewProposals from './ReviewProposals.svelte';
+  import ReviewFixes from './ReviewFixes.svelte';
   import ReviewTable from './ReviewTable.svelte';
   import { reviewCopy } from './reviewCopy';
   import { diagnostic, shownText } from './reviewText';
@@ -109,7 +109,7 @@
     return { failed, warning, approvable };
   });
 
-  let fixCount = $derived(d ? [...d.aiGroups.values()].reduce((sum, g) => sum + g.length, 0) : 0);
+  let fixCount = $derived(d ? [...d.corrected.values()].reduce((sum, g) => sum + g.length, 0) : 0);
 
   let matchedTerms = $derived.by(() => {
     const src = focusedRow?.source_text.toLocaleLowerCase() ?? '';
@@ -328,11 +328,6 @@
           <Merge size={14} aria-hidden="true" />{t.unify}
           {#if d.names.length}<span class="pill">{wb.number(d.names.length)}</span>{/if}
         </button>
-        <button type="button" class="btn btn-sm btn-secondary" disabled={!!d.busy || job.is_mock}
-          onclick={() => { sideTab = 'fixes'; d?.requestAI(); }}>
-          <ScanText size={14} aria-hidden="true" />{t.ai}
-        </button>
-
         {#if d.selection.size > 0}
           <button type="button" class="btn btn-sm btn-secondary" aria-pressed={mode === 'retranslate'} disabled={!!d.busy || job.is_mock}
             onclick={() => toggleTool('retranslate')}><RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}</button>
@@ -355,7 +350,7 @@
         {/if}
       </div>
 
-      {#if d.busy && d.busy !== 'ai' && d.busy !== 'retranslate'}
+      {#if d.busy && d.busy !== 'retranslate'}
         <p class="fact-line" role="status">{d.busy === 'load' ? wb.text.reviewBusy : wb.text.workingChanges}</p>
       {/if}
 
@@ -465,7 +460,7 @@
               {/if}
 
             {:else if sideTab === 'fixes'}
-              <ReviewProposals {wb} {job} deskOverride={d} />
+              {#if d}<ReviewFixes {wb} desk={d} />{/if}
 
             {:else}
               {#if d.batches.length > 0}

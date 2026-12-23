@@ -78,7 +78,7 @@
     fallbacks: { translate_model: ['openai/gpt-4.1-mini'] },
     presets: { '내 설정': { roles: { translate_model: 'openrouter/gemini-2.5-flash' }, fallbacks: {} } },
     model_efforts: { 'anthropic/claude-sonnet-4-5': 'medium' },
-    approved_chat_models: ['anthropic/claude-sonnet-4-5'],
+    approved_chat_models: ['anthropic/claude-sonnet-4-5'], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true,
     custom_server: '',
     compact_short_batches: true,
     translation: { ...translationDefaults, budget_usd: 1.5, skip_mods: ['jei', 'cloth-config'] },
@@ -185,28 +185,6 @@
       if (command === 'review_rows') return ((args as { id?: string }).id === 'job-map' ? sampleMapRows : sampleRows) as never;
       if (command === 'review_batches') return sampleBatches as never;
       if (command === 'review_terms') return sampleTerms as never;
-      if (command === 'review_ai_saved') {
-        return {
-          model: 'anthropic/claude-sonnet-4-5',
-          merge_model: null,
-          merge_error: null,
-          rows: [sampleRows[1]!.id],
-          findings: [{ id: sampleRows[1]!.id, category: 'terminology', changed: true }],
-          switches: [],
-          preview: {
-            job: {},
-            failures: [],
-            changes: [{
-              id: sampleRows[1]!.id,
-              before: sampleRows[1]!.translated_text,
-              after: '잔불 코어를 %s로 가져와 창백한 검을 깨우세요.',
-              revision: 1,
-              issues: [],
-              baseline: {},
-            }],
-          },
-        } as never;
-      }
       if (command === 'model_connections') return { keys: ['openrouter', 'anthropic', 'openai'], chatgpt: [], codex: [], local: [['ollama', ['qwen3:8b']]] } as never;
       if (command === 'model_facts') return [
         { id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', context_tokens: 200000, input_usd_per_m: 3, output_usd_per_m: 15, tool_calls: true, efforts: ['low', 'medium', 'high'] },
@@ -258,7 +236,7 @@
     is_mock: false,
     auto_publish: true,
     publication: null,
-    publication_pending: false,
+    now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false,
     applied: true,
     created_ms: Date.now() - 3600_000,
     updated_ms: Date.now() - 60_000,

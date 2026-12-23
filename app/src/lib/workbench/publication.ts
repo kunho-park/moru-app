@@ -209,26 +209,10 @@ export function passingRows(preview: ReviewPreview): RowId[] {
   return preview.changes.filter(change => !blocked(change)).map(change => change.id);
 }
 
-/** A row that leaves the failed state is saved as a reviewed translation. */
-export function retriedStats(stats: Stats, failed: number): Stats {
-  const fixed = Math.max(0, stats.failed_entries - failed);
-  return { ...stats, failed_entries: failed, translated_entries: stats.translated_entries + fixed };
-}
-
 /** Whether reviewed changes can go to the same post: the site lets an account
  * change its own post and an anonymous upload change the anonymous one. */
 export function updateOffer(publication: Publication | null | undefined, signedIn: boolean) {
   if (!publication?.changed) return null;
   if (publication.anonymous === !signedIn) return 'update';
   return publication.anonymous ? 'anonymousPost' : 'accountPost';
-}
-
-type PublicationJob = Pick<Job, 'state' | 'is_example' | 'is_mock' | 'is_map' | 'publication' | 'publication_pending'>;
-
-export function publicationStage(job: PublicationJob, origin: string | null, failed: boolean) {
-  if (job.state !== 'completed' || job.is_example || job.is_mock || job.is_map) return 'ineligible';
-  if (job.publication) return job.publication.changed && origin ? 'changed' : 'published';
-  if (job.publication_pending) return 'unconfirmed';
-  if (!origin) return 'unavailable';
-  return failed ? 'failed' : 'ready';
 }

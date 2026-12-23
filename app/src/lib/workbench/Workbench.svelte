@@ -3,8 +3,9 @@
   import AppShell from './AppShell.svelte';
   import ChatDrawer from './ChatDrawer.svelte';
   import DeleteJobModal from './DeleteJobModal.svelte';
+  import { untrack } from 'svelte';
   import type { Flow, JobCard } from './flow';
-  import { flowSamples } from './flowSamples';
+  import { LiveFlow } from './flow.svelte';
   import FlowSteps from './FlowSteps.svelte';
   import HistoryDrawer from './HistoryDrawer.svelte';
   import ManualExportModal from './ManualExportModal.svelte';
@@ -33,42 +34,18 @@
   let deleteTarget = $state<JobCard | null>(null);
   let showPictures = $state(false);
   let showToolbox = $state(false);
-  let v20Dismissed = $state(false);
+  /** What 2.1 can do with the jobs of 2.0, told once. */
+  const olderJobsKey = 'moru:older-jobs-seen';
+  let v20Dismissed = $state(localStorage.getItem(olderJobsKey) === '1');
 
-  // Sample flow stands in until flow.svelte.ts arrives from the core branch.
-  let sampleKey = $state<keyof typeof flowSamples>('1-home');
-  let fallbackFlow = $derived<Flow>({
-    ...flowSamples[wb.setup ? '0-ready' : sampleKey],
-    go(step) {
-      if (step === 'connect') sampleKey = '0-ready';
-      else sampleKey = '1-home';
-      overlay = 'none';
-    },
-    openJob(id) {
-      const target = wb.jobs.find((j) => j.id === id);
-      if (target) wb.showJob(id);
-      sampleKey = id.includes('hollow') ? '4-working' : '5-done';
-      overlay = 'none';
-    },
-    async useAi() { wb.dismissSetup(); sampleKey = '1-home'; },
-    later() { wb.dismissSetup(); sampleKey = '1-home'; },
-    async pickPack(id) {
-      sampleKey = id === 'hollow' ? '2-found-morugg' : id === 'sky' ? '3-start-updated' : '3-start';
-    },
-    async pickFolder() {
-      if (wb.connection === 'connected') await wb.choosePack();
-      else sampleKey = '3-start';
-    },
-    async pickMap(zip) {
-      if (wb.connection === 'connected') await wb.chooseMap(zip);
-      else sampleKey = '3-start-map';
-    },
-    translateAnyway() { sampleKey = '3-start'; },
-    async takeShared() { sampleKey = '5-done'; },
-    async begin() { sampleKey = '4-working'; },
+  const live = untrack(() => new LiveFlow(wb));
+  let flow = $derived(providedFlow ?? live);
+  $effect(() => { if (!providedFlow && wb.connection === 'connected') untrack(() => live.ready()); });
+  // Kept with the settings, so a new computer or a cleared cache opens in the person's own.
+  $effect(() => {
+    const saved = wb.settings?.theme;
+    if (saved) untrack(() => { if (saved !== theme.mode) theme.set(saved); });
   });
-
-  let flow = $derived(providedFlow ?? fallbackFlow);
   let reviewJob = $derived(wb.job ?? wb.jobs.find((j) => j.state === 'completed') ?? null);
 
   $effect(() => {
@@ -84,16 +61,26 @@
     } else if (wb.dialog?.kind === 'toolbox') {
       showToolbox = true;
       wb.close();
+    } else if (wb.dialog) {
+      // A pack is picked on the first screen; pausing, stopping and sharing are on the job's own.
+      const { id } = wb.dialog;
+      overlay = 'none';
+      if (id) flow.openJob(id); else flow.go('packs');
+      wb.close();
     }
+  });
+  // `/review` and `/logs`, typed or asked for in the chat.
+  $effect(() => {
+    if (wb.pane !== 'review' && wb.pane !== 'log') return;
+    overlay = wb.pane === 'review' ? 'review' : 'detail';
+    wb.pane = 'lanes';
   });
 
   async function confirmDelete() {
     if (!deleteTarget) return;
     const id = deleteTarget.id;
     deleteTarget = null;
-    if (wb.connection === 'connected' && wb.jobs.some((j) => j.id === id)) {
-      await wb.deleteJobs([id]);
-    }
+    await flow.deleteJob(id);
   }
 </script>
 
@@ -113,8 +100,8 @@
       <FlowSteps
         {flow}
         locale={wb.locale}
-        showV20Notice={!v20Dismissed && wb.jobs.length > 0 && flow.step === 'packs'}
-        onDismissV20={() => (v20Dismissed = true)}
+        showV20Notice={!v20Dismissed && flow.step === 'packs' && wb.jobs.some(job => job.state === 'completed' && !job.quality && !job.taken)}
+        onDismissV20={() => { v20Dismissed = true; localStorage.setItem(olderJobsKey, '1'); }}
         onInspect={() => (overlay = 'detail')}
         onOpenReview={() => (overlay = 'review')}
         onOpenExport={() => (exportOpen = true)}

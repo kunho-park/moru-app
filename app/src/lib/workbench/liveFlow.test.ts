@@ -1,0 +1,147 @@
+import { expect, test } from 'bun:test';
+import { plugin } from 'bun';
+import { compileModule } from 'svelte/compiler';
+import type { DesktopClient, Job, JobEvent, JobsEvent, Quote, RunResult, Scan, Settings } from './ipc';
+import { translationDefaults } from './translationDefaults';
+
+// Compile runes modules (`*.svelte.ts`) so the real flow runs here.
+plugin({
+  name: 'svelte-live-flow',
+  setup(build) {
+    build.onLoad({ filter: /\.svelte\.ts$/ }, async ({ path }) => {
+      const source = new Bun.Transpiler({ loader: 'ts' }).transformSync(await Bun.file(path).text());
+      return { contents: compileModule(source, { filename: path, generate: 'client' }).js.code, loader: 'js' };
+    });
+  },
+});
+const media = { matches: false, addEventListener() {}, removeEventListener() {} };
+Object.assign(globalThis, {
+  window: Object.assign(globalThis.window ?? {}, { matchMedia: () => media, setTimeout, clearTimeout }),
+  document: globalThis.document ?? { querySelector: () => null },
+});
+// Dynamic: the compile plugin above must be registered before these modules load.
+const { WorkbenchState } = await import('./state.svelte');
+const { LiveFlow } = await import('./flow.svelte');
+
+const folder = '/packs/Alpha';
+const model = 'anthropic/fixture';
+const crew = { translate: model, terms: model, review: model, merge: model, depth: 'full' } as const;
+const settings: Settings = {
+  lead_model: '', translate_model: model, review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
+  model_efforts: {}, approved_chat_models: [], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true,
+  custom_server: '', compact_short_batches: true, translation: { ...translationDefaults, reuse_previous: false }, auto_upload: true,
+  check_existing: false, report_errors: false, report_untranslatable: false, propose_terms: false, share_mods: false, ui_locale: 'ko',
+};
+const quote: Quote = { lines: 100, pays: 'money', expected_usd: 0.5, cap_usd: 1.2, spent_usd: 0, unpriced: null, minutes: [4, 8], asks_first: false };
+const scan: Scan = {
+  folder, source: 'en_us', target: 'ko_kr', files: 3, entries: 120, existing: 20, pending: 100, unsupported: [], manual_review: [],
+  offers: [{ preset: 'quick', ...crew, quote, slow: null }], minecraft_version: '1.21.1', units: [], scope: {}, left_out: { files: 0, lines: 0 },
+};
+const job: Job = {
+  id: 'job-1', modpack: folder, display_name: null, instance: null, can_open_instance: true, export_directory: null, export_automatic: true,
+  source: 'en_us', target: 'ko_kr', model, reasoning_effort: null, max_concurrent: 4, state: 'paused', pause: null,
+  usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 }, api_price_known: true, is_example: false, is_mock: false,
+  auto_publish: true, publication: null, now: { state: 'queued' }, goes_on: true, crew, over_usd: null, quality: null, after: null, taken: null,
+  apply: true, applied: false, created_ms: 1, updated_ms: 2,
+};
+
+async function opened(jobs: Job[] = [], answers: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
+  const calls: { command: string; args: Record<string, unknown> }[] = [];
+  let send!: (event: JobsEvent) => void;
+  const client = {
+    kind: 'native',
+    async call(command: string, args: Record<string, unknown>, onEvent?: (event: never) => void) {
+      calls.push({ command, args });
+      if (answers[command]) return answers[command](args);
+      switch (command) {
+        case 'workspace_state': return {
+          version: '1', jobs, selected_folder: null, selected_instance: null, preview: false, web_origin: 'https://moru.gg', settings,
+          account: null, runs_without_window: false,
+        };
+        case 'watch_jobs': send = onEvent as typeof send; return new Promise(() => {});
+        case 'choose_folder': return folder;
+        case 'scan_selected': return scan;
+        case 'start_job': case 'resume_job': return job;
+        case 'job_quote': return { ...quote, cap_usd: 3, spent_usd: 1 };
+        case 'list_launchers': return { roots: [], instances: [] };
+        case 'ai_connections': case 'review_rows': return [];
+        default: return null;
+      }
+    },
+  } as unknown as DesktopClient;
+  const wb = new WorkbenchState(client);
+  const flow = new LiveFlow(wb);
+  await wb.initialize();
+  flow.ready();
+  const run = (message: JobEvent) => send({ event: 'run', id: job.id, message });
+  return { flow, wb, send: (event: JobsEvent) => send(event), run, orders: (command: string) => calls.filter(call => call.command === command).map(call => call.args) };
+}
+const running: Job = { ...job, state: 'running', now: { state: 'running' } };
+
+test('one press sends what showed, and the screen follows the job to its end', async () => {
+  const { flow, run, send, orders } = await opened();
+  await flow.pickFolder();
+  // The person's usual preset comes to the same as the one below it, which is offered.
+  expect([flow.step, flow.start?.chosen, flow.start?.lines, flow.start?.blocked]).toEqual(['start', 'quick', 100, null]);
+  flow.setShare(false);
+  await flow.begin();
+  expect(orders('start_job')).toEqual([{ source: 'en_us', target: 'ko_kr', order: {
+    preset: 'quick', apply: true, share: false, slow: false, scope: {}, capUsd: 1.2, unpriced: false,
+  } }]);
+  expect([flow.step, flow.work?.job.status]).toEqual(['work', 'queued']);
+
+  run({ event: 'job', job: running, control_id: 'c' });
+  expect([flow.work?.starting, flow.work?.job.status]).toEqual([true, 'running']);
+  run({ event: 'batch_started', request_id: 1, file: 'a.json', key: 'k', entries: 5, stage: 'translate', samples: [] });
+  run({ event: 'stage', stage: 'translate', done: 40, total: 100 });
+  run({ event: 'corrected', file: 'a.json', key: 'k', source: 'Ore', before: '광물', after: '광석', category: 'terminology', reason: null });
+  expect(flow.work).toMatchObject({ starting: false, at: 'translate', crew: { translate: 1 }, fixes: 1, job: { lines: { done: 40, total: 100 } } });
+  expect(flow.work?.live[0]).toMatchObject({ kind: 'fix', before: '광물', text: '광석' });
+
+  const done: Job = { ...job, state: 'completed', now: { state: 'done' }, quality: { rows: 100, read: 100, unread: 0, corrected: { terminology: 1 }, redone: 0, names: 9, kept_source: 2 } };
+  send({ event: 'done', id: job.id, result: { job: done, stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
+  expect([flow.step, flow.done?.quality, flow.done?.job.progress]).toEqual(['done', { lines: 100, reviewed: 100, corrected: 1, terms: 9, left: 2 }, 1]);
+});
+
+test('how far a job is never goes back, whether it stops, starts over or asks for a term', async () => {
+  const { flow, run } = await opened([running]);
+  flow.openJob(job.id);
+  const seen: number[] = [];
+  const at = (message: JobEvent) => { run(message); seen.push(flow.work?.job.progress ?? 0); };
+  at({ event: 'job', job: running, control_id: 'c' });
+  at({ event: 'stage', stage: 'terms', done: 10, total: 10 });
+  at({ event: 'stage', stage: 'translate', done: 60, total: 100 });
+  at({ event: 'batch_started', request_id: 1, file: 'a.json', key: 'k', entries: 1, stage: 'terms', samples: [] });
+  at({ event: 'job', job: running, control_id: 'c2' });
+  at({ event: 'stage', stage: 'brief', done: 0, total: 1 });
+  at({ event: 'stage', stage: 'translate', done: 55, total: 100 });
+  at({ event: 'stage', stage: 'review', done: 1, total: 20 });
+  expect(seen).toEqual(seen.toSorted((a, b) => a - b));
+  expect(flow.work?.at).toBe('review');
+});
+
+test('a job that needs a word shows its price, and going on agrees to that price alone', async () => {
+  const needs: Job = { ...job, now: { state: 'needs', what: 'approval', error: null } };
+  const { flow, orders } = await opened([needs]);
+  flow.openJob(job.id);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(flow.work?.need).toMatchObject({ what: 'approval', fix: 'see_price', lines: 100, cost: { capUsd: 3 } });
+  await flow.fix();
+  expect(orders('resume_job')).toEqual([{ id: job.id, order: { capUsd: 3, unpriced: false } }]);
+});
+
+test('a job that ended while the person was elsewhere waits on the first screen until it is opened', async () => {
+  const { flow, send } = await opened([running]);
+  const done: Job = {
+    ...job, state: 'completed', now: { state: 'done' }, updated_ms: Date.now(),
+    after: { files: { state: 'done', hold: null, at_ms: null, error: null }, place: { state: 'waiting', hold: 'game', at_ms: null, error: null },
+      share: { state: 'doing', hold: null, at_ms: null, error: null }, copy: null },
+  };
+  send({ event: 'done', id: job.id, result: { job: done, stats: { usage: job.usage }, unsupported_files: [] } as unknown as RunResult });
+  expect([flow.step, flow.packs.pinned.map(card => [card.status, card.unseen])]).toEqual(['packs', [['finishing', true]]]);
+  // The game holds the last step: it waits for the person, and nothing is under way.
+  send({ event: 'job', job: { ...done, after: { ...done.after!, share: { state: 'done', hold: null, at_ms: null, error: null } } } });
+  flow.openJob(job.id);
+  expect([flow.done?.job.status, flow.done?.place, flow.packs.pinned]).toEqual(['done', { state: 'waiting', hold: 'game', at: null, problem: null }, []]);
+});

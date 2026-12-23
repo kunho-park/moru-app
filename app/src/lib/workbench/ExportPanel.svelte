@@ -95,8 +95,8 @@
       {#if !files.length}<p class="factline">{text.noManifest}</p>{/if}
     </fieldset>
     {#if job}<div class="apply-slot"><InstanceApply {wb} {job} /></div>{/if}
-    {#if problem || readError || result?.export_error}
-      <Notice text={wb.text} notice={{title:'error', detail:problem ?? readError ?? result?.export_error ?? undefined}} />
+    {#if problem || readError}
+      <Notice text={wb.text} notice={{title:'error', detail:problem ?? readError ?? undefined}} />
     {/if}
     <footer>
       <span>{wb.text.files} {files.length ? wb.number(selection.length) : '—'}{#if perMod && hasResource}{` · ${text.plusPerMod}`}{:else if files.length && total != null}{` · ≈ ${displayBytes(total, wb.locale)}`}{/if}</span>

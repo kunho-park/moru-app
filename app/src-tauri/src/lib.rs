@@ -405,6 +405,8 @@ pub struct Job {
     after: Option<jobs::AfterView>,
     /// Where the translation came from, when it was not made here.
     taken: Option<Taken>,
+    /// It goes into the game it came from by itself.
+    apply: bool,
 }
 
 /// Each lease's key, with the control of one that is a run.
@@ -986,6 +988,7 @@ impl Workbench {
             // Unreadable, the result is shown without it.
             quality: Quality::load(job).ok().flatten(),
             taken: taken::taken(job),
+            apply: job.record.options.apply,
             after: self.after_view(job),
         })
     }

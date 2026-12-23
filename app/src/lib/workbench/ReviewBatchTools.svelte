@@ -80,6 +80,7 @@
     });
   }
   function fresh() { d.clearDraft(); previewLimit = 12; failureLimit = 12; }
+  let price = $derived(d.priceOf([...d.selection.values()]));
 </script>
 {#if mode === 'replace' || mode === 'term'}
   <section class="tools" aria-label={mode === 'term' ? t.terms : wb.text.replace}>
@@ -113,6 +114,7 @@
       <div class="fields">
         <strong>{wb.text.retranslate} · {wb.number(d.selection.size)} {t.rows}</strong>
         <span class="model" title={model}>{model ? modelName(model) : wb.text.noModel}</span>
+        {#if price}<strong class="n">{wb.quoteText(price)}</strong>{/if}
         <button class="control primary commit" disabled={!d.selection.size || !!d.busy || job.is_mock || !model} onclick={prepare}>{wb.text.retranslate}</button>
         <button class="control quiet" disabled={!!d.busy} onclick={close}>{wb.text.cancel}</button>
       </div>

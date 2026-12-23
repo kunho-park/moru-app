@@ -1,6 +1,6 @@
 import type { Range } from './flowFigures';
 import type {
-  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, Scope, ScopeUnit,
+  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, Preset, PreviousPreview, RowId, Scope, ScopeUnit,
   SignInCause, SpeechLevel, TermStyle, TextKind,
 } from './ipc';
 
@@ -167,8 +167,8 @@ export type StartView = {
   share: boolean | null;
   speech: SpeechLevel;
   terms: TermStyle;
-  /** Why the button does nothing now. */
-  blocked: 'no_ai' | 'nothing' | 'counting' | 'starting' | null;
+  /** Why the button does nothing now. `limit_unpriced`: the person set a limit, and nobody knows this model's price. */
+  blocked: 'no_ai' | 'nothing' | 'counting' | 'starting' | 'limit_unpriced' | null;
   /** The job that goes first. */
   behind: JobCard | null;
   problem: Problem | null;
@@ -267,8 +267,8 @@ export type DoneView = {
     /** Lines that stay in the source language. */
     left: number;
   } | null;
-  /** What stays in the source language, by file, and why. */
-  left: { file: string; lines: number; reason: string }[];
+  /** What stays in the source language, by file, and why. `first`: the row review opens at. */
+  left: { file: string; lines: number; reason: string; first: RowId }[];
   /** Translated by 2.0, or without a full review: a reviewer can still read all of it. */
   unreviewed: boolean;
   /** What reviewing it all, or translating what is left again, comes to. */
@@ -290,6 +290,8 @@ export type ChatRun =
   | { state: 'price'; pack: PackFacts; lines: number; preset: Preset; minutes: Range | null; cost: Cost }
   | { state: 'refused'; why: 'one_per_message' | 'other_pack' | 'running'; job: JobCard | null }
   | { state: 'cancelled' };
+/** What a card in the chat is about. `refused`: the message had started that job already. */
+export type ChatRunOf = { job: string } | { price: true } | { refused: string };
 
 // --- all of it ------------------------------------------------------------------------
 
@@ -305,6 +307,8 @@ export interface Flow {
   readonly done: DoneView | null;
   /** Every job, the newest first. */
   readonly past: JobCard[];
+  /** What a card in the chat shows now: its job, or the price of the pack that is open. */
+  chatRun(of: ChatRunOf): ChatRun | null;
 
   /** Back to the packs, or to the choice of an AI. Whatever runs goes on. */
   go(step: 'packs' | 'connect'): void;
@@ -375,6 +379,14 @@ export interface Flow {
   retryLeft(): Promise<void>;
   /** Have all of it reviewed. */
   reviewAll(): Promise<void>;
+  /** Forget a job and its files. What it put into the game stays. */
+  deleteJob(id: string): Promise<void>;
+}
+
+const presets: readonly Preset[] = ['quick', 'balanced', 'best'];
+/** The person's usual preset, or the nearest one below it: presets that come to the same are offered once. */
+export function usualPreset(offered: readonly Preset[], wanted: Preset): Preset | null {
+  return presets.slice(0, presets.indexOf(wanted) + 1).findLast(preset => offered.includes(preset)) ?? offered[0] ?? null;
 }
 
 // --- how far a job is -----------------------------------------------------------------

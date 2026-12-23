@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
-import type { AiReview, ChatEvent, DesktopClient, Job, JobEvent, LauncherInstance, ReviewRow, RowId, Scan, Scope, Settings, ToolReply } from './ipc';
+import type { ChatEvent, DesktopClient, Job, LauncherInstance, Quote, ReviewRow, Scan, Scope, Settings, ToolReply } from './ipc';
 import { leftOut } from './scope';
 import { translationDefaults } from './translationDefaults';
 
@@ -28,7 +28,7 @@ const { ToolCard } = await import('./chatTools.svelte');
 
 const settings = (translate: string): Settings => ({
   lead_model: 'ollama/chat', translate_model: translate, review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
+  model_efforts: {}, approved_chat_models: [], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true, custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
   check_existing: true, report_errors: true, report_untranslatable: true, propose_terms: true, share_mods: true, ui_locale: 'ko',
 });
 const alpha: LauncherInstance = {
@@ -36,9 +36,12 @@ const alpha: LauncherInstance = {
   version: '1.2.0', minecraft_version: '1.21.1', loader: 'neoforge', icon: null,
 };
 const beta: LauncherInstance = { ...alpha, id: 'beta-id', name: 'Beta', path: '/home/me/curseforge/Instances/Beta' };
+const free: Quote = { lines: 100, pays: 'nothing', expected_usd: null, cap_usd: null, spent_usd: 0, unpriced: null, minutes: [3, 6], asks_first: false };
+const dear: Quote = { ...free, pays: 'money', expected_usd: 9, cap_usd: 21, asks_first: true };
+const crew = { translate: 'ollama/translator', terms: 'ollama/translator', review: 'ollama/translator', merge: 'ollama/translator', depth: 'full' } as const;
 const scan: Scan = {
   folder: alpha.path, source: 'en_us', target: 'ko_kr', files: 3, entries: 120, existing: 20, pending: 100,
-  unsupported: [], manual_review: [], minecraft_version: '1.21.1', estimate_expected_usd: 0.12, estimate_conservative_usd: 0.4,
+  unsupported: [], manual_review: [], offers: [], minecraft_version: '1.21.1',
   units: [
     { ids: ['create'], root: 'mods/create.jar!/', name: 'Create', existing: [{ from: 'shipped', lines: 20 }],
       files: [{ path: 'assets/create/lang/en_us.json', kind: 'language', lines: 60, existing: 20 }] },
@@ -52,34 +55,21 @@ const job = (id: string): Job => ({
   can_open_instance: true, export_directory: null, export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator',
   reasoning_effort: null, max_concurrent: 4, state: 'completed', pause: null,
   usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 }, api_price_known: false,
-  is_example: false, is_mock: false, auto_publish: false, publication: null, publication_pending: false, applied: false, created_ms: 1, updated_ms: 2,
+  is_example: false, is_mock: false, auto_publish: false, publication: null, now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false, applied: false, created_ms: 1, updated_ms: 2,
 });
 
 type Step = { call: string; args: Record<string, unknown> } | { text: string } | { refused: string; error: string } | { wait: Promise<unknown> };
 
 /** A fake bridge: the native commands the window calls, and a chat model
  * that plays `steps`, waiting for the window's answer to each call. */
-function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[]; review?: (rows: RowId[] | null) => AiReview } = {}) {
+function bridge(steps: Step[], options: { quote?: Quote; rows?: ReviewRow[] } = {}) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];
   const replies: ToolReply[] = [];
-  const prompts: string[] = [];
+  const quote = options.quote ?? free;
   let answer: ((reply: ToolReply) => void) | null = null;
   let sequence = 0;
   let stopped = false;
   let picked = alpha;
-  const startJob = async (emit: (event: JobEvent) => void) => {
-    const started = job('job-1');
-    emit({ event: 'job', job: { ...started, state: 'running' }, control_id: 'job-1:token' });
-    for (const phase of ['scan', 'model', 'approval'] as const) emit({ event: 'preparing', phase });
-    // The backend's own dialog: only a paid model asks, and only the person answers.
-    if (!wb.settings!.translate_model.startsWith('ollama/')) {
-      prompts.push('번역 시작');
-      if (!options.approve) throw 'Cancelled by the user.';
-    }
-    emit({ event: 'preparing', phase: 'model' });
-    emit({ event: 'plan', total: 100, settled: 0 });
-    return { job: started, stats: {}, unsupported_files: [], export: null, export_error: null, publication: null, publication_error: null, report_warning: null };
-  };
   const client = {
     kind: 'bridge',
     async call(command: string, args: Record<string, unknown>, onEvent?: (event: unknown) => void) {
@@ -112,24 +102,19 @@ function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[];
           return pack.path;
         }
         case 'selected_instance': return { name: picked.name, version: picked.version, minecraft_version: picked.minecraft_version, loader: picked.loader, icon: null };
-        case 'scan_selected': return { ...scan, folder: picked.path };
+        case 'scan_selected': return { ...scan, folder: picked.path, offers: [{ preset: 'balanced', ...crew, quote, slow: null }] };
         case 'scope_preview': {
           const left = leftOut(scan.units!, args.scope as Scope);
-          return { scope: args.scope, files: 3, entries: 120, existing: 20, pending: 100 - left.lines, left_out: left, previous: null };
+          return { scope: args.scope, files: 3, entries: 120, existing: 20, pending: 100 - left.lines, left_out: left, previous: null, offers: [{ preset: 'balanced', ...crew, quote, slow: null }] };
         }
         case 'resume_job': throw new Error('a stopped message resumed a job');
         case 'previous_translation': return null;
-        case 'start_job': return startJob(event => onEvent?.(event));
+        case 'start_job': return { ...job('job-1'), state: 'paused', now: { state: 'queued' } };
+        case 'job_quote': return quote;
+        case 'review_job': return { ...job('job-1'), state: 'paused', now: { state: 'queued' } };
         case 'workspace_state': return { jobs: [] };
         case 'review_rows': return options.rows ?? [];
         case 'review_batches': return [];
-        case 'review_ai_saved': return null;
-        case 'review_ai': {
-          const review = options.review!(args.rows as RowId[] | null);
-          onEvent?.({ event: 'control', control_id: 'job-1:review' });
-          onEvent?.({ event: 'found', review });
-          return { reviewed: review.rows.length, failed: 0, left: 0, usage: job('job-1').usage, stopped: null };
-        }
         case 'apply_to_instance': return { status: 'applied', applied: {
           applied_ms: 1, resource_pack: 'Alpha 한글패치 1.2.0.zip', enabled: true, language: 'ko_kr', created: 3, replaced: 1, behind: false,
         }, withheld: { rows: [], files: [{ file: 'config/quests/a.snbt', reason: 'access denied', rows: 7 }] } };
@@ -141,7 +126,7 @@ function bridge(steps: Step[], options: { approve?: boolean; rows?: ReviewRow[];
   } as unknown as DesktopClient;
   const wb = new WorkbenchState(client);
   wb.connection = 'connected';
-  return { wb, calls, replies, prompts };
+  return { wb, calls, replies };
 }
 
 const cards = (wb: InstanceType<typeof WorkbenchState>) =>
@@ -153,8 +138,8 @@ async function settled(ready: () => boolean) {
   expect(ready()).toBe(true);
 }
 
-test('the chat finds, attaches, estimates and starts a local translation without a prompt', async () => {
-  const { wb, calls, replies, prompts } = bridge([
+test('the chat finds, attaches, estimates and starts a translation', async () => {
+  const { wb, calls, replies } = bridge([
     { call: 'find_packs', args: { query: 'alpha' } },
     { call: 'attach_pack', args: { pack_id: 'alpha-id' } },
     { call: 'estimate', args: {} },
@@ -167,16 +152,19 @@ test('the chat finds, attaches, estimates and starts a local translation without
   expect(replies).toMatchObject([
     { status: 'done', result: { total: 1, packs: [{ id: 'alpha-id', name: 'Alpha', launcher: 'curseforge', version: '1.2.0', minecraft: '1.21.1', loader: 'neoforge' }] } },
     { status: 'done', result: { pack: { name: 'Alpha', version: '1.2.0' }, check: { lines: 120, left: 100 } } },
-    { status: 'done', result: { local: true, lines: 100, expected_usd: null } },
-    { status: 'done', result: { started: true, lines: 100 } },
+    { status: 'done', result: { pays: 'nothing', lines: 100, expected_usd: null } },
+    { status: 'done', result: { started: true, job: 'Alpha' } },
   ]);
   // The model gets ids and names, never the folder.
   expect(JSON.stringify(replies)).not.toContain(alpha.path);
-  expect(prompts).toEqual([]);
   // The same calls the buttons make; a path never comes from the model.
   expect(calls.map(call => call.command)).toContain('select_launcher_instance');
   expect(calls.map(call => call.command)).not.toContain('choose_folder');
-  expect(calls.find(call => call.command === 'start_job')?.args).toEqual({ source: 'en_us', target: 'ko_kr', allowUpload: false, scope: {} });
+  expect(calls.find(call => call.command === 'start_job')?.args).toEqual({
+    source: 'en_us', target: 'ko_kr', order: { preset: 'balanced', slow: false, scope: {}, capUsd: null, unpriced: false },
+  });
+  // Its card follows the job, and the conversation is about it from here.
+  expect([cards(wb).at(-1)?.run, wb.jobId]).toEqual([{ job: 'job-1' }, 'job-1']);
   expect(cards(wb).map(card => card.status)).toEqual(['done', 'done', 'done', 'done']);
   expect(wb.thread.entries.at(-1)).toMatchObject({ kind: 'assistant', text: '번역을 시작했어요.' });
 });
@@ -201,36 +189,32 @@ test('the chat leaves out a mod by its name and starts without it', async () => 
     { status: 'done', result: { left_out: { files: 1, lines: 60 }, lines_to_translate: 40 } },
     { status: 'done', result: { started: true } },
   ]);
-  expect(calls.find(call => call.command === 'start_job')?.args).toMatchObject({ scope: { mods: ['create'] } });
+  expect(calls.find(call => call.command === 'start_job')?.args).toMatchObject({ order: { scope: { mods: ['create'] } } });
 });
 
-test('a paid translation asks in the native dialog and a declined answer starts nothing', async () => {
-  const { wb, replies, prompts } = bridge([
+test('what costs more than a message may spend unseen waits on its card', async () => {
+  const { wb, calls, replies } = bridge([
     { call: 'attach_pack', args: { pack_id: 'alpha-id' } },
     { call: 'start_translation', args: {} },
-    { text: '취소했어요.' },
-  ], { approve: false });
+  ], { quote: dear });
   wb.settings = settings('anthropic/claude-fixture');
   await wb.sendChat('Alpha 번역해줘');
-
-  expect(prompts).toEqual(['번역 시작']);
-  expect(replies.at(-1)).toEqual({ status: 'declined' });
-  expect(cards(wb).at(-1)?.status).toBe('declined');
-  expect(wb.live).toBeNull();
-  // The run the start row made ended at the dialog: no plan, no lines, no result.
-  const [run] = wb.runs.values();
-  expect([run?.total, run?.result, run?.error, run?.ended != null]).toEqual([null, null, null, true]);
+  expect(calls.map(call => call.command)).not.toContain('start_job');
+  expect(replies.at(-1)).toMatchObject({ status: 'done', result: { started: false } });
+  expect([cards(wb).at(-1)?.run, cards(wb).at(-1)?.summary]).toEqual([{ price: true }, '≤ US$21.00']);
 });
 
-test('a paid translation runs once the person approves', async () => {
-  const { wb, replies, prompts } = bridge([
+test('one message starts one translation, privately when it says so', async () => {
+  const { wb, calls, replies } = bridge([
     { call: 'attach_pack', args: { pack_id: 'alpha-id' } },
     { call: 'start_translation', args: { publish: false } },
-  ], { approve: true });
-  wb.settings = settings('anthropic/claude-fixture');
-  await wb.sendChat('Alpha 번역해줘');
-  expect(prompts).toEqual(['번역 시작']);
-  expect(replies.at(-1)).toMatchObject({ status: 'done', result: { started: true } });
+    { call: 'start_translation', args: {} },
+  ]);
+  wb.settings = settings('ollama/translator');
+  await wb.sendChat('Alpha 번역하고 하나 더 번역해줘');
+  expect(calls.filter(call => call.command === 'start_job').map(call => call.args.order)).toMatchObject([{ share: false }]);
+  expect(replies.slice(1).map(reply => reply.status)).toEqual(['done', 'failed']);
+  expect(cards(wb).at(-1)?.run).toEqual({ refused: 'job-1' });
 });
 
 test('only an installed pack id attaches: a path is never opened', async () => {
@@ -263,22 +247,17 @@ test('pack text in rows reaches the model as a quoted value and starts nothing',
   expect(calls.find(call => call.command === 'chat')?.args.state).toMatchObject({ conversation: 'job', job: { name: 'Alpha', state: 'completed' } });
 });
 
-test("the chat's AI review counts the rows its run took, not the rows the window sent", async () => {
-  const rows = Array.from({ length: 40 }, (_, n): ReviewRow => ({
-    id: { file: 'kubejs/assets/a/lang/en_us.json', key: `quest.${n}`, source_digest: `d${n}` }, source_text: `Stage ${n}`,
-    translated_text: `단계 ${n}`, status: 'failed', errors: ['Missing argument'], revision: 0, reviewed: false, changed: false,
-  }));
-  const { wb, calls, replies } = bridge([{ call: 'ai_review', args: {} }], { rows, review: () => ({
-    model: 'ollama/translator', merge_model: null, merge_error: null, rows: rows.map(row => row.id),
-    preview: { job: null, changes: [], failures: [] }, findings: [], switches: [],
-  }) });
-  wb.settings = settings('ollama/translator');
-  wb.jobs = [job('job-1')];
-  wb.showJob('job-1');
-  await wb.sendChat('문제 줄 검수해줘');
-  // One call takes the whole queue; the app decides which rows are left.
-  expect(calls.filter(call => call.command === 'review_ai').map(call => call.args.rows)).toEqual([null]);
-  expect(replies[0]).toMatchObject({ status: 'done', result: { running: false, reviewed: 40, left: 0 } });
+test('the chat has a finished job reviewed at the price the app named', async () => {
+  const ask = async (quote: Quote) => {
+    const { wb, calls, replies } = bridge([{ call: 'ai_review', args: {} }], { quote });
+    wb.settings = settings('ollama/translator');
+    wb.jobs = [job('job-1')];
+    wb.showJob('job-1');
+    await wb.sendChat('전부 검수해줘');
+    return { sent: calls.filter(call => call.command === 'review_job').map(call => call.args.order), reply: replies[0] };
+  };
+  expect(await ask({ ...free, pays: 'money', cap_usd: 0.4 })).toMatchObject({ sent: [{ capUsd: 0.4, unpriced: false }], reply: { result: { started: true } } });
+  expect(await ask(dear)).toMatchObject({ sent: [], reply: { result: { started: false } } });
 });
 
 test('a question waits for a button or typed text from the person', async () => {

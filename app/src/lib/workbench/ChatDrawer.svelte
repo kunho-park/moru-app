@@ -42,8 +42,7 @@
   let menuClosed = $state(false);
   let composing = false;
   let compositionEnded = -Infinity;
-  let localRun = $state<ChatRun | null>(null);
-  let effectiveRun = $derived(localRun ?? sample?.run ?? null);
+  let sampleOver = $state(false);
 
   const byId = new Map(actions.map((action) => [action[0], action]));
   let menu = $derived(menuClosed ? [] : matchCommands(message, wb.commands));
@@ -104,9 +103,7 @@
         <article class="chat-msg">
           <div class="chat-byline"><AnvilMark class="anvil-sm" /><span>moru</span></div>
           {#if sample.reply}<div class="chat-bubble">{sample.reply}</div>{/if}
-          {#if effectiveRun}
-            {@render runCard(effectiveRun)}
-          {/if}
+          {@render runCard(sampleOver ? { state: 'cancelled' } : sample.run, () => (sampleOver = true))}
         </article>
       {:else if wb.thread.entries.length === 0}
         <div class="empty-chat">
@@ -118,7 +115,9 @@
       {:else}
         {#each wb.thread.entries as entry (entry.id)}
           {#if entry.kind === 'tool'}
-            <ChatToolCard {wb} card={entry.card} />
+            {@const card = entry.card}
+            {@const run = card.run && flow.chatRun(card.run)}
+            {#if run}{@render runCard(run, () => { card.run = null; })}{:else}<ChatToolCard {wb} {card} />{/if}
           {:else if entry.kind === 'stopped'}
             <p class="fact-line" role="status">
               <X size={13} aria-hidden="true" />
@@ -173,7 +172,7 @@
   </div>
 </div>
 
-{#snippet runCard(run: ChatRun)}
+{#snippet runCard(run: ChatRun, dismiss: () => void)}
   {#if run.state === 'running' || run.state === 'ended'}
     {@const pct = run.job.progress != null ? Math.round(run.job.progress * 100) : null}
     <div class="run-card plate">
@@ -200,7 +199,7 @@
           {t.chatOpenScreen}
         </button>
         {#if run.state === 'running'}
-          <button type="button" class="btn btn-sm btn-danger-ghost" onclick={() => { localRun = { state: 'cancelled' }; void flow.cancel(); }}>
+          <button type="button" class="btn btn-sm btn-danger-ghost" onclick={() => { flow.openJob(run.job.id); void flow.cancel(); }}>
             {base.cancel}
           </button>
         {/if}
@@ -224,7 +223,7 @@
         <button type="button" class="btn btn-sm btn-primary btn-block" onclick={() => { onStartFromChat?.(run); void flow.begin(); }}>
           {chatPriceButtonLabel(run, locale, t)}
         </button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick={() => (localRun = { state: 'cancelled' })}>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={dismiss}>
           {base.cancel}
         </button>
       </div>

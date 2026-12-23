@@ -62,12 +62,24 @@ export type Settings = Record<ModelRole, string> & {
   /** Offer moru.gg's shared glossary the job's recurring terms and the readings set in review. */
   propose_terms: boolean;
   ui_locale: Locale;
+  /** The AI new translations use, when no model is named; `use_ai` changes it. */
+  ai: string;
+  preset: Preset;
+  /** How much reviewers read, when it is not the preset's own. */
+  review: ReviewDepth | null;
+  /** A finished translation goes into the game it came from. */
+  auto_apply: boolean;
+  theme: 'dark' | 'light' | 'system' | null;
+  /** The language packs are translated into; empty follows the window's. */
+  target: string;
+  /** Tell a person who looks elsewhere that a job is done or needs them. */
+  notify: boolean;
 };
 export type Account = { name: string };
 export type LauncherId = 'curseforge' | 'modrinth' | 'prism' | 'multimc';
-export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean };
+export type LauncherRoot = { launcher: LauncherId; path: string | null; custom: boolean; problem?: string | null };
 /** `name` is the launcher's own name for the pack, else its folder name. */
-export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string } & Omit<InstanceMetadata, 'name'>;
+export type LauncherInstance = { id: string; launcher: LauncherId; name: string; path: string; played_ms?: number | null } & Omit<InstanceMetadata, 'name'>;
 export type LauncherList = { roots: LauncherRoot[]; instances: LauncherInstance[] };
 export type InstanceMetadata = {name:string|null; version:string|null; minecraft_version:string|null; loader:string|null; icon:string|null;
   /** A Minecraft map, not a modpack. */
@@ -142,7 +154,6 @@ export type Job = {
   slow?: boolean;
   auto_publish: boolean;
   publication: Publication | null;
-  publication_pending: boolean;
   /** Its translation is in its instance: deleted only after undo. */
   applied: boolean;
   /** Terms offered to moru.gg's shared glossary; absent before the backend knew them. */
@@ -150,11 +161,57 @@ export type Job = {
   /** What it leaves out; null in jobs from before there was a choice. */
   scope?: Scope | null;
   left_out?: LeftOut;
-  /** How it goes on by itself; null unless a limit that lifts by itself paused it. */
-  auto_resume?: AutoResume | null;
+  now: JobNow;
+  /** Whether it goes on by itself after a limit. */
+  goes_on: boolean;
+  /** Who does what, `provider/model` each. */
+  crew: JobCrew;
+  /** What its own scan would have asked for, when that is more than the cap it holds to. */
+  over_usd: number | null;
+  quality: Quality | null;
+  /** What follows a finished translation; null before it is finished. */
+  after: After | null;
+  /** The published translation it took instead of making one. */
+  taken: { pack_id: string; url: string } | null;
+  /** It goes into its game by itself. */
+  apply: boolean;
   created_ms: number;
   updated_ms: number;
 };
+export type ReviewDepth = 'off' | 'flagged' | 'full';
+export type JobCrew = { translate: string; terms: string; review: string; merge: string; depth: ReviewDepth };
+/** Where a job stands. `sure`: the provider named the time. */
+export type JobNow =
+  | { state: 'queued' | 'running' | 'done' | 'stopped' }
+  | { state: 'waiting'; why: 'limit' | 'network' | 'retry'; at_ms: number; sure: boolean; error: string | null }
+  | { state: 'paused'; why: Pause['reason'] | null }
+  | { state: 'needs'; what: JobNeed; error: string | null };
+/** `unread`: rows the cap or a silent reviewer kept from being read. `kept_source`: rows left untranslated. */
+export type Quality = {
+  rows: number; read: number; unread: number; corrected: Partial<Record<FindingCategory, number>>; redone: number;
+  names: number; kept_source: number;
+};
+export type FindingCategory = 'format' | 'terminology' | 'style' | 'translation';
+export type FinishStep = 'files' | 'place' | 'share';
+export type StepView = {
+  state: 'off' | 'waiting' | 'doing' | 'done' | 'failed';
+  hold: 'game' | 'game_unsure' | 'folder' | 'network' | 'site' | 'name' | null;
+  at_ms: number | null; error: string | null;
+};
+export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean } | null };
+/** What a button that starts a run says about it. `cap_usd` holds for everything the job spends, `spent_usd` of it is
+ * spent. `asks_first`: more than a chat message may start unseen. */
+export type Quote = {
+  lines: number; pays: 'nothing' | 'plan' | 'money'; expected_usd: number | null; cap_usd: number | null;
+  spent_usd: number; unpriced: string | null; minutes: [number, number] | null; asks_first: boolean;
+};
+export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | null };
+/** The choices a run starts with and the price its button showed; one left out is the person's usual. */
+export type Order = {
+  preset?: Preset; review?: ReviewDepth; apply?: boolean; share?: boolean; slow?: boolean; scope?: Scope;
+  capUsd?: number | null; unpriced?: boolean;
+};
+export type SeenPrice = { capUsd: number | null; unpriced: boolean };
 /** `sent` terms moru.gg answered for, `accepted` of them it took, `waiting` still to go. */
 export type TermProposals = { sent: number; accepted: number; waiting: number };
 export type ProposalUpdate = { id: string; term_proposals: TermProposals | null };
@@ -170,20 +227,18 @@ export type Workspace = {
   web_origin: string | null;
   settings: Settings;
   account: Account | null;
+  /** Jobs go on with the window closed. */
+  runs_without_window: boolean;
 };
 export type LanguagePair = { source: string; target: string };
-/** What the start question of a new job will show it may cost: streamed, and slow (batch API) where the route has one. */
-export type StartEstimate = {
-  estimate_expected_usd?: number | null; estimate_conservative_usd?: number | null;
-  slow_expected_usd?: number | null; slow_conservative_usd?: number | null;
-  unpriced_api?: boolean; slow_unpriced_api?: boolean;
-};
 /** Where a kept line came from: a finished job, moru.gg, or an older version's folder. */
-export type PreviousPreview = StartEstimate & {
+export type PreviousPreview = {
   reused: number; translate: number;
   sources: { kind: 'job' | 'site' | 'folder'; version?: string | null; rows: number }[];
 };
-export type Scan = LanguagePair & StartEstimate & {
+export type Scan = LanguagePair & {
+  /** What translating it comes to with each preset; none without an AI. */
+  offers: JobOffer[];
   folder: string;
   files: number;
   entries: number;
@@ -297,11 +352,6 @@ export type RunResult = {
   job: Job;
   stats: Stats;
   unsupported_files: string[];
-  export: ExportResult | null;
-  export_error: string | null;
-  publication: Publication | null;
-  publication_error: string | null;
-  report_warning: string | null;
   hardcoded?: Hardcoded[];
 };
 /** A mod's display text compiled into its classes: the count and up to five short samples. */
@@ -328,24 +378,27 @@ export type TermMessage = {
   rows: number;
   ledger: number;
 };
-/** A run's pack is published; its mod packs may still be uploading (`publication.sharing`). */
-export type PublicationEvent = { event: 'publication'; publication: Publication };
 export type JobEvent =
   | { event: 'job'; job: Job; control_id: string }
   | Preparing
   | { event: 'plan'; total: number; settled: number }
   | { event: 'progress'; file: string; done: number; total: number }
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
-      stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules'; samples: {key: string; source: string}[] }
+      stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules' | 'brief' | 'terms' | 'review' | 'merge' | 'redo';
+      samples: {key: string; source: string}[] }
+  /** Rows, or scenes for the review. */
+  | { event: 'stage'; stage: 'brief' | 'terms' | 'translate' | 'review' | 'redo'; done: number; total: number }
+  | { event: 'corrected'; file: string; key: string; source: string; before: string | null; after: string;
+      category: FindingCategory; reason: string | null }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
       reason: 'validation' | 'quota' | 'credit' | 'account_refused' | 'budget' | 'transport' | 'output' | null; samples: {key: string; translated: string | null; errors: string[]}[] }
-  | { event: 'entry_done'; key: string; source: string; translated: string }
+  | { event: 'entry_done'; file: string; key: string; source: string; translated: string }
   | { event: 'entry_failed'; file: string; key: string; errors: string[] }
   | { event: 'usage'; usage: Usage }
   | { event: 'paused'; pause: Pause }
   | { event: 'term_message'; message: TermMessage }
   /** A model chain moved to its next model for the rest of the run. */
-  | { event: 'model_switched'; role: 'translate' | 'terms'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' }
+  | { event: 'model_switched'; role: 'translate' | 'terms' | 'review' | 'review_merge'; from: string; to: string; cause: 'quota' | 'auth' | 'model_gone' | 'capacity' }
   /** Slow mode's batches at the provider, and when the oldest went out (Unix ms). */
   | { event: 'remote_batches'; batches: number; since_ms: number | null }
   /** Whether calls wait for budget room: holds are out and the cap is near. */
@@ -371,8 +424,11 @@ export type ReviewRow = {
   status: EntryStatus;
   errors: string[];
   revision: number;
+  /** A person settled it. */
   reviewed: boolean;
   changed: boolean;
+  /** The job's reviewers changed it, and no person did since. */
+  corrected?: { before: string | null; category: FindingCategory; reason: string | null; model: string };
 };
 export type ReviewChange = {
   id: RowId;
@@ -390,24 +446,10 @@ export type ReviewPreview = {
   /** The glossary reading a term replacement applies. */
   term?: ReviewTerm;
 };
-export type ReviewBatch = { id: number; rows: number; undone: boolean };
+export type ReviewBatch = { id: number; rows: number; undone: boolean; by?: 'person' | 'ai' };
 export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
-/** What AI review found, a run's or all that was kept. `rows`: the rows a reviewer answered for, suggestion or not.
- * `switches`: the models the reviewer's chain, then the merge model's, moved to since the run before, oldest first. */
-export type AiReview = {model:string; merge_model:string|null; merge_error:string|null; rows:RowId[]; preview:ReviewPreview; findings:{id:RowId; category:'format'|'terminology'|'style'|'translation'; changed:boolean}[];
-  switches:{role:'review'|'review_merge'; from:string; to:string; cause:'quota'|'auth'|'model_gone'|'capacity'|'unconnected'}[]};
-/** A review queue under way, once it is approved: `control_id` is what `pause_job` (calls already out come back) and
- * `cancel_job` (they are dropped) take; `found` is a run that ended and was kept. */
-export type AiReviewEvent =
-  | { event: 'control'; control_id: string }
-  | { event: 'progress'; done: number; total: number; failed: number; usage: Usage }
-  | { event: 'found'; review: AiReview }
-  | { event: 'throttled'; until_ms: number | null; at_once: number };
-/** `left`: rows nothing was sent for. `stopped`: what ended the queue early; null when the person did, or nothing. */
-export type AiReviewEnd = { reviewed: number; failed: number; left: number; usage: Usage; stopped: Pause | null };
-
 /** What a file's text is for. */
 export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data' | 'world';
 /** What a job leaves out: mods by declared id, kinds of text, and scan paths, where one ending in `/` is everything
@@ -423,22 +465,18 @@ export type ScopeUnit = {
   existing: { from: 'shipped' | 'pack' | 'folder' | 'in_place'; name?: string; lines: number }[];
 };
 export type LeftOut = { files: number; lines: number };
-export type ScopePreview = StartEstimate & Pick<Scan, 'files' | 'entries' | 'existing' | 'pending'> & {
+export type ScopePreview = Pick<Scan, 'files' | 'entries' | 'existing' | 'pending' | 'offers'> & {
   scope: Scope; left_out: LeftOut; previous: PreviousPreview | null;
 };
 /** `pending`: lines a resumed run would send with this choice. */
 export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
-/** `at_ms`: when it goes on by itself (Unix ms); null while it is off or waits for the person. `probing`: the provider
- * named no time, so that is when it asks again. `needs_approval`: the run would go past what was approved, so the
- * person resumes it once. `error`: why the last try never reached the provider. */
-export type AutoResume = { on: boolean; at_ms: number | null; probing: boolean; needs_approval: boolean; error: string | null };
-/** A job going on by itself: its run from the start once a call got through, then how it ended; `waiting`: nothing
- * got through and the job waits as before. */
-export type AutoEvent =
-  | { event: 'run'; id: string; message: JobEvent | PublicationEvent }
+/** What the window hears about jobs, whoever started them. */
+export type JobsEvent =
+  | { event: 'run'; id: string; message: JobEvent }
   | { event: 'done'; id: string; result: RunResult }
-  | { event: 'failed'; id: string; error: string }
-  | { event: 'waiting'; job: Job };
+  | { event: 'failed'; job: Job; error: string }
+  | { event: 'job'; job: Job };
+export type Storage = { folder: string; bytes: number; cache_bytes: number };
 
 /** The recipe a translation follows, by the fast and the strong model of the person's AI: the fast one does it all and
  * reviewers read what checks flagged; the strong one settles names and reviews every line; or it does it all. */
@@ -493,7 +531,8 @@ type Commands = {
   choose_launcher_root: [{launcher: LauncherId; reset: boolean}, LauncherList];
   select_launcher_instance: [{id: string}, string];
   selected_instance: [Empty, InstanceMetadata | null];
-  scan_selected: [LanguagePair, Scan];
+  scan_selected: [LanguagePair, Scan, { done: number; total: number | null; found: Partial<Record<TextKind, number>> }];
+  cancel_scan: [Empty, null];
   picture_list: [Empty, {path:string; asset:string}[]];
   picture_open: [{path:string}, {id:string; width:number; height:number; png:string}];
   picture_analyze: [{id:string; model:string; source:string; target:string}, PictureRegion[]];
@@ -514,8 +553,26 @@ type Commands = {
   apply_model_preset: [{ preset: PresetChoice; roles: ModelRole[] | null }, { settings: Settings; kept: ModelRole[] }];
   save_model_preset: [{ name: string }, Settings];
   delete_model_preset: [{ name: string }, Settings];
-  start_job: [LanguagePair & { allowUpload: boolean; slow?: boolean; scope?: Scope }, RunResult, JobEvent | PublicationEvent];
-  resume_job: [JobArg & { allowUpload: boolean }, RunResult, JobEvent | PublicationEvent];
+  /** Starting is the approval: the run goes on by itself and speaks through `watch_jobs`. */
+  start_job: [LanguagePair & { order: Order }, Job];
+  resume_job: [JobArg & { order: Order }, Job];
+  /** Read a finished translation over again. */
+  review_job: [JobArg & { order: Order }, Job];
+  job_quote: [JobArg & { scope: Scope | null; review: boolean }, Quote];
+  /** `gameClosed`: the person's own word. */
+  take_step: [JobArg & { step: FinishStep; gameClosed: boolean }, Job];
+  relocate_job: [JobArg, Job | null];
+  /** Answers once another window watches instead. */
+  watch_jobs: [Empty, null, JobsEvent];
+  ai_connections: [Empty, AiConnection[]];
+  use_ai: [{ provider: string }, Settings];
+  play_options: [JobArg, 'start' | 'open' | null];
+  play: [JobArg, null];
+  shared_packs: [{ target: string }, null, { id: string; shared: ExistingTranslation | null }];
+  take_existing: [LanguagePair & { packId: string }, Job, { step: 'download' | 'applying' }];
+  storage: [Empty, Storage];
+  clear_cache: [Empty, Storage];
+  open_data_folder: [Empty, null];
   pause_job: [JobArg, null];
   cancel_job: [JobArg, null];
   /** `id` is the run's control id, like `pause_job`'s. */
@@ -523,18 +580,13 @@ type Commands = {
   review_rows: [JobArg & { filter: ReviewFilter }, ReviewRow[]];
   review_replace: [JobArg & { filter: ReviewFilter; find: string; replacement: string; rows: RowId[] | null }, ReviewPreview];
   review_edit: [JobArg & { edits: { id: RowId; text: string }[] }, ReviewPreview];
-  review_retranslate: [JobArg & { rows: RowId[] }, ReviewPreview, RetranslateEvent];
+  retranslate_quote: [JobArg & { rows: RowId[] }, Quote];
+  review_retranslate: [JobArg & { rows: RowId[]; price: SeenPrice }, ReviewPreview, RetranslateEvent];
   review_commit: [JobArg & { preview: ReviewPreview; rows: RowId[] }, ReviewBatch];
   review_batches: [JobArg, ReviewBatch[]];
   review_undo: [JobArg & { batch: number }, ReviewBatch];
   review_terms: [JobArg & {query:string}, ReviewTerm[]];
   review_term_replace: [JobArg & {term:ReviewTerm;find:string;rows:RowId[]|null}, ReviewPreview];
-  /** The whole queue under one approval. `rows: null`: every failed or warning row nobody has looked at. */
-  review_ai: [JobArg & { rows: RowId[] | null }, AiReviewEnd, AiReviewEvent];
-  /** What reviews found and kept, for the rows still as they were read. */
-  review_ai_saved: [JobArg, AiReview | null];
-  /** Drops the suggestions for `rows`, which still count as read; answers with the ones left. */
-  review_ai_dismiss: [JobArg & { rows: RowId[] }, AiReview | null];
   export_manifest: [JobArg, ExportResult | null];
   refresh_export: [JobArg, ExportResult | null];
   export_job: [JobArg & { options?: ExportOptions }, ExportResult | null];
@@ -562,7 +614,7 @@ type Commands = {
   existing_translation: [{ folder: string; target: string }, ExistingTranslation | null];
   open_existing: [{ packId: string; url: string }, null];
   /** Lines an earlier version's translation would keep for the checked pack; null when none. */
-  previous_translation: [{ folder: string; source: string; target: string }, PreviousPreview | null];
+  previous_translation: [{ folder: string; source: string; target: string }, ScopePreview | null];
   /** `state`: what the window shows of this conversation, sent to the model as data. */
   /** `turn`: this message's id, which `chat_cancel` stops. */
   chat: [{ text: string; id: string | null; state: unknown; turn: string }, { id: string; usage: (Omit<Usage, 'cost'> & { role: string; cost: number | null })[] }, ChatEvent];
@@ -576,12 +628,10 @@ type Commands = {
   scope_preview: [LanguagePair & { scope: Scope }, ScopePreview];
   /** The pack of a job that is not running, by mod and kind. */
   job_scope: [JobArg, JobScope];
-  /** For the job's next run: a finished job waits for it, paused. */
+  /** For the job's next run; a finished job stays finished, and rejects what needs a run of its own. */
   set_job_scope: [JobArg & { scope: Scope }, Job];
   /** `on: null` follows the settings. */
   set_auto_resume: [JobArg & { on: boolean | null }, Job];
-  /** Answers once another window watches instead. */
-  watch_auto_resume: [Empty, null, AutoEvent];
 };
 
 type Cmd = keyof Commands;

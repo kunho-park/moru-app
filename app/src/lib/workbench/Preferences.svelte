@@ -44,7 +44,7 @@
   let compactionDraft = $state('');
   let newSkipMod = $state('');
 
-  type GeneralPatch = Partial<Pick<Settings, 'ui_locale'>>;
+  type GeneralPatch = Partial<Pick<Settings, 'ui_locale' | 'auto_apply' | 'notify'>>;
   let pendingGeneral = $state.raw<GeneralPatch | null>(null);
   let tuningDraft = $state.raw<Tuning | null>(null);
   let tuning: Tuning = $derived(tuningDraft ?? { translation: settings.translation, compact_short_batches: settings.compact_short_batches });
@@ -260,12 +260,16 @@
           {#each themeChoices as choice (choice)}
             <button type="button" role="radio" aria-checked={theme.mode === choice}
               class={['chip-btn', { 'is-active': theme.mode === choice }]}
-              onclick={() => theme.set(choice)}>
+              onclick={() => { theme.set(choice); void wb.saveSettingsPatch({ theme: choice }); }}>
               {choice === 'dark' ? f.themeDark : choice === 'light' ? f.themeLight : f.themeSystem}
             </button>
           {/each}
         </div>
       </div>
+
+      {@render toggle('auto-apply', f.setAutoApply, pendingGeneral?.auto_apply ?? settings.auto_apply,
+        () => changeGeneral({ auto_apply: !settings.auto_apply }), null)}
+      {@render toggle('notify', f.setNotify, pendingGeneral?.notify ?? settings.notify, () => changeGeneral({ notify: !settings.notify }), null)}
     </section>
     {@render saveProblem()}
 
@@ -281,6 +285,8 @@
           <ProviderAccounts {wb} {plan} owner={signInOwner} active={provider.trim() === plan.provider} disabled={busy}
             onPick={() => usePlan(plan.provider)} onCodex={codexInstead} />
         {/each}
+        <ClaudeCodeAccount {wb} claude={plans.claude} owner={signInOwner} active={provider.trim() === plans.claude.provider}
+          disabled={busy} onPick={() => usePlan(plans.claude.provider)} />
       </div>
     </section>
 

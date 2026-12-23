@@ -26,7 +26,7 @@ const { WorkbenchState } = await import('./state.svelte');
 
 const settings: Settings = {
   lead_model: '', translate_model: 'ollama/translator', review_model: '', terms_model: '', summarize_model: '', review_merge_model: '',
-  model_efforts: {}, approved_chat_models: [], custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
+  model_efforts: {}, approved_chat_models: [], ai: '', preset: 'balanced', review: null, auto_apply: true, theme: null, target: '', notify: true, custom_server: '', compact_short_batches: true, translation: { ...translationDefaults }, auto_upload: true,
   report_errors: true, report_untranslatable: true, propose_terms: true, check_existing: true, share_mods: true, ui_locale: 'ko',
 };
 // Kept private when it finished: publishing it by hand is what makes its terms go.
@@ -35,7 +35,7 @@ const job: Job = {
   export_directory: null, export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator',
   reasoning_effort: null, max_concurrent: 15, state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
   api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null,
-  publication_pending: false, applied: false, term_proposals: null, created_ms: 1, updated_ms: 2,
+  now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false, applied: false, term_proposals: null, created_ms: 1, updated_ms: 2,
 };
 const receipt = { url: 'https://moru.gg/ko/pack/fixture-pack', pack_id: 'fixture-pack' } as Publication;
 const update: ProposalUpdate[] = [{ id: 'private', term_proposals: { sent: 2, accepted: 2, waiting: 0 } }];

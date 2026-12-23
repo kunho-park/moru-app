@@ -157,8 +157,10 @@ const done: DoneView = {
 const leftOver = {
   quality: { lines: 14431, reviewed: 14389, corrected: 312, terms: 428, left: 42 },
   left: [
-    { file: 'config/ftbquests/quests/chapters/bosses.snbt', lines: 28, reason: 'placeholder' },
-    { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', lines: 14, reason: 'length' },
+    { file: 'config/ftbquests/quests/chapters/bosses.snbt', lines: 28, reason: 'placeholder',
+      first: { file: 'config/ftbquests/quests/chapters/bosses.snbt', key: 'quest.4A.description.0', source_digest: 'a1' } },
+    { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', lines: 14, reason: 'length',
+      first: { file: 'mods/simplyblades.jar!/assets/simplyblades/lang/en_us.json', key: 'item.simplyblades.moon_edge.tooltip', source_digest: 'b2' } },
   ],
   retry: { cost: paid(0.001, 0.01), running: null, fixed: null, problem: null },
 };
@@ -175,6 +177,7 @@ function sample(step: Step, views: Views): Flow {
   const wait = async () => {};
   return {
     step, runsWithoutWindow: true, connect: connected, packs: library, check: null, start: null, work: null, done: null, past, ...views,
+    chatRun: () => null, deleteJob: wait,
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
     pickPack: wait, pickFolder: wait, pickMap: wait, drop: wait, findPacks: wait, setLauncherFolder: wait,
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,

@@ -26,7 +26,7 @@ const job: Job = {
   export_directory: null, export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator',
   reasoning_effort: null, max_concurrent: 15, state: 'completed', pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
   api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null,
-  publication_pending: false, applied: false, created_ms: 1, updated_ms: 2,
+  now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false, applied: false, created_ms: 1, updated_ms: 2,
 };
 const row = (n: number): ReviewRow => ({
   id: { file: 'mods/ad_astra.jar!/entries/the_moon.json', key: `pages[${n}].text`, source_digest: `d${n}` },

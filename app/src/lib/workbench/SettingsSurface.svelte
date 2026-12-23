@@ -4,10 +4,11 @@
   import DiscordAccount from './DiscordAccount.svelte';
   import { flowCopy } from './flowCopy';
   import GlossaryTerms from './GlossaryTerms.svelte';
-  import type { LauncherId, Settings } from './ipc';
+  import type { LauncherId, Settings, Storage } from './ipc';
   import { launcherName, launcherText } from './launcherCopy';
   import Participation from './Participation.svelte';
   import Preferences from './Preferences.svelte';
+  import { displayBytes } from './publication';
   import { settingsCopy } from './settingsCopy';
   import { jobName, type WorkbenchState } from './state.svelte';
   import type { ThemePreference } from './theme.svelte';
@@ -73,6 +74,21 @@
     translation: f.setNavTranslation,
     storage: f.setNavStorage,
   });
+
+  let kept = $state.raw<Storage | null>(null);
+  let clearing = $state(false);
+  async function readStorage() {
+    try { kept = await wb.client.call('storage', {}); }
+    catch (error) { wb.notify('error', error); }
+  }
+  // Counted when the page opens: jobs grow it meanwhile.
+  $effect(() => { if (tab === 'storage' && wb.connection === 'connected') untrack(() => void readStorage()); });
+  async function clearCache() {
+    clearing = true;
+    try { await wb.client.call('clear_cache', {}); await readStorage(); }
+    catch (error) { wb.notify('error', error); }
+    finally { clearing = false; }
+  }
 
   function launcherRoot(id: LauncherId) {
     return wb.launchers?.roots.find((root) => root.launcher === id) ?? { launcher: id, path: null, custom: false };
@@ -180,6 +196,30 @@
             {/each}
           </div>
         </section>
+
+        {#if kept}
+          <section class="plate plate-pad sub-section">
+            <h2 class="section-title">{f.setData}</h2>
+            <div class="kv-list">
+              <div class="kv-row launcher-row">
+                <div class="launcher-info">
+                  <strong>{displayBytes(kept.bytes, wb.locale)}</strong>
+                  <span class="fact-line mono">{kept.folder}</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-secondary" onclick={() => { wb.client.call('open_data_folder', {}).catch(error => wb.notify('error', error)); }}>
+                  <FolderOpen size={14} aria-hidden="true" />{f.setOpenData}
+                </button>
+              </div>
+              <div class="kv-row launcher-row">
+                <div class="launcher-info">
+                  <strong>{f.setCache}</strong>
+                  <span class="fact-line">{displayBytes(kept.cache_bytes, wb.locale)}</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-secondary" disabled={clearing || !kept.cache_bytes} onclick={clearCache}>{f.setClearCache}</button>
+              </div>
+            </div>
+          </section>
+        {/if}
 
         <section class="plate plate-pad sub-section">
           <h2 class="section-title">{wb.text.toolbox}</h2>

@@ -28,7 +28,7 @@ function job(id: string, state: Job['state']): Job {
     export_directory: null, export_automatic: false, source: 'en_us', target: 'ko_kr', model: 'ollama/translator',
     reasoning_effort: null, max_concurrent: 15, state, pause: null, usage: { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
     api_price_known: false, is_example: false, is_mock: false, auto_publish: false, publication: null,
-    publication_pending: false, applied: false, created_ms: 1, updated_ms: 2,
+    now: { state: 'done' }, goes_on: true, crew: { translate: 'ollama/test', terms: 'ollama/test', review: 'ollama/test', merge: 'ollama/test', depth: 'full' }, over_usd: null, quality: null, after: null, taken: null, apply: false, applied: false, created_ms: 1, updated_ms: 2,
   };
 }
 
@@ -109,12 +109,11 @@ test('declining the native question changes nothing and is not an error', async 
   expect(busy.notice).toEqual({ title: 'error', detail: 'Another native dialog is open.' });
 });
 
-test('a job that is translating, or retrying its failed rows, counts as running', () => {
+test('a job the app runs counts as running, whether or not its run is followed yet', () => {
   const { wb } = workbench(async ids => ({ deleted: ids, refused: [] }));
   const [a, b, c] = wb.jobs as [Job, Job, Job];
   wb.liveId = 'a';
-  wb.retries.set('b', { busy: true, started: 0, done: 0, total: null, controlId: null, cancelled: false, outcome: null, error: null, switched: null });
-  expect([wb.jobRunning(a), wb.jobRunning(b), wb.jobRunning(c)]).toEqual([true, true, false]);
+  expect([wb.jobRunning(a), wb.jobRunning({ ...b, now: { state: 'running' } }), wb.jobRunning(c)]).toEqual([true, true, false]);
 });
 
 test('a job whose mod packs are still uploading is left out of choosing until the share ends', () => {

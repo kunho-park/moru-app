@@ -2,6 +2,8 @@
   import { Check, ChevronRight, Clock3, Pause, Play, Square } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
   import { createSubscriber } from 'svelte/reactivity';
+  import { flowCopy, stageLabel } from './flowCopy';
+  import { partOf } from './flowProgress.svelte';
   import { laneCopy } from './laneCopy';
   import { settingsCopy } from './settingsCopy';
   import { type laneActivity, laneName, lanePage } from './laneFiles.svelte';
@@ -263,7 +265,7 @@
             {#if file && file.total > 0}<progress class="run-meter" max={file.total} value={file.done} aria-label={laneName(path, wb.locale)}></progress>{/if}
             {#each requests as row (row.task.request_id)}
               <button type="button" class="request-link" title={lanes.replies} onclick={() => showReply(row.task.request_id)}>
-                <span>{text[row.task.stage]} · {text.request} #{wb.number(row.task.request_id)}</span>
+                <span>{stageLabel(partOf(row.task.stage), flowCopy(wb.locale))} · {text.request} #{wb.number(row.task.request_id)}</span>
                 <span>{wb.text.elapsed} {wb.elapsed(Math.max(0, Math.floor((now - row.started) / 1000)))} <ChevronRight size={12} /></span>
               </button>
             {/each}

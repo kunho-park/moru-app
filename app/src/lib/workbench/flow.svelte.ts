@@ -1,0 +1,756 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import {
+  usualPreset, type ChatRun, type ChatRunOf, type CheckView, type ConnectView, type Cost, type DoneView, type Flow, type FollowUp,
+  type JobCard, type JobStatus, type NeedView, type Offer, type PackFacts, type PackRow, type PacksView, type Payer, type Problem,
+  type StageId, type StartView, type Step, type WorkView,
+} from './flow';
+import { JobProgress } from './flowProgress.svelte';
+import {
+  basename, errorText, signInCause, type AiConnection, type ExistingTranslation, type InstanceMetadata, type Job, type JobNeed,
+  type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type RowId, type Scan, type Scope,
+  type ScopePreview, type SpeechLevel, type StepView, type TermStyle, type TextKind,
+} from './ipc';
+import { isAccount, isLocalModel } from './providers';
+import { passingRows } from './publication';
+import { kindRows, leavesOut } from './scope';
+import type { WorkbenchState } from './state.svelte';
+
+const fixes: Record<JobNeed, NeedView['fix']> = {
+  approval: 'see_price', budget: 'see_price', credit: 'top_up', sign_in: 'sign_in', model: 'choose_ai', folder: 'find_folder',
+  version: 'other_pack', nothing: 'other_pack', batch: 'resume', disk: 'check_again', trouble: 'resume',
+};
+
+/** The app writes `code: words`; everything else is its raw text alone. */
+export function problemOf(error: unknown): Problem {
+  const detail = errorText(error);
+  const code = /^([a-z][a-z-]*[a-z]): /.exec(detail)?.[1];
+  return { code: code ?? 'failed', detail };
+}
+
+type Look = {
+  pack: PackFacts;
+  scan: Scan | null;
+  shared: ExistingTranslation | null;
+  previous: ScopePreview['previous'];
+  view: CheckView;
+};
+/** What a finished job's screen reads once it opens. */
+type Finished = {
+  play: 'start' | 'open' | null;
+  applied: DoneView['applied'];
+  left: ReviewRow[];
+  review: Quote | null;
+  retry: Quote | null;
+};
+
+/** The one-click flow on the app itself. Jobs run in the app; this only tells them what the person pressed and shows what
+ * they say. */
+export class LiveFlow implements Flow {
+  step = $state<Step>('packs');
+  #found = $state.raw<AiConnection[] | null>(null);
+  #signIn = $state.raw<ConnectView['signIn']>(null);
+  #trying = $state.raw<ConnectView['trying']>(null);
+  #attempt: { id: string; provider: string } | null = null;
+  #opening = $state<string | null>(null);
+  #problem = $state.raw<Problem | null>(null);
+  #shared = new SvelteMap<string, ExistingTranslation | null>();
+  #look = $state.raw<Look | null>(null);
+  #turn = 0;
+  #slow = $state(false);
+  #apply = $state(true);
+  #share = $state(true);
+  #counting = $state(false);
+  #beginning = $state(false);
+  #job = $state<string | null>(null);
+  #progress = new SvelteMap<string, JobProgress>();
+  #unseen = new SvelteSet<string>();
+  #stopping = $state.raw<{ id: string; how: 'pause' | 'cancel' } | null>(null);
+  #needs = new SvelteMap<string, Quote>();
+  #finished = new SvelteMap<string, Finished>();
+  #retrying = $state.raw<DoneView['retry']['running']>(null);
+  #retried = $state<number | null>(null);
+  #placedWhilePlaying = new SvelteSet<string>();
+
+  constructor(readonly wb: WorkbenchState) {
+    wb.listeners.add(event => this.#hear(event));
+    // A pack the chat opened and checked is the open pack here too.
+    wb.onChecked = scan => this.#checked(scan);
+    wb.onModels = () => { void this.#recount(); };
+  }
+
+  /** The window is connected: look at what is there. */
+  ready(): void {
+    this.#apply = this.wb.settings?.auto_apply ?? true;
+    this.#share = this.wb.settings?.auto_upload ?? true;
+    this.#slow = this.wb.settings?.translation.slow ?? false;
+    if (this.wb.setup) this.step = 'connect';
+    void this.findAi();
+    void this.#lookAtSite();
+  }
+
+  get runsWithoutWindow(): boolean { return this.wb.runsWithoutWindow; }
+
+  // --- the AI ---
+
+  get #using(): string | null {
+    const settings = this.wb.settings;
+    return settings?.translate_model.split('/', 1)[0] || settings?.ai || null;
+  }
+  get connect(): ConnectView {
+    return { found: this.#found, using: this.#using, signIn: this.#signIn, trying: this.#trying };
+  }
+  async findAi(): Promise<void> {
+    try { this.#found = await this.wb.client.call('ai_connections', {}); }
+    catch (error) { this.#found ??= []; this.#problem = problemOf(error); }
+  }
+  async useAi(provider: string): Promise<void> {
+    try {
+      this.wb.settings = await this.wb.client.call('use_ai', { provider });
+      this.wb.setup = false;
+      if (this.step === 'connect') this.step = this.#look?.scan ? 'start' : 'packs';
+      await this.#recount();
+    } catch (error) { this.#trying = { provider, problem: problemOf(error) }; }
+  }
+  async signIn(provider: string, how: 'browser' | 'code' = 'browser'): Promise<void> {
+    const attempt = this.#attempt = { id: crypto.randomUUID(), provider };
+    const mine = () => this.#attempt === attempt;
+    const { client } = this.wb;
+    this.#signIn = { provider, step: 'opening' };
+    try {
+      const attemptId = attempt.id;
+      if (provider === 'openai-codex') {
+        await client.call('codex_login', { attemptId, device: how === 'code' }, step => { if (mine()) this.#signIn = { provider, ...step }; });
+      } else if (provider === 'claude-code') {
+        await client.call('claude_login', { attemptId }, step => { if (mine()) this.#signIn = { provider, ...step }; });
+      } else await client.call('chatgpt_login', { attemptId, profile: null, newAccount: false });
+      if (!mine()) return;
+      this.#signIn = null;
+      await this.findAi();
+      await this.useAi(provider);
+    } catch (error) {
+      if (!mine()) return;
+      const cause = signInCause(error);
+      this.#signIn = cause === 'cancelled' ? { provider, step: 'cancelled' }
+        : { provider, step: 'failed', cause, detail: errorText(error) };
+    }
+  }
+  cancelSignIn(): void {
+    const attempt = this.#attempt;
+    this.#attempt = null;
+    this.#signIn = null;
+    if (!attempt) return;
+    const command = attempt.provider === 'openai-codex' ? 'codex_cancel' : attempt.provider === 'claude-code' ? 'claude_cancel' : 'chatgpt_cancel';
+    this.wb.client.call(command, { attemptId: attempt.id }).catch(() => {});
+  }
+  async saveKey(provider: string, key: string, url?: string): Promise<void> {
+    this.#trying = { provider, problem: null };
+    try {
+      if (url !== undefined) this.wb.settings = await this.wb.client.call('set_custom_server', { url, key: key || null });
+      else await this.wb.client.call('set_provider_key', { provider, key });
+      await this.findAi();
+      const row = this.#found?.find(row => row.provider === provider);
+      if (!row?.models) { this.#trying = { provider, problem: { code: 'ai-unknown', detail: row?.detail ?? '' } }; return; }
+      this.#trying = null;
+      await this.useAi(provider);
+    } catch (error) { this.#trying = { provider, problem: problemOf(error) }; }
+  }
+  later(): void {
+    this.wb.dismissSetup();
+    this.go('packs');
+  }
+
+  /** Who pays when `provider` answers. */
+  #payer(provider: string): Payer {
+    const row = this.#found?.find(row => row.provider === provider);
+    if (row?.kind === 'local' || isLocalModel(`${provider}/`)) return { kind: 'free', provider, account: null };
+    if (row?.kind === 'plan' || (!row && isAccount(`${provider}/`))) return { kind: 'plan', provider, account: row?.account ?? null };
+    return { kind: provider === 'claude-code' && row ? 'organization' : 'key', provider, account: row?.account ?? null };
+  }
+  #cost(quote: Quote | null, model: string): Cost {
+    const payer = this.#payer(model.split('/', 1)[0] ?? '');
+    const left = quote?.cap_usd == null ? null : quote.cap_usd - quote.spent_usd;
+    const expected = quote?.expected_usd ?? null;
+    return {
+      payer: quote?.pays === 'nothing' ? { ...payer, kind: 'free' } : payer,
+      usd: expected === null ? null : [expected * 0.8, Math.min(expected * 1.3, left ?? Infinity)],
+      capUsd: quote?.cap_usd ?? null, share: null, unpriced: quote?.unpriced ?? null,
+    };
+  }
+
+  // --- jobs ---
+
+  #packOf(job: Job): PackFacts {
+    const { instance } = job;
+    return {
+      name: job.display_name ?? instance?.name ?? basename(job.modpack), icon: instance?.icon ?? null, version: instance?.version ?? null,
+      minecraft: instance?.minecraft_version ?? null, loader: instance?.loader ?? null,
+      launcher: this.wb.launchers?.instances.find(pack => pack.path === job.modpack)?.launcher ?? null,
+      path: job.modpack, map: job.is_map ?? false,
+    };
+  }
+  #stages(job: Job): StageId[] {
+    const stages: StageId[] = ['brief', 'terms', 'translate'];
+    if (job.crew.depth !== 'off') stages.push('review', 'redo');
+    if (job.apply && !job.is_example) stages.push('place');
+    if (job.auto_publish && !job.is_example) stages.push('share');
+    return stages;
+  }
+  #status(job: Job): JobStatus {
+    if (job.now.state !== 'done') return job.now.state;
+    const { after } = job;
+    const busy = [after?.files, after?.place, after?.share].some(step => step?.state === 'doing' || (step?.state === 'waiting' && !step.hold));
+    return busy ? 'finishing' : 'done';
+  }
+  #card(job: Job): JobCard {
+    const heard = this.#progress.get(job.id);
+    const status = this.#status(job);
+    const { now, quality } = job;
+    const over = status === 'done';
+    const lines = heard?.counts.translate ?? (quality ? { done: quality.rows - quality.kept_source, total: quality.rows } : null);
+    // Putting it into the game and sharing are what is left at the end.
+    const progress = over ? 1 : status === 'finishing' ? Math.max(heard?.progress ?? 0, 0.97) : heard?.progress ?? null;
+    return {
+      id: job.id, pack: this.#packOf(job), target: job.target, status, progress, lines,
+      minutesLeft: status === 'running' ? heard?.minutesLeft ?? null : null,
+      resumesAt: now.state === 'waiting' ? now.at_ms : null, need: now.state === 'needs' ? now.what : null,
+      unseen: this.#unseen.has(job.id), applied: job.applied, shared: Boolean(job.publication), left: quality?.kept_source ?? 0,
+      changedAt: job.updated_ms,
+    };
+  }
+  #cards = $derived.by(() => this.wb.jobs.map(job => this.#card(job)));
+  get past(): JobCard[] { return this.#cards; }
+  #jobAt = $derived.by(() => this.wb.jobs.find(job => job.id === this.#job) ?? null);
+
+  #hear(event: JobsEvent): void {
+    if (event.event === 'job') {
+      const { job } = event;
+      if (this.#stopping?.id === job.id && job.now.state !== 'running') this.#stopping = null;
+      this.#follow(job);
+      return;
+    }
+    if (event.event === 'run') {
+      const { id, message } = event;
+      let heard = this.#progress.get(id);
+      if (!heard) this.#progress.set(id, heard = new JobProgress());
+      const job = message.event === 'job' ? message.job : this.wb.jobs.find(job => job.id === id);
+      if (job) heard.hear(message, this.#stages(job));
+      return;
+    }
+    const job = event.event === 'done' ? event.result.job : event.job;
+    this.#progress.get(job.id)?.end();
+    if (this.#stopping?.id === job.id) this.#stopping = null;
+    this.#follow(job);
+  }
+  /** What the open screen makes of a job that changed. */
+  #follow(job: Job): void {
+    const looked = this.#job === job.id && (this.step === 'work' || this.step === 'done');
+    if (job.now.state === 'done') {
+      if (looked) { this.step = 'done'; void this.#readFinished(job.id); }
+      else if (job.after?.files.state === 'done' && !this.#finished.has(job.id) && Date.now() - job.updated_ms < 60_000) this.#unseen.add(job.id);
+    } else if (looked) this.step = 'work';
+    if (job.now.state === 'needs') void this.#askPrice(job);
+  }
+  async #askPrice(job: Job): Promise<void> {
+    if (job.now.state !== 'needs' || fixes[job.now.what] !== 'see_price') return;
+    try { this.#needs.set(job.id, await this.wb.client.call('job_quote', { id: job.id, scope: null, review: false })); }
+    catch { this.#needs.delete(job.id); }
+  }
+
+  // --- what to translate ---
+
+  get packs(): PacksView {
+    const { launchers, launcherBusy } = this.wb;
+    const cards = this.#cards;
+    const target = this.wb.pair.target;
+    const rows = (launchers?.instances ?? []).map((pack): PackRow => {
+      const jobs = this.wb.jobs.filter(job => job.modpack === pack.path && job.target === target);
+      const finished = jobs.find(job => job.state === 'completed');
+      const shared = this.#shared.get(pack.id) ?? null;
+      const moved = finished?.instance?.version && pack.version && finished.instance.version !== pack.version;
+      return {
+        name: pack.name, icon: pack.icon, version: pack.version, minecraft: pack.minecraft_version, loader: pack.loader, launcher: pack.launcher,
+        path: pack.path, map: false, id: pack.id, playedAt: pack.played_ms ?? null,
+        state: finished ? moved ? 'updated' : 'translated' : shared?.exact ? 'shared' : 'new',
+        applied: jobs.some(job => job.applied), newLines: null, shared, job: cards.find(card => card.id === jobs[0]?.id) ?? null,
+      };
+    });
+    return {
+      loading: launcherBusy && !launchers,
+      pinned: cards.filter(card => card.unseen || !['done', 'stopped'].includes(card.status)),
+      packs: rows.toSorted((a, b) => (b.playedAt ?? 0) - (a.playedAt ?? 0)),
+      launchers: (launchers?.roots ?? []).map(root => ({
+        launcher: root.launcher, path: root.path, custom: root.custom, packs: rows.filter(row => row.launcher === root.launcher).length,
+        problem: root.problem ? problemOf(root.problem) : null,
+      })),
+      opening: this.#opening, problem: this.#problem,
+    };
+  }
+  async #lookAtSite(): Promise<void> {
+    await this.wb.client.call('shared_packs', { target: this.wb.pair.target }, ({ id, shared }) => this.#shared.set(id, shared)).catch(() => {});
+  }
+  async findPacks(): Promise<void> {
+    await this.wb.loadLaunchers();
+    await this.#lookAtSite();
+  }
+  setLauncherFolder(launcher: LauncherId, reset: boolean): Promise<void> { return this.wb.setLauncherRoot(launcher, reset); }
+  pickPack(id: string): Promise<void> {
+    return this.#pick(id, () => this.wb.client.call('select_launcher_instance', { id }));
+  }
+  pickFolder(): Promise<void> { return this.#pick('folder', () => this.wb.client.call('choose_folder', {})); }
+  pickMap(zip: boolean): Promise<void> { return this.#pick('map', () => this.wb.client.call('choose_map', { zip })); }
+  /** The page never learns where a dropped folder is: the person points at it once more. */
+  drop(): Promise<void> { return this.pickFolder(); }
+  async #pick(id: string, choose: () => Promise<string | null>): Promise<void> {
+    if (this.#opening) return;
+    this.#opening = id;
+    this.#problem = null;
+    try {
+      const folder = await choose();
+      if (!folder) return;
+      const instance = await this.wb.client.call('selected_instance', {});
+      this.wb.selected(folder, instance);
+      await this.#check(this.#factsOf(folder, instance));
+    } catch (error) { this.#problem = problemOf(error); }
+    finally { this.#opening = null; }
+  }
+  #factsOf(path: string, instance: InstanceMetadata | null): PackFacts {
+    return {
+      name: instance?.name ?? basename(path), icon: instance?.icon ?? null, version: instance?.version ?? null,
+      minecraft: instance?.minecraft_version ?? null, loader: instance?.loader ?? null,
+      launcher: this.wb.launchers?.instances.find(pack => pack.path === path)?.launcher ?? null, path, map: instance?.map ?? false,
+    };
+  }
+
+  // --- looking at it ---
+
+  get check(): CheckView | null { return this.#look?.view ?? null; }
+  #show(view: CheckView, over: Partial<Look> = {}): void {
+    if (this.#look) this.#look = { ...this.#look, ...over, view };
+  }
+  async #check(pack: PackFacts): Promise<void> {
+    const turn = ++this.#turn;
+    const stale = () => turn !== this.#turn;
+    const { client, pair } = this.wb;
+    this.#look = { pack, scan: null, shared: null, previous: null, view: { pack, state: 'checking', done: 0, total: null, found: {} } };
+    this.step = 'check';
+    const asks = this.wb.settings?.check_existing && this.wb.webOrigin && !this.wb.example && !pack.map;
+    const looking = asks ? client.call('existing_translation', { folder: pack.path, target: pair.target }).catch(() => null) : Promise.resolve(null);
+    try {
+      const scan = await client.call('scan_selected', pair, event => {
+        if (!stale() && this.#look?.view.state === 'checking') this.#show({ pack, state: 'checking', ...event });
+      });
+      const shared = await looking;
+      if (stale()) return;
+      this.wb.scan = scan;
+      const same = (job: Job) => job.modpack === pack.path && job.target === pair.target && job.state === 'completed' &&
+        (job.instance?.version ?? null) === pack.version;
+      const before = this.wb.jobs.find(same);
+      const look = { scan, shared };
+      const lines = scan.pending;
+      if (before && !pack.map) {
+        this.#show({ pack, state: 'nothing', why: 'translated', lines: scan.entries, files: scan.files, job: this.#card(before) }, look);
+      } else if (!lines) {
+        this.#show({ pack, state: 'nothing', why: scan.existing ? 'existing' : 'empty', lines: scan.existing, files: scan.files, job: null }, look);
+      } else if (shared?.exact) {
+        this.#shared.set(this.wb.launchers?.instances.find(found => found.path === pack.path)?.id ?? pack.path, shared);
+        this.#show({ pack, state: 'shared', shared, lines, taking: null, problem: null }, look);
+      }
+      else {
+        this.#look = { ...this.#look!, ...look };
+        this.step = 'start';
+      }
+      if (this.wb.settings?.translation.reuse_previous && !this.wb.example && !pack.map) void this.#keepEarlier(turn, pack.path);
+    } catch (error) {
+      if (!stale()) this.#show({ pack, state: 'failed', problem: problemOf(error) });
+    }
+  }
+  /** An older version's translation arrives after the first numbers: the start then says what it keeps. */
+  async #keepEarlier(turn: number, folder: string): Promise<void> {
+    const kept = await this.wb.client.call('previous_translation', { folder, ...this.wb.pair }).catch(() => null);
+    if (kept && turn === this.#turn) this.#count(kept);
+  }
+  #count({ previous, ...numbers }: ScopePreview): void {
+    const look = this.#look;
+    if (look?.scan) this.#look = { ...look, previous, scan: { ...look.scan, ...numbers } };
+  }
+  /** Another AI, or another way to use it, costs something else. */
+  async #recount(): Promise<void> {
+    const scope = this.#look?.scan?.scope;
+    if (this.#look?.scan) await this.setScope(scope ?? {});
+  }
+  #checked(scan: Scan): void {
+    const pack = this.#factsOf(scan.folder, this.wb.selectedInstance);
+    this.#turn++;
+    this.#look = { pack, scan, shared: null, previous: this.wb.previous?.preview ?? null, view: { pack, state: 'checking', done: 0, total: null, found: {} } };
+    if (this.step !== 'work' && this.step !== 'done') this.step = 'start';
+  }
+  cancelCheck(): void {
+    this.#turn++;
+    this.wb.client.call('cancel_scan', {}).catch(() => {});
+    this.#look = null;
+    this.step = 'packs';
+  }
+  async checkAgain(): Promise<void> { if (this.#look) await this.#check(this.#look.pack); }
+  translateAnyway(): void { if (this.#look?.scan) this.step = 'start'; }
+  async takeShared(): Promise<void> {
+    const look = this.#look;
+    if (look?.view.state !== 'shared') return;
+    const { view } = look;
+    const { shared } = view;
+    // A translation from before moru kept its lines can only be downloaded on its page.
+    if (!shared.lock) { await this.wb.client.call('open_existing', { packId: shared.pack_id, url: shared.url }).catch(error => this.#show({ ...view, problem: problemOf(error) })); return; }
+    this.#show({ ...view, taking: { bytes: 0, total: null }, problem: null });
+    try {
+      const job = await this.wb.client.call('take_existing', { packId: shared.pack_id, ...this.wb.pair }, ({ step }) => {
+        if (step === 'applying') this.#show({ ...view, taking: 'applying', problem: null });
+      });
+      this.wb.keep(job);
+      this.openJob(job.id);
+    } catch (error) { this.#show({ ...view, taking: null, problem: problemOf(error) }); }
+  }
+
+  // --- the start ---
+
+  #offers = $derived.by<Offer[] | null>(() => {
+    const scan = this.#look?.scan;
+    return scan ? scan.offers.map(({ preset, quote, slow, translate, terms, review, merge }) => ({
+      preset, minutes: quote.minutes, cost: this.#cost(quote, translate), models: { translate, terms, review, merge },
+      slow: slow && { minutes: slow.minutes, cost: this.#cost(slow, translate) },
+    })) : null;
+  });
+  #chosen = $derived.by<Preset>(() => {
+    const wanted = this.wb.settings?.preset ?? 'balanced';
+    return usualPreset(this.#offers?.map(offer => offer.preset) ?? [], wanted) ?? wanted;
+  });
+  get start(): StartView | null {
+    const look = this.#look;
+    const scan = look?.scan;
+    const settings = this.wb.settings;
+    if (!look || !scan || !settings) return null;
+    const scope = scan.scope ?? {};
+    const offer = this.#offers?.find(offer => offer.preset === this.#chosen);
+    const cost = this.#slow && offer?.slow ? offer.slow.cost : offer?.cost;
+    const kept = look.previous?.reused ?? 0;
+    const lines = scan.pending - kept;
+    const files = new Map<TextKind, number>();
+    for (const unit of scan.units ?? []) for (const file of unit.files) {
+      if (!leavesOut(scope, unit, file)) files.set(file.kind, (files.get(file.kind) ?? 0) + 1);
+    }
+    const first = this.#cards.find(card => card.status === 'running' || card.status === 'queued') ?? null;
+    return {
+      pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
+      kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
+      unreadable: scan.unsupported, map: scan.map ?? null, units: scan.units ?? [], scope,
+      leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
+      offers: this.#offers, chosen: this.#chosen, slow: this.#slow && Boolean(offer?.slow),
+      apply: look.pack.map || this.#apply, share: this.wb.example || !this.wb.webOrigin ? null : this.#share,
+      speech: settings.translation.speech_level, terms: settings.translation.term_style,
+      blocked: !this.#offers?.length ? 'no_ai' : !scan.pending ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
+        : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
+      behind: first, problem: this.#problem,
+    };
+  }
+  setLanguages(source: string, target: string): void {
+    this.wb.source = source;
+    this.wb.target = target;
+    void this.wb.saveSettingsPatch({ target });
+    this.#shared.clear();
+    void this.#lookAtSite();
+    if (this.#look) void this.checkAgain();
+  }
+  choose(preset: Preset): void { void this.wb.saveSettingsPatch({ preset }); }
+  setSlow(on: boolean): void { this.#slow = on; }
+  setApply(on: boolean): void { this.#apply = on; }
+  setShare(on: boolean): void { this.#share = on; }
+  async setScope(scope: Scope): Promise<void> {
+    const look = this.#look;
+    if (!look?.scan) return;
+    const turn = this.#turn;
+    this.#look = { ...look, scan: { ...look.scan, scope } };
+    this.#counting = true;
+    try {
+      const numbers = await this.wb.client.call('scope_preview', { ...this.wb.pair, scope });
+      if (turn === this.#turn) this.#count(numbers);
+    } catch (error) { this.#look = look; this.#problem = problemOf(error); }
+    finally { this.#counting = false; }
+  }
+  async setTone(speech: SpeechLevel, terms: TermStyle): Promise<void> {
+    const { settings } = this.wb;
+    if (settings) await this.wb.saveSettingsPatch({ translation: { ...settings.translation, speech_level: speech, term_style: terms } });
+  }
+  async begin(): Promise<void> {
+    const start = this.start;
+    const offer = start?.offers?.find(offer => offer.preset === start.chosen);
+    if (!start || !offer || start.blocked) return;
+    const { cost } = start.slow && offer.slow ? offer.slow : offer;
+    const order: Order = {
+      preset: start.chosen, apply: start.apply, slow: start.slow, scope: start.scope, capUsd: cost.capUsd, unpriced: cost.unpriced !== null,
+      ...(start.share === null ? {} : { share: start.share }),
+    };
+    this.#beginning = true;
+    this.#problem = null;
+    try {
+      this.openJob((await this.wb.runTranslation(null, order)).id);
+    } catch (error) { this.#problem = problemOf(error); }
+    finally { this.#beginning = false; }
+  }
+
+  // --- working ---
+
+  go(step: 'packs' | 'connect'): void {
+    this.#problem = null;
+    this.step = step;
+    if (step === 'connect') void this.findAi();
+  }
+  openJob(id: string): void {
+    const job = this.wb.jobs.find(job => job.id === id);
+    if (!job) return;
+    this.#job = id;
+    this.#problem = null;
+    this.#retried = null;
+    this.#unseen.delete(id);
+    this.wb.showJob(id);
+    this.step = job.now.state === 'done' ? 'done' : 'work';
+    if (this.step === 'done') void this.#readFinished(id);
+    else void this.#askPrice(job);
+  }
+  get work(): WorkView | null {
+    const job = this.#jobAt;
+    if (!job || job.now.state === 'done') return null;
+    const heard = this.#progress.get(job.id);
+    const { now } = job;
+    const quote = this.#needs.get(job.id) ?? null;
+    const running = now.state === 'running';
+    const model = job.crew.translate;
+    const busy = new Set([...(heard?.open.values() ?? [])].map(({ file }) => file));
+    return {
+      job: this.#card(job), starting: running && (heard?.starting ?? true), stopping: this.#stopping?.id === job.id ? this.#stopping.how : null,
+      stages: heard?.views(this.#stages(job)) ?? this.#stages(job).map(id => ({ id, state: 'todo' as const, done: 0, total: 0 })),
+      at: running ? heard?.at ?? null : null, crew: heard?.crew ?? { terms: 0, translate: 0, review: 0, redo: 0 },
+      atOnce: job.max_concurrent, slowed: heard?.slowed ?? null, linesPerMinute: running ? heard?.linesPerMinute ?? null : null,
+      files: [...busy].flatMap(path => { const file = heard?.files.get(path); return file ? [{ path, ...file }] : []; }),
+      live: heard?.live ?? [], fixes: heard?.fixes ?? 0,
+      cost: { ...this.#cost(null, model), capUsd: job.budget?.cap_usd ?? null, spentUsd: job.usage.cost + (running ? heard?.usd ?? 0 : 0) },
+      switched: heard?.switched ?? {},
+      waiting: now.state === 'waiting' ? { why: now.why, at: now.at_ms, sure: now.sure, problem: now.error ? problemOf(now.error) : null } : null,
+      pausedBy: now.state === 'paused' && now.why && now.why !== 'user' ? 'limit' : null, goesOn: job.goes_on,
+      need: now.state === 'needs' ? {
+        what: now.what, fix: fixes[now.what], cost: quote && this.#cost(quote, model), lines: quote?.lines ?? null,
+        problem: now.error ? problemOf(now.error) : null,
+      } : null,
+      others: (this.#found ?? []).filter(row => row.state === 'ready' && row.models && row.provider !== model.split('/', 1)[0]),
+      problem: this.#problem,
+    };
+  }
+  async #tell(job: Job, act: () => Promise<unknown>): Promise<void> {
+    this.#problem = null;
+    try { await act(); }
+    catch (error) {
+      if (this.#stopping?.id === job.id) this.#stopping = null;
+      this.#problem = problemOf(error);
+    }
+  }
+  async #stop(how: 'pause' | 'cancel'): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    this.#stopping = { id: job.id, how };
+    await this.#tell(job, () => this.wb.client.call(how === 'pause' ? 'pause_job' : 'cancel_job', { id: job.id }));
+  }
+  pause(): Promise<void> { return this.#stop('pause'); }
+  cancel(): Promise<void> { return this.#stop('cancel'); }
+  async #goOn(job: Job, order: Order): Promise<void> {
+    await this.#tell(job, async () => this.wb.keep(await this.wb.client.call('resume_job', { id: job.id, order })));
+  }
+  async resume(): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    const seen = this.#needs.get(job.id);
+    await this.#goOn(job, seen ? { capUsd: seen.cap_usd, unpriced: seen.unpriced !== null } : {});
+    // A price nobody showed yet: it shows now, on the button that goes on.
+    if (this.#problem?.code === 'price-unseen') {
+      try { this.#needs.set(job.id, await this.wb.client.call('job_quote', { id: job.id, scope: null, review: false })); }
+      catch { /* The refusal stays on the screen. */ }
+    }
+  }
+  async setGoesOn(on: boolean): Promise<void> { if (this.#job) await this.wb.setAutoResume(this.#job, on); }
+  async setAtOnce(requests: number): Promise<void> {
+    const run = this.wb.live;
+    if (run && this.wb.liveId === this.#job) await run.setCeiling(this.wb.client, requests);
+  }
+  async fix(): Promise<void> {
+    const job = this.#jobAt;
+    if (job?.now.state !== 'needs') return;
+    const provider = job.crew.translate.split('/', 1)[0] ?? '';
+    switch (fixes[job.now.what]) {
+      case 'sign_in': if (isAccount(`${provider}/`)) await this.signIn(provider); else this.go('connect'); break;
+      case 'top_up': await this.wb.openBilling(job.crew.translate); break;
+      case 'choose_ai': this.go('connect'); break;
+      case 'other_pack': this.go('packs'); break;
+      case 'find_folder':
+        await this.#tell(job, async () => { const found = await this.wb.client.call('relocate_job', { id: job.id }); if (found) this.wb.keep(found); });
+        break;
+      default: await this.resume();
+    }
+  }
+  /** The job keeps what it has; a new one of the pack takes its lines over from the memory. */
+  async resumeWith(provider: string): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    await this.useAi(provider);
+    const pack = this.wb.launchers?.instances.find(pack => pack.path === job.modpack);
+    if (pack) await this.pickPack(pack.id); else await this.pickFolder();
+  }
+
+  // --- done ---
+
+  async #readFinished(id: string): Promise<void> {
+    const { client } = this.wb;
+    const job = this.wb.jobs.find(job => job.id === id);
+    if (!job || job.now.state !== 'done') return;
+    const known = <T>(asked: Promise<T>) => asked.catch(() => null);
+    const [play, state] = await Promise.all([known(client.call('play_options', { id })), known(client.call('apply_state', { id }))]);
+    const left = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'failed' }))) ?? [];
+    const [review, retry] = await Promise.all([
+      this.#unreviewed(job) ? known(client.call('job_quote', { id, scope: null, review: true })) : null,
+      left.length && !job.taken ? known(client.call('retranslate_quote', { id, rows: left.map(row => row.id) })) : null,
+    ]);
+    const applied = state?.applied;
+    this.#finished.set(id, {
+      play, left, review, retry,
+      applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
+    });
+  }
+  #unreviewed(job: Job): boolean {
+    return !job.taken && !job.is_mock && (job.crew.depth !== 'full' || !job.quality || job.quality.unread > 0);
+  }
+  get done(): DoneView | null {
+    const job = this.#jobAt;
+    if (!job || job.now.state !== 'done') return null;
+    const { quality, after, publication } = job;
+    const read = this.#finished.get(job.id);
+    const follow = (step: StepView | undefined): FollowUp => ({
+      state: step?.state ?? 'off', hold: step?.hold ?? null, at: step?.at_ms ?? null, problem: step?.error ? problemOf(step.error) : null,
+    });
+    const files = new Map<string, { lines: number; reason: string; first: RowId }>();
+    for (const row of read?.left ?? []) {
+      const file = files.get(row.id.file);
+      files.set(row.id.file, file ? { ...file, lines: file.lines + 1 } : { lines: 1, reason: row.errors[0] ?? '', first: row.id });
+    }
+    const corrected = Object.values(quality?.corrected ?? {}).reduce((sum, rows) => sum + (rows ?? 0), 0);
+    return {
+      job: this.#card(job), place: follow(after?.place),
+      share: { ...follow(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
+      applied: read?.applied ?? null, restart: this.#placedWhilePlaying.has(job.id), copy: after?.copy ?? null,
+      quality: quality && {
+        lines: quality.rows, reviewed: quality.read, corrected, terms: quality.names || null, left: quality.kept_source,
+      },
+      left: [...files].map(([file, { lines, reason, first }]) => ({ file, lines, reason, first })),
+      unreviewed: this.#unreviewed(job), reviewCost: read?.review ? this.#cost(read.review, job.crew.review) : null,
+      retry: {
+        cost: read?.retry ? this.#cost(read.retry, job.crew.review) : null, running: this.#retrying, fixed: this.#retried, problem: null,
+      },
+      play: read?.play ?? null, spentUsd: job.usage.cost, payer: this.#payer(job.crew.translate.split('/', 1)[0] ?? ''), problem: this.#problem,
+    };
+  }
+  async #take(step: 'place' | 'share', gameClosed = false): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    await this.#tell(job, async () => this.wb.keep(await this.wb.client.call('take_step', { id: job.id, step, gameClosed })));
+    await this.#readFinished(job.id);
+  }
+  place(gameClosed = false): Promise<void> { return this.#take('place', gameClosed); }
+  share(): Promise<void> { return this.#take('share'); }
+  async takeOut(gameClosed = false): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    await this.#tell(job, async () => {
+      const { status } = await this.wb.client.call('undo_apply', { id: job.id, gameClosed });
+      if (status === 'undone') return;
+      throw new Error(status === 'running' ? 'game-running: ' : 'game-unsure: ');
+    });
+    await this.#readFinished(job.id);
+  }
+  async name(name: string): Promise<void> {
+    const job = this.#jobAt;
+    if (job) await this.#tell(job, async () => this.wb.keep(await this.wb.client.call('rename_job', { id: job.id, name })));
+  }
+  async play(): Promise<void> {
+    const job = this.#jobAt;
+    if (job) await this.#tell(job, () => this.wb.client.call('play', { id: job.id }));
+  }
+  async openSite(): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    await this.#tell(job, () => job.taken ? this.wb.client.call('open_existing', { packId: job.taken.pack_id, url: job.taken.url })
+      : this.wb.client.call('open_pack', { id: job.id }));
+  }
+  async openFolder(): Promise<void> { if (this.#job) await this.wb.openExportFolder(this.#job); }
+  async saveZip(): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    if (job.is_map) await this.wb.saveMap(job.id, true);
+    else await this.wb.exportFiles(job.id, { bilingual: false, per_mod: false });
+  }
+  async retryLeft(): Promise<void> {
+    const job = this.#jobAt;
+    const read = job && this.#finished.get(job.id);
+    if (!job || !read?.left.length || !read.retry || this.#retrying) return;
+    const { client } = this.wb;
+    const { id } = job;
+    const { retry } = read;
+    this.#retrying = { done: 0, total: null };
+    this.#retried = null;
+    await this.#tell(job, async () => {
+      const price = { capUsd: retry.cap_usd, unpriced: retry.unpriced !== null };
+      this.#retried = await this.wb.serial(id, async () => {
+        const preview = await client.call('review_retranslate', { id, rows: read.left.map(row => row.id), price }, event => {
+          if (event.event === 'progress') this.#retrying = { done: event.done, total: event.total };
+        });
+        const rows = passingRows(preview);
+        return rows.length ? (await client.call('review_commit', { id, preview, rows })).rows : 0;
+      });
+      if (!this.#retried) return;
+      // What it fixed goes wherever the translation went before.
+      if (job.applied || job.after?.copy) await this.place();
+      if (job.publication) await this.share();
+    });
+    this.#retrying = null;
+    await this.#readFinished(id);
+  }
+  async reviewAll(): Promise<void> {
+    const job = this.#jobAt;
+    const quote = job && this.#finished.get(job.id)?.review;
+    const { settings } = this.wb;
+    if (!job || !quote || !settings) return;
+    const order: Order = {
+      capUsd: quote.cap_usd, unpriced: quote.unpriced !== null, apply: settings.auto_apply, share: settings.auto_upload,
+    };
+    await this.#tell(job, async () => {
+      this.wb.keep(await this.wb.client.call('review_job', { id: job.id, order }));
+      this.step = 'work';
+    });
+  }
+  async deleteJob(id: string): Promise<void> {
+    if (!await this.wb.deleteJobs([id])) return;
+    this.#finished.delete(id);
+    this.#progress.delete(id);
+    if (this.#job === id) { this.#job = null; this.step = 'packs'; }
+  }
+
+  // --- telling it in words ---
+
+  chatRun(of: ChatRunOf): ChatRun | null {
+    if ('refused' in of) return { state: 'refused', why: 'one_per_message', job: this.#cards.find(card => card.id === of.refused) ?? null };
+    if ('job' in of) {
+      const job = this.#cards.find(card => card.id === of.job);
+      return job ? { state: ['done', 'stopped'].includes(job.status) ? 'ended' : 'running', job } : { state: 'cancelled' };
+    }
+    const scan = this.wb.scan;
+    const offer = scan?.offers.find(offer => offer.preset === this.#chosen) ?? scan?.offers[0];
+    if (!scan || !offer || !this.wb.folder) return null;
+    return {
+      state: 'price', pack: this.#factsOf(this.wb.folder, this.wb.selectedInstance), lines: offer.quote.lines, preset: offer.preset,
+      minutes: offer.quote.minutes, cost: this.#cost(offer.quote, offer.translate),
+    };
+  }
+}

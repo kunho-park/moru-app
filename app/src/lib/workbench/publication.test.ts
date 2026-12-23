@@ -1,31 +1,10 @@
 import { expect, test } from 'bun:test';
 import type { ExportResult, Locale, ReviewRow, Stats } from './ipc';
-import { artifactAmount, artifactFacts, currentCounts, deliveryProblem, exclusionNote, modShareNote, passingRows, publicationCopy, publicationStage, publishRefusal, receiptTitle, retriedStats, siteHost, updateOffer, withheldNote } from './publication';
+import { artifactAmount, artifactFacts, currentCounts, deliveryProblem, exclusionNote, modShareNote, passingRows, publicationCopy, publishRefusal, receiptTitle, siteHost, updateOffer, withheldNote } from './publication';
 
 const site = 'https://moru.gg';
-const example = {
-  state: 'completed', is_example: false, is_mock: false, publication: null, publication_pending: false,
-} satisfies Parameters<typeof publicationStage>[0];
 const receipt = { pack_id: 'pack-example', url: `${site}/ko/pack/pack-example` };
 const locales: Locale[] = ['ko', 'en', 'ja', 'zh-CN'];
-
-test('only completed real translation jobs can offer sharing', () => {
-  expect(publicationStage(example, site, false)).toBe('ready');
-  expect(publicationStage(example, 'http://127.0.0.1:4194', false)).toBe('ready');
-  expect(publicationStage(example, null, false)).toBe('unavailable');
-  for (const job of [
-    { ...example, state: 'running' as const },
-    { ...example, is_example: true },
-    { ...example, is_mock: true },
-    { ...example, is_map: true },
-  ]) expect(publicationStage(job, site, false)).toBe('ineligible');
-});
-
-test('a known failure is retryable but an unconfirmed registration is not a receipt', () => {
-  expect(publicationStage(example, site, true)).toBe('failed');
-  expect(publicationStage({ ...example, publication_pending: true }, site, true)).toBe('unconfirmed');
-  expect(publicationStage({ ...example, publication_pending: true, publication: receipt }, site, true)).toBe('published');
-});
 
 test('reviewed changes after publishing are offered to the same post only to the same kind of uploader', () => {
   const anonymous = { ...receipt, review_revision: 2, anonymous: true };
@@ -37,10 +16,6 @@ test('reviewed changes after publishing are offered to the same post only to the
   expect(updateOffer({ ...account, changed: true }, false)).toBe('accountPost');
   expect(updateOffer(null, true)).toBeNull();
 
-  const changed = { ...example, publication: { ...anonymous, changed: true } };
-  expect(publicationStage(changed, site, false)).toBe('changed');
-  expect(publicationStage(changed, null, false)).toBe('published');
-  expect(publicationStage({ ...example, publication: anonymous }, site, false)).toBe('published');
   for (const locale of locales) {
     const text = publicationCopy(locale);
     expect(publishRefusal(locale, 'could not register the pack: HTTP 403')).toBe(text.notOwner);
@@ -129,24 +104,6 @@ test('an export or an apply that fails as a whole says why and what to do', () =
       expect(deliveryProblem(locale, raw)).toBeNull();
     }
   }
-});
-
-test('a retry saves only passing answers and counts what left the failed state as translated', () => {
-  const id = (key: string) => ({ file: 'assets/a/lang/en_us.json', key, source_digest: key });
-  const change = (key: string, blocking: boolean) => ({
-    id: id(key), before: null, after: '번역', revision: 0, baseline: null,
-    issues: [{ code: 'length', message: 'Translation is much longer than source (ratio: 4.0x)', blocking }],
-  });
-  const preview = { job: null, changes: [change('warned', false), change('broken', true)], failures: [{ id: id('lost'), errors: ['timed out'] }] };
-  expect(passingRows(preview)).toEqual([id('warned')]);
-
-  const stats: Stats = {
-    total_files: 1, total_entries: 10, translated_entries: 5, failed_entries: 4, tm_hits: 1, skipped_entries: 0,
-    pending_entries: 0, usage: { calls: 3, input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0 },
-    duration_seconds: 9, coverage_percent: 60, quality_score: 0.6,
-  };
-  expect(retriedStats(stats, 1)).toEqual({ ...stats, failed_entries: 1, translated_entries: 8 });
-  expect(retriedStats(stats, 4)).toEqual(stats);
 });
 
 test('exported files are labelled by kind: archives are required, the lock is a record', () => {

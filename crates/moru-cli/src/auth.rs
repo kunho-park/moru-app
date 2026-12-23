@@ -9,13 +9,15 @@ use clap::Subcommand;
 use moru_llm::auth::{
     AuthPrompt, AuthStore, LoginOptions, LoginSupport, NEVER_EXPIRES, ProviderStatus, SourceStatus,
 };
+use moru_llm::claude_code::{self, Account, ClaudeCode, Pays, Pick, Status};
 use tokio::sync::mpsc;
 
 #[derive(Subcommand)]
 pub enum AuthCommand {
-    /// Sign in: a browser or device-code login for subscriptions (anthropic
-    /// = Claude Pro/Max, openai-codex = ChatGPT, xai-oauth, …), or an API key
-    /// read from stdin for everything else.
+    /// Sign in: a browser or device-code login for subscriptions
+    /// (openai-codex = ChatGPT, xai-oauth, …), the installed Claude Code's
+    /// own login (claude-code), or an API key read from stdin for everything
+    /// else.
     Login {
         provider: String,
         /// Store an API key (read from stdin) even if the provider has a
@@ -38,22 +40,85 @@ pub enum AuthCommand {
 pub fn run(command: AuthCommand) -> Result<ExitCode, String> {
     let store = AuthStore::open().map_err(|error| error.to_string())?;
     match command {
+        AuthCommand::Login { provider, .. } if provider == claude_code::PROVIDER => {
+            let code = installed(&store);
+            eprintln!("Claude Code opens the browser to sign in.");
+            let status = runtime()?.block_on(code.login());
+            status.account.as_ref().map_err(ToString::to_string)?;
+            println!("{}", describe_claude_code(&status));
+            Ok(ExitCode::SUCCESS)
+        }
         AuthCommand::Login {
             provider,
             api_key,
             device,
             no_browser,
         } => login(&store, &provider, api_key, device, no_browser),
+        AuthCommand::Logout { provider } if provider == claude_code::PROVIDER => {
+            println!("Claude Code keeps its own login: `claude auth logout` ends it everywhere.");
+            Ok(ExitCode::SUCCESS)
+        }
         AuthCommand::Logout { provider } => logout(&store, &provider),
         AuthCommand::Status { provider } => {
+            let claude = provider
+                .as_deref()
+                .is_none_or(|provider| provider == claude_code::PROVIDER)
+                .then(|| describe_claude_code(&installed(&store).status_blocking()));
             let statuses = match provider {
+                Some(provider) if provider == claude_code::PROVIDER => Vec::new(),
                 Some(provider) => vec![store.status(&provider)],
                 None => store.statuses(),
             };
             print!("{}", render_status(&statuses, now_ms()));
+            if let Some(claude) = claude {
+                println!("{}  {claude}", claude_code::PROVIDER);
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn installed(store: &AuthStore) -> ClaudeCode {
+    ClaudeCode::new(
+        store.data_dir().join(claude_code::PROVIDER),
+        Pick::Installed,
+    )
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("starting the async runtime: {error}"))
+}
+
+/// Whose money or whose plan Claude Code's answers use.
+pub(crate) fn who_pays(account: &Account) -> String {
+    let who = account.email.as_deref().unwrap_or("this sign-in");
+    match account.pays {
+        Pays::Plan => format!(
+            "Claude Code: the {} plan of {who}",
+            account.plan.as_deref().unwrap_or("Claude")
+        ),
+        Pays::Usage => format!(
+            "Claude Code: every answer costs money, billed to {}",
+            account.organization.as_deref().unwrap_or(who)
+        ),
+    }
+}
+
+fn describe_claude_code(status: &Status) -> String {
+    let mut line = match &status.account {
+        Ok(account) => who_pays(account),
+        Err(trouble) => trouble.to_string(),
+    };
+    if let Some(version) = status.version.filter(|_| status.account.is_ok()) {
+        let _ = write!(line, " ({version})");
+    }
+    if !status.ignored.is_empty() {
+        let _ = write!(line, "; not used: {}", status.ignored.join(", "));
+    }
+    line
 }
 
 fn login(
@@ -119,11 +184,7 @@ fn login(
         prefer_device: device,
         ..LoginOptions::default()
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("starting the async runtime: {error}"))?;
-    let summary = runtime
+    let summary = runtime()?
         .block_on(store.login(provider, options))
         .map_err(|error| error.to_string())?;
     let who = summary
@@ -159,7 +220,13 @@ fn store_api_key(store: &AuthStore, provider: &str) -> Result<ExitCode, String> 
 }
 
 fn logout(store: &AuthStore, provider: &str) -> Result<ExitCode, String> {
-    let login = store.logout(provider).map_err(|error| error.to_string())?;
+    let login = store
+        .login_meta(provider)
+        .map_err(|error| error.to_string())?
+        .is_some();
+    let ended = runtime()?
+        .block_on(store.sign_out(provider))
+        .map_err(|error| error.to_string())?;
     let key = store
         .remove_api_key(provider)
         .map_err(|error| error.to_string())?;
@@ -168,6 +235,11 @@ fn logout(store: &AuthStore, provider: &str) -> Result<ExitCode, String> {
         (true, false) => println!("Removed the {provider} login."),
         (false, true) => println!("Removed the {provider} API key."),
         (false, false) => println!("moru had no login or API key for {provider}."),
+    }
+    if !ended {
+        println!(
+            "{provider} did not confirm the sign-out: end the session in that account's own settings."
+        );
     }
     if let Some(SourceStatus::CliLogin { cli, path, .. }) = store.status(provider).active() {
         println!(
@@ -348,9 +420,9 @@ mod tests {
         let now = 1_800_000_000_000;
         store
             .store_login(
-                "anthropic",
+                "xai-oauth",
                 &OAuthCredentials {
-                    access: "sk-ant-oat01-x".into(),
+                    access: "x".into(),
                     refresh: "r".into(),
                     expires_ms: now + 2 * 3_600_000 + 5 * 60_000,
                     email: Some("player@example.com".into()),
@@ -368,9 +440,10 @@ mod tests {
                 .to_owned()
         };
         assert!(
-            line("anthropic").ends_with("moru login (player@example.com, expires in 2h 5m)"),
+            line("xai-oauth").ends_with("moru login (player@example.com, expires in 2h 5m)"),
             "{rendered}"
         );
+        assert!(line("anthropic").contains("no key: `moru auth login anthropic` stores one"));
         let codex_line = line("openai-codex");
         assert!(
             codex_line.contains("Codex CLI login (player@example.com, expires in"),

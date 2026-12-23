@@ -30,5 +30,6 @@ pub(crate) fn moved_on(
     }
     let modified = |path: &Path| fs::metadata(path).and_then(|info| info.modified()).ok();
     let reviewed = Review::new(job).revision().map_err(detail)?;
-    Ok(reviewed != revision.unwrap_or(0) || modified(&job.dir.join(RESULT_FILE)) > modified(written))
+    Ok(reviewed != revision.unwrap_or(0)
+        || modified(&job.dir.join(RESULT_FILE)) > modified(written))
 }

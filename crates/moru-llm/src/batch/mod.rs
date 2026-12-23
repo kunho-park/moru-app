@@ -412,9 +412,7 @@ impl BatchClient {
     /// bills a subscription, which has no batch endpoint.
     pub fn for_client(client: &Client) -> Option<BatchClient> {
         let route = Route::of(client.model())?;
-        let key = client
-            .fixed_key()
-            .filter(|key| !key.is_empty() && !crate::auth::claude::is_oauth_token(key))?;
+        let key = client.fixed_key().filter(|key| !key.is_empty())?;
         let mut priced = client.model().clone();
         priced.cost = batch_cost(client.model());
         Some(BatchClient {

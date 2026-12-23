@@ -6,7 +6,8 @@ mod presets;
 mod recommend;
 mod roles;
 
-pub use connections::ModelPair;
+pub use connections::{AiConnection, AiKind, AiState, ModelPair};
+pub(crate) use connections::{Kept, in_use};
 pub use presets::{PresetChoice, PresetResult, SavedPreset};
 pub(crate) use presets::{check_saved as check_saved_presets, is_fast};
 pub use roles::{Connections, Role};
@@ -18,6 +19,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use moru_agent::ModelClient;
 use moru_agent::model::EventBoxStream;
+use moru_llm::auth::is_claude_token;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use moru_llm::catalog::{InputKind, Thinking};
 use moru_llm::{AssistantMessage, Block, Client, Effort, Event, Model, Protocol, Request, catalog};
@@ -29,8 +31,10 @@ use url::Url;
 use crate::chatgpt::ChatGptClient;
 use crate::codex::CodexClient;
 use crate::signin::Problem;
-use crate::{Environment, Settings, Workbench, blocking, detail, keychain_entry, lock};
-use plan::{CODEX_PROVIDER, PlanModel, is_plan, is_plan_provider};
+use crate::{
+    Environment, Settings, Workbench, blocking, claude_code, detail, keychain_entry, lock,
+};
+use plan::{CODEX_PROVIDER, PlanModel, is_plan_provider};
 use recommend::Use;
 
 // Catalog entries also include subscription and first-party CLI routes. An
@@ -111,8 +115,12 @@ impl Workbench {
             if !valid_model_id(slug) || out.iter().any(|item: &CatalogEntry| item.id == *id) {
                 continue;
             }
+            let claude;
             let facts = if is_public_provider(provider) {
                 catalog().model(provider, slug).filter(|m| public_route(m))
+            } else if provider == claude_code::PROVIDER {
+                claude = self.0.claude.model(slug);
+                claude.as_ref()
             } else {
                 None
             };
@@ -157,6 +165,25 @@ impl Workbench {
                 {
                     row.context_tokens = model.context_window;
                     row.efforts = model.efforts.clone();
+                    row.recommended = recommended.uses(&model.id);
+                }
+            }
+            return Ok(result);
+        }
+        if provider == claude_code::PROVIDER {
+            let models = self.0.claude.models();
+            let recommended =
+                recommend::among(&provider, models.iter().map(|model| model.id.as_str()));
+            for model in &models {
+                let row = push_catalog(
+                    &mut result,
+                    &provider,
+                    &model.id,
+                    &model.name,
+                    &query,
+                    Some(model),
+                );
+                if let Some(row) = row {
                     row.recommended = recommended.uses(&model.id);
                 }
             }
@@ -219,7 +246,7 @@ impl Workbench {
         let local = local::LocalEfforts::default();
         for (id, &level) in changed {
             let mut model = self.resolve_model(id)?;
-            if is_plan(&model) {
+            if is_plan_provider(&model.provider) {
                 if !accounts.iter().any(|(plan, _)| *plan == model.provider) {
                     let listed = self.plan_models(&model.provider).await?;
                     accounts.push((model.provider.clone(), listed));
@@ -288,6 +315,12 @@ impl Workbench {
             return Err("This provider does not accept a public API key here.".into());
         }
         let key = key.trim();
+        if is_claude_token(key) {
+            return Err(
+                "claude-token: Claude 로그인 토큰이에요. API 키가 아니라 Claude Code로 연결해요."
+                    .into(),
+            );
+        }
         if !key.is_empty() && !valid_key(key) {
             return Err("Enter a provider API key, not a subscription or CLI credential.".into());
         }
@@ -359,6 +392,13 @@ impl Workbench {
                 "",
             ));
         }
+        if provider == claude_code::PROVIDER {
+            return self
+                .0
+                .claude
+                .model(name)
+                .ok_or_else(|| "Claude Code에서 쓸 모델을 다시 선택해요.".into());
+        }
         if provider == "dashscope" && QWEN.contains(&name) {
             return Ok(Model::unlisted(
                 provider,
@@ -412,10 +452,8 @@ impl Workbench {
             return Err("Choose lm-studio/<model> for portable picture analysis.".into());
         }
         let mut model = self.resolve_model(id)?;
-        if is_plan(&model) {
-            return Err(
-                "ChatGPT 요금제 연결은 텍스트만 지원해요. 이미지용 모델을 선택해요.".into(),
-            );
+        if reads_only_text(&model) {
+            return Err("요금제 연결은 텍스트만 지원해요. 이미지용 모델을 선택해요.".into());
         }
         if is_local_provider(&model.provider) {
             // An unlisted loopback model has no capability metadata. Here the
@@ -453,6 +491,16 @@ impl Workbench {
             return Ok(ApprovedClient::Codex(
                 self.0.codex.connect(model, effort).await?,
             ));
+        }
+        if model.provider == claude_code::PROVIDER {
+            if let Some(level) = effort
+                && !model.configurable_efforts().any(|e| e == level)
+            {
+                return Err(unsupported_effort(&model, level));
+            }
+            return Ok(ApprovedClient::ClaudeCode(Box::new(
+                self.0.claude.connect(model, effort).await?,
+            )));
         }
         if let Some(level) = effort {
             self.check_http_effort(&mut model, level, &local::LocalEfforts::default())
@@ -655,7 +703,7 @@ pub(crate) fn is_public_provider(provider: &str) -> bool {
 pub(crate) fn valid_key(key: &str) -> bool {
     (8..=4096).contains(&key.len())
         && key.bytes().all(|byte| byte.is_ascii_graphic())
-        && !moru_llm::auth::claude::is_oauth_token(key)
+        && !is_claude_token(key)
         && !key.starts_with("ya29.")
         && !key.starts_with("eyJ")
 }
@@ -673,16 +721,23 @@ pub(crate) enum ApprovedClient {
     },
     ChatGpt(ChatGptClient),
     Codex(CodexClient),
+    /// The person's Claude Code, on whichever account it is signed in to.
+    ClaudeCode(Box<Client>),
 }
 
 impl ApprovedClient {
     pub(crate) fn facts(&self) -> &Model {
         match self {
-            Self::Http { client, .. } => client.model(),
+            Self::Http { client, .. } | Self::ClaudeCode(client) => client.model(),
             Self::ChatGpt(client) => client.model(),
             Self::Codex(client) => client.model(),
         }
     }
+}
+
+/// An account's models read no pictures here.
+pub(crate) fn reads_only_text(model: &Model) -> bool {
+    is_plan_provider(&model.provider) || model.provider == claude_code::PROVIDER
 }
 
 pub(crate) fn rated(model: &Model) -> bool {
@@ -695,6 +750,18 @@ pub(crate) fn free_api(model: &Model) -> bool {
     model.provider == "openrouter"
         && (model.id == "openrouter/free" || model.id.ends_with(":free"))
         && model.cost == Default::default()
+}
+
+impl Workbench {
+    /// Whether what a job on `id` (`provider/model`) cost is a real figure.
+    pub(crate) fn price_known(&self, id: &str) -> bool {
+        match id.split_once('/') {
+            Some((claude_code::PROVIDER, name)) => {
+                self.0.claude.model(name).as_ref().is_some_and(rated)
+            }
+            _ => catalog_price_known(id),
+        }
+    }
 }
 
 pub(crate) fn catalog_price_known(id: &str) -> bool {
@@ -724,6 +791,11 @@ impl TranslationModel for ApprovedClient {
             match self {
                 Self::ChatGpt(client) => client.complete(request).await,
                 Self::Codex(client) => client.complete(request).await,
+                Self::ClaudeCode(client) => {
+                    let mut message = client.complete(request).await;
+                    claude_code::name_cause(&mut message);
+                    message
+                }
                 Self::Http { client, redact } => {
                     let mut message = client.complete(request).await;
                     if let Some(key) = redact.as_deref() {
@@ -738,7 +810,7 @@ impl TranslationModel for ApprovedClient {
     /// A plan call costs nothing per call.
     fn ceiling_usd(&self, request: &Request) -> f64 {
         match self {
-            Self::Http { client, .. } => client.ceiling_usd(request),
+            Self::Http { client, .. } | Self::ClaudeCode(client) => client.ceiling_usd(request),
             Self::ChatGpt(_) | Self::Codex(_) => 0.0,
         }
     }
@@ -747,7 +819,7 @@ impl TranslationModel for ApprovedClient {
     fn batches(&self) -> Option<Arc<dyn moru_translate::RemoteBatches>> {
         match self {
             Self::Http { client, redact } => crate::slow::batches(client, redact.clone()),
-            Self::ChatGpt(_) | Self::Codex(_) => None,
+            Self::ChatGpt(_) | Self::Codex(_) | Self::ClaudeCode(_) => None,
         }
     }
 }
@@ -761,6 +833,14 @@ impl ModelClient for ApprovedClient {
         let (client, redact) = match self {
             Self::ChatGpt(client) => return client.stream(request),
             Self::Codex(client) => return client.stream(request),
+            Self::ClaudeCode(client) => {
+                return Box::pin(client.stream(request).map(|mut event| {
+                    if let Event::Error { message, .. } = &mut event {
+                        claude_code::name_cause(message);
+                    }
+                    event
+                }));
+            }
             Self::Http { client, redact } => (client, redact),
         };
         let stream = client.stream(request);

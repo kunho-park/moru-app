@@ -111,10 +111,10 @@
             {#if shown.context}<td class="num">{model.context_tokens != null ? wb.number(model.context_tokens) : '—'}</td>{/if}
             {#if shown.price}<td class="num">{price(model)}</td>{/if}
             {#if shown.tools}<td class={{ good: model.tool_calls === true }}>{model.tool_calls == null ? '—' : model.tool_calls ? copy.yes : copy.no}</td>{/if}
-            <td class="role"><input type="radio" name={`${id}-lead`} aria-label={`${wb.text.chatModel}: ${model.name}`} checked={lead === model.id} {disabled} onchange={() => (lead = model.id)} /></td>
+            <td class="role"><input type="radio" name={`${id}-lead`} aria-label={`${wb.text.chatModel}: ${model.name}`} checked={lead === model.id} disabled={disabled || !canChat(model)} onchange={() => (lead = model.id)} /></td>
             <td class="role"><input type="radio" name={`${id}-translation`} aria-label={`${wb.text.translateModel}: ${model.name}`} checked={translation === model.id} {disabled} onchange={() => (translation = model.id)} /></td>
           </tr>
-        {:else}<tr><td colspan={width} class="empty"><span role="status">{loading ? copy.checking : problem ? problem.cause ?? wb.text[problem.title] : unknown ? copy.unknown : toolsOnly || query.trim() || filter ? wb.text.noMatches : plan && !plan.models ? wb.text.chatGptChooseListed : wb.text.noModels}</span></td></tr>{/each}
+        {:else}<tr><td colspan={width} class="empty"><span role="status">{loading ? copy.checking : problem ? problem.cause ?? wb.text[problem.title] : unknown ? copy.unknown : toolsOnly || query.trim() || filter ? wb.text.noMatches : plan && !plan.models ? (plan === plans.claude ? wb.text.claudeChooseListed : wb.text.chatGptChooseListed) : wb.text.noModels}</span></td></tr>{/each}
       </tbody>
     </table>
   </div>

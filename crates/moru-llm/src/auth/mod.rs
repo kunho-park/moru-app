@@ -1,17 +1,21 @@
 //! Credentials: API keys, subscription logins and the logins of the coding
 //! CLIs a user already has.
 //!
-//! Ported from omp's `registry/oauth/*`, `registry/engine/*` and
-//! `providers/claude-code-fingerprint.ts` (see `THIRD_PARTY_NOTICES`), with
-//! one deliberate difference: omp keeps tokens in an unencrypted SQLite file,
-//! moru keeps them in the OS keychain ([`secret`]) and only the non-secret
-//! half (expiry, identity, refresh leases) in a file ([`state`]).
+//! Ported from omp's `registry/oauth/*` and `registry/engine/*` (see
+//! `THIRD_PARTY_NOTICES`), with one deliberate difference: omp keeps tokens
+//! in an unencrypted SQLite file, moru keeps them in the OS keychain
+//! ([`secret`]) and only the non-secret half (expiry, identity, refresh
+//! leases) in a file ([`state`]).
 //!
 //! Which credential a client uses, first match wins: a key the caller passes,
 //! the provider's environment variable, an API key stored with
 //! [`AuthStore::set_api_key`], a subscription login made with
-//! [`AuthStore::login`], then the login of the provider's own CLI (Claude
-//! Code's, Codex's) when one is on the machine.
+//! [`AuthStore::login`], then the Codex CLI's own login when one is on the
+//! machine.
+//!
+//! A Claude plan is not here: Anthropic lets only its own programs use one,
+//! so moru runs the person's Claude Code ([`crate::claude_code`]) and never
+//! sees its credentials.
 //!
 //! Google is supported through a Gemini API key and the official Antigravity
 //! CLI only ([`antigravity`]): Google has suspended accounts that signed in
@@ -19,7 +23,6 @@
 
 pub mod antigravity;
 pub mod callback;
-pub mod claude;
 pub mod codex;
 pub mod device;
 pub mod engine;
@@ -38,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 pub use device::Pacing;
+pub(crate) use store::default_data_dir;
 pub use store::{
     AuthStore, AuthStoreBuilder, KeySource, LoginSummary, LoginSupport, ProviderStatus,
     SourceStatus,
@@ -86,8 +90,6 @@ impl OAuthCredentials {
 pub struct ResolvedCredential {
     pub token: String,
     pub account_id: Option<String>,
-    /// A stable per-install id derived for this account (Claude metadata).
-    pub device_id: Option<String>,
 }
 
 type CredentialFuture<'a> =
@@ -97,6 +99,15 @@ type CredentialFuture<'a> =
 /// request.
 pub trait CredentialSource: Send + Sync {
     fn credential(&self) -> CredentialFuture<'_>;
+}
+
+/// What a Claude sign-in's token pasted as an API key is told.
+pub const CLAUDE_TOKEN: &str = "this is a Claude sign-in's token, not an API key: use the plan through Claude Code (`claude-code`), or an API key from platform.claude.com";
+
+/// Whether `key` is a Claude sign-in's token (`sk-ant-oat…`), which Anthropic
+/// takes from Claude Code only.
+pub fn is_claude_token(key: &str) -> bool {
+    key.contains("sk-ant-oat")
 }
 
 /// Why a credential operation failed.

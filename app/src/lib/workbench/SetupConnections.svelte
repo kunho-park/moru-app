@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Search } from '@lucide/svelte';
   import type { PlanConnections } from './plans.svelte';
-  import { isLocalProvider, localProviders, planProviders, providerName, publicProviders } from './providers';
+  import { accountProviders, isLocalProvider, localProviders, providerName, publicProviders } from './providers';
   import { defaultPorts, type SetupCatalog } from './setupCatalog.svelte';
   import { setupCopy } from './setupCopy';
   import type { WorkbenchState } from './state.svelte';
@@ -24,7 +24,13 @@
     return action || account === 'signing_in' ? wb.text.signInWait
       : account === 'connected' ? copy.signedIn : account === 'signed_out' ? copy.needsLogin : account === 'expired' ? wb.text.codexExpired
       : account === 'needs_consent' ? wb.text.chatGptNeedsConsent : account === 'unavailable' ? copy.unavailable
+      : account === 'not_installed' ? wb.text.claudeNotInstalled
+      : account === 'too_old' ? wb.text.claudeTooOld.replace('{version}', plans.claude.found?.minimum ?? '')
       : accountError ? copy.unknown : copy.checking;
+  }
+  /** Who pays for what `id`'s account answers. */
+  function planPays(id: string) {
+    return id !== plans.claude.provider ? wb.text.chatGptPlan : plans.claude.billed ? wb.text.claudePerUse : wb.text.claudePlan;
   }
   function localStatus(id: string) {
     const probe = catalog.states.get(id);
@@ -39,22 +45,22 @@
 <div class="found">
   <span class="radio-mark" aria-hidden="true"></span>
   <div><strong>{providerName(provider)}</strong>
-    <small>{#if plan}{wb.text.chatGptPlan} · {planStatus(provider)}{#if plan.label} · <bdi>{plan.label}</bdi>{/if}
+    <small>{#if plan}{planPays(provider)} · {planStatus(provider)}{#if plan.label}{' · '}<bdi>{plan.label}</bdi>{/if}
       {:else if isLocalProvider(provider)}{wb.text.local} · {localStatus(provider)}
       {:else}{wb.text.apiKey} · {catalog.keys.has(provider) ? copy.keySaved : copy.keyUnverified}{/if}</small>
   </div>
   {#if plan?.account === 'connected'}
-    <button class="control quiet" type="button" onclick={login}>{wb.text.chatGptProfiles}</button>
+    <button class="control quiet" type="button" onclick={login}>{plan === plans.claude ? wb.text.claudeSwitch : wb.text.chatGptProfiles}</button>
   {/if}
 </div>
 
 <section class="group" aria-labelledby={`${group}-plans`}>
   <h2 id={`${group}-plans`}>{copy.plans}</h2>
   <div class="rows">
-    {#each planProviders as [id, name] (id)}
+    {#each accountProviders as [id, name] (id)}
       <label class="row">
         <input type="radio" name={group} checked={provider === id} onchange={() => choose(id)} />
-        <strong>{name}</strong><small>{wb.text.chatGptPlan}</small><span class={['status', { good: plans.of(id)?.account === 'connected' }]}>{planStatus(id)}</span>
+        <strong>{name}</strong><small>{planPays(id)}</small><span class={['status', { good: plans.of(id)?.account === 'connected' }]}>{planStatus(id)}</span>
       </label>
     {/each}
   </div>

@@ -3,6 +3,7 @@
 mod apply;
 mod chat;
 mod chatgpt;
+mod claude_code;
 mod codex;
 mod existing;
 mod jobs;
@@ -26,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -43,6 +45,7 @@ use uuid::Uuid;
 pub use apply::{Applied, ApplyOutcome, ApplyState, GameState, UndoOutcome};
 pub use chat::{ChatEvent, ChatResult, ToolReply};
 pub use chatgpt::{ChatGptAccount, ChatGptProfile};
+pub use claude_code::{ClaudeAccount, ClaudePays, ClaudeState, ClaudeStep};
 pub use codex::{CodexAccount, CodexStep};
 pub use existing::ExistingTranslation;
 pub use jobs::{
@@ -52,7 +55,10 @@ pub use jobs::{
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
 pub use maps::MapCopy;
-pub use models::{CatalogEntry, Connections, PresetChoice, PresetResult, Role};
+pub use models::{
+    AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
+    PresetResult, Role,
+};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use preferences::Preferences;
 pub use toolbox::{ToolEvent, ToolPick, ToolResult, ToolStream};
@@ -118,6 +124,8 @@ pub enum ToolPickKind {
 pub enum ProviderPage {
     AnthropicConsole,
     ChatgptUsage,
+    /// How to install or update Claude Code.
+    ClaudeCodeInstall,
     /// Where a [`CodexStep::Device`] code is entered.
     CodexDevice,
     // Where a provider's API account is topped up, as its own docs or
@@ -135,8 +143,14 @@ pub enum ProviderPage {
 }
 
 impl ProviderPage {
-    fn url(self) -> &'static str {
+    fn url(self, locale: &str) -> &'static str {
         match self {
+            Self::ClaudeCodeInstall => match locale {
+                "ko" => "https://code.claude.com/docs/ko/setup",
+                "ja" => "https://code.claude.com/docs/ja/setup",
+                "zh-CN" => "https://code.claude.com/docs/zh-CN/setup",
+                _ => moru_llm::claude_code::INSTALL_PAGE,
+            },
             Self::AnthropicConsole => "https://platform.claude.com/settings/keys",
             Self::ChatgptUsage => "https://chatgpt.com/settings/usage",
             Self::CodexDevice => "https://auth.openai.com/codex/device",
@@ -231,6 +245,9 @@ pub struct Settings {
     /// (`https://host/v1`); its models are `custom/<model>`. Only
     /// `set_custom_server` changes it.
     pub custom_server: String,
+    /// The Claude Code the person picked; empty finds one. Only
+    /// `claude_choose` changes it.
+    pub claude_path: String,
     pub compact_short_batches: bool,
     /// What new jobs translate with.
     pub translation: TranslationDefaults,
@@ -271,6 +288,7 @@ impl Default for Settings {
             model_efforts: BTreeMap::new(),
             approved_chat_models: BTreeSet::new(),
             custom_server: String::new(),
+            claude_path: String::new(),
             compact_short_batches: true,
             translation: TranslationDefaults::default(),
             ai: String::new(),
@@ -398,6 +416,11 @@ struct Inner {
     model_transport: reqwest::Client,
     chatgpt: chatgpt::ChatGpt,
     codex: codex::Codex,
+    claude: claude_code::Claude,
+    /// Whether it was signed in when it was last asked.
+    claude_ready: AtomicBool,
+    /// What the last look for an AI found.
+    ai: models::Kept,
     toolbox: toolbox::ToolboxState,
     /// Chat tool calls the window is running, and turns it may stop.
     chats: chat::Chats,
@@ -443,6 +466,11 @@ impl Workbench {
             model_transport.clone(),
         );
         let codex = codex::Codex::new(!environment.portable(), &data, model_transport.clone());
+        let claude = claude_code::Claude::new(
+            !environment.portable(),
+            &data,
+            &preferences.settings.claude_path,
+        );
         Ok(Self(Arc::new(Inner {
             data,
             environment,
@@ -468,6 +496,9 @@ impl Workbench {
             model_transport,
             chatgpt,
             codex,
+            claude,
+            claude_ready: AtomicBool::default(),
+            ai: Default::default(),
             toolbox: Default::default(),
             chats: Default::default(),
         })))
@@ -602,8 +633,76 @@ impl Workbench {
         Ok(self.0.codex.logout().await?)
     }
 
+    /// Looks for Claude Code on this computer and asks it who is signed in.
+    pub async fn claude_account(&self) -> Result<ClaudeAccount, String> {
+        Ok(self.ask_claude().await)
+    }
+
+    /// People sign in from a terminal too: what waited for it goes on.
+    pub(crate) async fn ask_claude(&self) -> ClaudeAccount {
+        let account = self.0.claude.account().await;
+        let ready = account.state == ClaudeState::Ready;
+        if self.0.claude_ready.swap(ready, Ordering::Relaxed) != ready && ready {
+            self.signed_in().await;
+        }
+        account
+    }
+
+    /// Sign in with Claude Code's own sign-in, in the browser it opens.
+    pub async fn claude_login(
+        &self,
+        attempt_id: Uuid,
+        step: impl Fn(ClaudeStep) + Send + Sync + 'static,
+    ) -> Result<ClaudeAccount, String> {
+        let account = self.0.claude.login(Some(attempt_id), step).await?;
+        self.signed_in().await;
+        Ok(account)
+    }
+
+    pub async fn claude_cancel(&self, attempt_id: Uuid) -> Result<ClaudeAccount, String> {
+        Ok(self.0.claude.cancel(attempt_id).await?)
+    }
+
+    /// Use the program the person points at, or look for one again.
+    pub async fn claude_choose(&self, reset: bool) -> Result<ClaudeAccount, String> {
+        if !self.0.claude.configured() {
+            return self.claude_account().await;
+        }
+        let path = if reset {
+            None
+        } else {
+            let title = prompts::Lang::of(&self.settings().ui_locale).pick([
+                "Claude Code 실행 파일 선택",
+                "Choose the Claude Code program",
+                "Claude Code の実行ファイルを選択",
+                "选择 Claude Code 程序",
+            ]);
+            let gate = self
+                .0
+                .dialogs
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| "Another native dialog is open.")?;
+            let (shell, title) = (self.0.shell.clone(), title.to_owned());
+            let picked = blocking(move || {
+                let _gate = gate;
+                shell.pick_tool_path(ToolPickKind::File, &title)
+            });
+            let Some(path) = picked.await? else {
+                return self.claude_account().await;
+            };
+            Some(path)
+        };
+        let (kept, account) = self.0.claude.choose(path).await?;
+        let this = self.clone();
+        blocking(move || this.change_settings(|settings| settings.claude_path = kept)).await?;
+        self.signed_in().await;
+        Ok(account)
+    }
+
     pub async fn open_provider_page(&self, page: ProviderPage) -> Result<(), String> {
-        let url = Url::parse(page.url()).expect("fixed provider HTTPS URL");
+        let url =
+            Url::parse(page.url(&self.settings().ui_locale)).expect("fixed provider HTTPS URL");
         let shell = self.0.shell.clone();
         blocking(move || shell.open_browser(&url)).await
     }
@@ -712,6 +811,7 @@ impl Workbench {
                     .approved_chat_models
                     .retain(|id| current.approved_chat_models.contains(id));
                 settings.custom_server = current.custom_server.clone();
+                settings.claude_path = current.claude_path.clone();
                 preferences.settings = settings;
                 if withdrawn {
                     preferences.private_before_ms = moru_translate::job::now_ms();
@@ -835,7 +935,7 @@ impl Workbench {
                 .then(|| job.budget())
                 .flatten(),
             created_ms: *created_ms,
-            api_price_known: models::catalog_price_known(model),
+            api_price_known: self.price_known(model),
             updated_ms: *updated_ms,
             is_example: self.is_example(job),
             is_mock: self.is_mock(job),

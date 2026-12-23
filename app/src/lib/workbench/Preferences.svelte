@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Cable, Check, ChevronRight, MessageSquare, SlidersHorizontal, X } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
+  import ClaudeCodeAccount from './ClaudeCodeAccount.svelte';
   import { locales, roles } from './copy';
   import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
@@ -9,7 +10,7 @@
   import { PlanConnections } from './plans.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
-  import { customProvider, isLocalModel, isPlan, modelName, providerName, roleUse } from './providers';
+  import { customProvider, isAccount, isLocalModel, modelName, providerName, roleUse } from './providers';
   import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
@@ -60,8 +61,8 @@
   // model_facts accepts at most 12 ids.
   const facts = selectedModelFacts(untrack(() => wb.client),
     () => mode === 'models' ? [...new Set([...roleIds, ...settings.approved_chat_models])].slice(0, 12) : []);
-  const factFor = (model: string) => isPlan(model) ? plans.find(model) : facts.find(model);
-  const lookingUp = (model: string) => isPlan(model) ? plans.loading(model) : facts.loading;
+  const factFor = (model: string) => isAccount(model) ? plans.find(model) : facts.find(model);
+  const lookingUp = (model: string) => isAccount(model) ? plans.loading(model) : facts.loading;
   const named = (model: string) => modelName(model, factFor(model));
   // 자동 is a share of the chat model's window; with none known it never comes.
   let windowUnknown = $derived(!!settings.lead_model && !lookingUp(settings.lead_model) && factFor(settings.lead_model)?.context_tokens == null);
@@ -98,7 +99,7 @@
     if (!model) return '—';
     const fact = factFor(model);
     if (key === 'lead_model' && (fact?.tool_calls === false || (fact?.context_tokens != null && fact.context_tokens < 65_536))) return copy.chatNeeds;
-    if (isPlan(model)) return plans.canAssign(model) ? copy.connected : plans.loading(model) ? '—' : copy.needsLogin;
+    if (isAccount(model)) return plans.canAssign(model) ? copy.connected : plans.loading(model) ? '—' : copy.needsLogin;
     if (!connections) return '—';
     const source = model.split('/', 1)[0]!;
     if (isLocalModel(model)) return connections.local.some(([runner]) => runner === source) ? copy.connected : copy.notRunning;
@@ -341,6 +342,7 @@
         {#each [plans.chatgpt, plans.codex] as plan (plan.provider)}
           <ProviderAccounts {wb} {plan} owner={signInOwner} active={provider.trim() === plan.provider} disabled={busy} onPick={() => usePlan(plan.provider)} onCodex={codexInstead} />
         {/each}
+        <ClaudeCodeAccount {wb} claude={plans.claude} owner={signInOwner} active={provider.trim() === plans.claude.provider} disabled={busy} onPick={() => usePlan(plans.claude.provider)} />
       </div>
     </section>
   {:else if mode === 'translation'}

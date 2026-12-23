@@ -10,6 +10,9 @@ Both files are copied byte for byte from [oh-my-pi](https://github.com/can1357/o
 
 They are compiled into the crate (`include_str!`), so builds never read outside the repository.
 
+moru skips omp's `anthropic` login: `src/auth/rules.rs` drops it as it loads, because only Claude Code may use a Claude
+plan (`src/claude_code`).
+
 ## Refreshing
 
 ```sh

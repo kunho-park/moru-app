@@ -359,10 +359,7 @@ impl Workbench {
             revert(&root, &Store::of(job), &previous)?;
             forget(job, &notes)?;
         }
-        let held = (
-            stamp(job)?,
-            Review::new(job).revision().map_err(detail)?,
-        );
+        let held = (stamp(job)?, Review::new(job).revision().map_err(detail)?);
         let stage = tempfile::Builder::new()
             .prefix(".apply-")
             .tempdir_in(&job.dir)

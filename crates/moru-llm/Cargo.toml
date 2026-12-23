@@ -16,16 +16,20 @@ futures-util.workspace = true
 getrandom.workspace = true
 httpdate.workspace = true
 keyring.workspace = true
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group", "job-object", "creation-flags", "kill-on-drop"] }
 regex.workspace = true
-# The Claude subscription path advertises the encodings Claude Code accepts,
-# so the client has to be able to decode all of them.
-reqwest = { workspace = true, features = ["gzip", "brotli", "zstd", "deflate"] }
+reqwest = { workspace = true, features = ["gzip"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 uuid.workspace = true
-xxhash-rust = { workspace = true, features = ["xxh64"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
 
 [dev-dependencies]
 tempfile.workspace = true

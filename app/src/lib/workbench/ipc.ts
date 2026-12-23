@@ -32,8 +32,11 @@ export type TranslationDefaults = {
 export type SavedPreset = { roles: Partial<Record<ModelRole, string>>; fallbacks: Partial<Record<ModelRole, string[]>> };
 export type BuiltInPreset = 'cheap' | 'balanced' | 'quality' | 'local_only';
 export type PresetChoice = { built_in: BuiltInPreset } | { saved: string };
-/** What answers now: providers with a saved key, the models each ChatGPT sign-in lists, running local runners' models. */
-export type Connections = { keys: string[]; chatgpt: string[]; codex: string[]; local: [string, string[]][] };
+/** What answers now: providers with a saved key, the models each sign-in lists, running local runners' models.
+ * `claude_code_billed`: somebody pays for each of Claude Code's answers. */
+export type Connections = {
+  keys: string[]; chatgpt: string[]; codex: string[]; claude_code: string[]; claude_code_billed: boolean; local: [string, string[]][];
+};
 export type Settings = Record<ModelRole, string> & {
   /** Up to two models a role moves to, in order, when its own model's route fails. */
   fallbacks?: Partial<Record<ModelRole, string[]>>;
@@ -45,6 +48,8 @@ export type Settings = Record<ModelRole, string> & {
   approved_chat_models: string[];
   /** An OpenAI-compatible server's base URL (`custom/<model>`); only `set_custom_server` changes it. */
   custom_server: string;
+  /** The Claude Code the person picked, empty to find one; only `claude_choose` changes it. */
+  claude_path?: string;
   compact_short_batches: boolean;
   translation: TranslationDefaults;
   /** Before translating, ask moru.gg whether the pack is translated already. */
@@ -69,13 +74,36 @@ export type InstanceMetadata = {name:string|null; version:string|null; minecraft
   map?: boolean};
 export type ChatGptAccount = 'unavailable' | 'signed_out' | 'signing_in' | 'needs_consent' | 'connected';
 export type ChatGptProfile = { id: string; label: string; active: boolean };
-/** ChatGPT by the sign-in Codex uses, which every plan includes. `expired`: ChatGPT no longer renews it. */
-export type CodexAccount = { state: 'unavailable' | 'signed_out' | 'signing_in' | 'expired' | 'connected'; email: string | null; plan: string | null };
+/** ChatGPT by the sign-in Codex uses, which every plan includes. `expired`: ChatGPT no longer renews it. `unsaved`: the
+ * renewed sign-in could not be kept and works until the app closes. */
+export type CodexAccount = {
+  state: 'unavailable' | 'signed_out' | 'signing_in' | 'expired' | 'connected'; email: string | null; plan: string | null; unsaved: boolean;
+};
 /** What the person does next: the sign-in page is open in the browser, or `code` goes in at `url`, on any device. */
 export type CodexStep = { step: 'browser' } | { step: 'device'; url: string; code: string };
+/** Claude by the Claude Code on this computer, which keeps its own sign-in. */
+export type ClaudeAccount = {
+  state: 'unavailable' | 'not_installed' | 'too_old' | 'signed_out' | 'signing_in' | 'ready' | 'failed';
+  version: string | null;
+  /** The first version moru works with. */
+  minimum: string;
+  path: string | null;
+  email: string | null;
+  organization: string | null;
+  plan: string | null;
+  /** Who pays: the person's plan, or `organization` for each answer. */
+  pays: 'plan' | 'usage' | null;
+  /** How it signed in, in Claude Code's own word. */
+  method: string | null;
+  /** Environment variables that would have picked another account; not used. */
+  ignored: string[];
+  detail: string | null;
+};
+/** Claude Code opened its sign-in page in the browser. */
+export type ClaudeStep = { step: 'browser' };
 const signInCauses = ['denied', 'timed-out', 'cancelled', 'browser', 'in-use', 'keychain', 'storage', 'network', 'unverified', 'clock',
-  'not-eligible', 'model', 'wrong-account', 'expired', 'consent', 'changed', 'busy', 'unrevoked', 'failed'] as const;
-/** Why a ChatGPT sign-in ended without an account, or its account cannot be used; `cancelled` is the person's own doing. */
+  'not-eligible', 'model', 'wrong-account', 'expired', 'consent', 'changed', 'busy', 'unrevoked', 'not-installed', 'too-old', 'failed'] as const;
+/** Why a sign-in ended without an account, or its account cannot be used; `cancelled` is the person's own doing. */
 export type SignInCause = typeof signInCauses[number];
 /** What moru suggests a model for among its provider's; `long_chat` is a chat that grows long. */
 export type ModelUse = 'translate_model' | 'lead_model' | 'long_chat' | 'review_model';
@@ -447,7 +475,12 @@ type Commands = {
   codex_login: [{attemptId: string; device?: boolean}, CodexAccount, CodexStep];
   codex_cancel: [{attemptId: string}, CodexAccount];
   codex_logout: [Empty, CodexAccount];
-  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | 'codex_device' | BillingPage}, null];
+  claude_account: [Empty, ClaudeAccount];
+  claude_login: [{attemptId: string}, ClaudeAccount, ClaudeStep];
+  claude_cancel: [{attemptId: string}, ClaudeAccount];
+  /** The person points at the program; `reset` looks for one again. */
+  claude_choose: [{reset: boolean}, ClaudeAccount];
+  open_provider_page: [{page:'anthropic_console' | 'chatgpt_usage' | 'claude_code_install' | 'codex_device' | BillingPage}, null];
   toolbox_catalog: [Empty, ToolSpec[]];
   toolbox_pick: [{id: string; field: string; asFolder?: boolean}, ToolPickerResult | null];
   toolbox_run: [{runId: string; id: string; values: Record<string, unknown>; stdin: string | null}, ToolResult, ToolEvent];
@@ -633,10 +666,15 @@ export function errorDetail(error: unknown): string {
   return errorText(error).replace(accountCode, '');
 }
 
-/** Why a ChatGPT sign-in, or a call that needed its account, failed; null when `error` names no cause. */
+/** Why a sign-in, or a call that needed its account, failed; null when `error` names no cause. */
 export function signInCause(error: unknown): SignInCause | null {
   const code = accountCode.exec(errorText(error))?.[1] as SignInCause | undefined;
   return code && code !== 'failed' ? code : null;
+}
+
+/** Whether a key was refused because it is a Claude sign-in's token. */
+export function isClaudeToken(error: unknown): boolean {
+  return errorText(error).startsWith('claude-token: ');
 }
 
 export function basename(path: string): string {

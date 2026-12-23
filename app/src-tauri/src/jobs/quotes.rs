@@ -7,7 +7,7 @@ use moru_translate::previous::Previous;
 use super::budget::{Before, Chains, Member};
 use super::order::RunCrew;
 use super::*;
-use crate::models::{free_api, is_local_provider, plan::is_plan};
+use crate::models::{free_api, in_use, is_local_provider, plan::is_plan};
 
 /// Who pays for a run's calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -58,11 +58,8 @@ impl Workbench {
     /// The crew of `preset` with the models `settings` name, or the ones of
     /// the AI they name.
     pub(super) fn run_crew(&self, settings: &Settings, preset: Preset) -> Option<RunCrew> {
-        let provider = settings
-            .translate_model
-            .split_once('/')
-            .map_or(settings.ai.as_str(), |(provider, _)| provider);
-        RunCrew::of(settings, self.model_pair(provider).as_ref(), preset)
+        let pair = self.model_pair(in_use(settings));
+        RunCrew::of(settings, pair.as_ref(), preset)
     }
 
     /// What translating `scan` comes to with each preset, without the rows

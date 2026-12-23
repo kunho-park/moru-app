@@ -2,8 +2,8 @@ import { expect, test } from 'bun:test';
 import type { Model } from './ipc';
 import { billingPage, canAssignModel, recommendedFirst, recommendedFor, roleUse } from './providers';
 
-test('a plan’s role assignments require the exact ID in the account’s own list', () => {
-  for (const plan of ['chatgpt', 'openai-codex']) {
+test('an account’s role assignments require the exact ID in its own list', () => {
+  for (const plan of ['chatgpt', 'openai-codex', 'claude-code']) {
     const listed = [{ id: `${plan}/listed-model`, name: 'Listed model' }];
     expect(canAssignModel(`${plan}/listed-model`, null)).toBe(false);
     expect(canAssignModel(`${plan}/listed-model`, [])).toBe(false);
@@ -15,6 +15,8 @@ test('a plan’s role assignments require the exact ID in the account’s own li
 test('an API account has a page to top it up, a plan and a local model none', () => {
   expect(billingPage('anthropic/claude-haiku-5-5')).toBe('anthropic_billing');
   expect(billingPage('openrouter/anthropic/claude-sonnet-5-5')).toBe('openrouter_billing');
+  // Out of credit, Claude Code was signed in to Anthropic's Console.
+  expect(billingPage('claude-code/claude-haiku-5-5')).toBe('anthropic_billing');
   expect(['chatgpt/gpt-5.5', 'ollama/qwen3:8b', 'custom/model', ''].map(billingPage)).toEqual([null, null, null, null]);
 });
 

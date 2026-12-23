@@ -3,12 +3,16 @@ import type { BillingPage, Model, ModelRole, ModelUse } from './ipc';
 export const chatgptProvider = 'chatgpt';
 /** ChatGPT by the sign-in Codex uses. */
 export const codexProvider = 'openai-codex';
+/** Claude by the Claude Code on this computer. */
+export const claudeCodeProvider = 'claude-code';
 export const claudeApiProvider = 'anthropic';
 /** The OpenAI-compatible server named in settings. */
 export const customProvider = 'custom';
 
 /** The sign-ins to a ChatGPT plan, moru's first choice first. */
 export const planProviders = [[chatgptProvider, 'ChatGPT'], [codexProvider, 'ChatGPT (Codex)']] as const;
+/** Every sign-in in place of an API key. */
+export const accountProviders = [...planProviders, [claudeCodeProvider, 'Claude Code']] as const;
 
 export const localProviders = [
   ['ollama', 'Ollama'], ['lm-studio', 'LM Studio'], ['vllm', 'vLLM'], ['llama.cpp', 'llama.cpp'], ['litellm', 'LiteLLM'],
@@ -29,10 +33,12 @@ export const isLocalProvider = (id: string) => localProviders.some(([provider]) 
 export const isLocalModel = (id: string) => isLocalProvider(id.split('/', 1)[0]!);
 /** A provider, or a `provider/model` id, on a ChatGPT plan: calls count against the plan and bill nothing. */
 export const isPlan = (id: string) => planProviders.some(([provider]) => provider === id.split('/', 1)[0]);
+/** A provider, or a `provider/model` id, whose models a signed-in account lists. */
+export const isAccount = (id: string) => accountProviders.some(([provider]) => provider === id.split('/', 1)[0]);
 /** A translate model with a batch endpoint for slow mode: an API key on Anthropic's or OpenAI's own route
  * (`moru_llm::batch::Route`); the app's `anthropic` and `openai` providers are API keys only. */
 export const hasBatchRoute = (model: string) => /^(anthropic|openai)\//.test(model);
-export const providerNames = new Map<string, string>([...planProviders, ...localProviders, ...publicProviders, [customProvider, 'Custom']]);
+export const providerNames = new Map<string, string>([...accountProviders, ...localProviders, ...publicProviders, [customProvider, 'Custom']]);
 
 /** Display name of a provider, given its id or a `provider/model` id. */
 export function providerName(id: string): string {
@@ -47,7 +53,9 @@ const billingPages: readonly BillingPage[] = [
 
 /** Where the account behind a `provider/model` id is topped up, when its page is known. */
 export function billingPage(id: string): BillingPage | null {
-  const page = `${id.split('/', 1)[0]}_billing`;
+  const provider = id.split('/', 1)[0];
+  // Claude Code only ever lacks credit where Anthropic's Console bills it.
+  const page = `${provider === claudeCodeProvider ? claudeApiProvider : provider}_billing`;
   return billingPages.find(known => known === page) ?? null;
 }
 
@@ -59,9 +67,9 @@ export function modelName(id: string, facts?: Pick<Model, 'name'> | null): strin
   return split > 0 ? id.slice(split + 1) : id;
 }
 
-/** Whether a role may take `id`: a plan's model only while the signed-in account lists it in `listed`. */
+/** Whether a role may take `id`: an account's model only while the signed-in account lists it in `listed`. */
 export function canAssignModel(id: string, listed: readonly Model[] | null): boolean {
-  return !isPlan(id) || (listed?.some((model) => model.id === id) ?? false);
+  return !isAccount(id) || (listed?.some((model) => model.id === id) ?? false);
 }
 
 /** The model moru suggests for `use` among one provider's `models`. */

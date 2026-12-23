@@ -33,8 +33,18 @@ impl KeyringBackend {
     fn entry(name: &str) -> Result<keyring::Entry, String> {
         keyring::Entry::new(KEYCHAIN_SERVICE, name).map_err(keychain_error)
     }
+}
 
-    fn read(name: &str) -> Result<Option<String>, String> {
+/// The keychain's own entries, each short enough for every OS.
+trait Entries {
+    fn read(&self, name: &str) -> Result<Option<String>, String>;
+    fn write(&self, name: &str, value: &str) -> Result<(), String>;
+    /// Removing a name that is not there is not an error.
+    fn remove(&self, name: &str) -> Result<(), String>;
+}
+
+impl Entries for KeyringBackend {
+    fn read(&self, name: &str) -> Result<Option<String>, String> {
         match Self::entry(name)?.get_secret() {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(Some)
@@ -44,7 +54,13 @@ impl KeyringBackend {
         }
     }
 
-    fn remove(name: &str) -> Result<(), String> {
+    fn write(&self, name: &str, value: &str) -> Result<(), String> {
+        Self::entry(name)?
+            .set_secret(value.as_bytes())
+            .map_err(keychain_error)
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
         match Self::entry(name)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(keychain_error(error)),
@@ -61,56 +77,102 @@ fn keychain_error(error: keyring::Error) -> String {
     }
 }
 
+/// The numbered entries behind a long secret. Two sets of names take turns,
+/// so a new value never writes over the parts of the one in use.
+struct Parts {
+    count: usize,
+    second: bool,
+}
+
+const SECOND: &str = ":b";
+
+impl Parts {
+    /// The parts `head` points at; `None` for a value of its own.
+    fn of(head: &str) -> Option<Result<Parts, std::num::ParseIntError>> {
+        let count = head.strip_prefix(CHUNK_MARKER)?;
+        let (count, second) = match count.strip_suffix(SECOND) {
+            Some(count) => (count, true),
+            None => (count, false),
+        };
+        Some(count.parse().map(|count| Parts { count, second }))
+    }
+
+    fn head(&self) -> String {
+        let set = if self.second { SECOND } else { "" };
+        format!("{CHUNK_MARKER}{}{set}", self.count)
+    }
+
+    fn names<'a>(&'a self, name: &'a str) -> impl Iterator<Item = String> + 'a {
+        let set = if self.second { "b" } else { "" };
+        (1..=self.count).map(move |index| format!("{name}#{set}{index}"))
+    }
+}
+
+fn read_secret(keychain: &impl Entries, name: &str) -> Result<Option<String>, String> {
+    let Some(head) = keychain.read(name)? else {
+        return Ok(None);
+    };
+    let Some(parts) = Parts::of(&head) else {
+        return Ok(Some(head));
+    };
+    let parts = parts.map_err(|_| format!("the keychain entry `{name}` is damaged"))?;
+    let mut value = String::new();
+    for part in parts.names(name) {
+        match keychain.read(&part)? {
+            Some(part) => value.push_str(&part),
+            None => return Err(format!("the keychain entry `{name}` is incomplete")),
+        }
+    }
+    Ok(Some(value))
+}
+
+/// The new value is whole before anything of the old one goes: a keychain that
+/// fails half way still has the old one.
+fn write_secret(keychain: &impl Entries, name: &str, value: &str) -> Result<(), String> {
+    let old = keychain
+        .read(name)?
+        .and_then(|head| Parts::of(&head))
+        .and_then(Result::ok);
+    if value.len() <= CHUNK_BYTES && !value.starts_with(CHUNK_MARKER) {
+        keychain.write(name, value)?;
+    } else {
+        let pieces = split_utf8(value, CHUNK_BYTES);
+        let parts = Parts {
+            count: pieces.len(),
+            second: old.as_ref().is_some_and(|old| !old.second),
+        };
+        for (part, piece) in parts.names(name).zip(pieces) {
+            keychain.write(&part, piece)?;
+        }
+        keychain.write(name, &parts.head())?;
+    }
+    for part in old.iter().flat_map(|old| old.names(name)) {
+        // Nothing points at it any more.
+        let _ = keychain.remove(&part);
+    }
+    Ok(())
+}
+
+fn delete_secret(keychain: &impl Entries, name: &str) -> Result<(), String> {
+    if let Some(Ok(parts)) = keychain.read(name)?.and_then(|head| Parts::of(&head)) {
+        for part in parts.names(name) {
+            keychain.remove(&part)?;
+        }
+    }
+    keychain.remove(name)
+}
+
 impl SecretBackend for KeyringBackend {
     fn get(&self, name: &str) -> Result<Option<String>, String> {
-        let Some(head) = Self::read(name)? else {
-            return Ok(None);
-        };
-        let Some(count) = head.strip_prefix(CHUNK_MARKER) else {
-            return Ok(Some(head));
-        };
-        let count: usize = count
-            .parse()
-            .map_err(|_| format!("the keychain entry `{name}` is damaged"))?;
-        let mut value = String::new();
-        for index in 1..=count {
-            match Self::read(&format!("{name}#{index}"))? {
-                Some(part) => value.push_str(&part),
-                None => return Err(format!("the keychain entry `{name}` is incomplete")),
-            }
-        }
-        Ok(Some(value))
+        read_secret(self, name)
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), String> {
-        self.delete(name)?;
-        if value.len() <= CHUNK_BYTES && !value.starts_with(CHUNK_MARKER) {
-            return Self::entry(name)?
-                .set_secret(value.as_bytes())
-                .map_err(keychain_error);
-        }
-        let parts = split_utf8(value, CHUNK_BYTES);
-        for (index, part) in parts.iter().enumerate() {
-            Self::entry(&format!("{name}#{}", index + 1))?
-                .set_secret(part.as_bytes())
-                .map_err(keychain_error)?;
-        }
-        Self::entry(name)?
-            .set_secret(format!("{CHUNK_MARKER}{}", parts.len()).as_bytes())
-            .map_err(keychain_error)
+        write_secret(self, name, value)
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
-        if let Some(head) = Self::read(name)?
-            && let Some(count) = head
-                .strip_prefix(CHUNK_MARKER)
-                .and_then(|count| count.parse::<usize>().ok())
-        {
-            for index in 1..=count {
-                Self::remove(&format!("{name}#{index}"))?;
-            }
-        }
-        Self::remove(name)
+        delete_secret(self, name)
     }
 }
 
@@ -175,6 +237,79 @@ impl SecretBackend for MemoryBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keychain that takes `writes` more entries.
+    struct Failing {
+        entries: Mutex<HashMap<String, String>>,
+        writes: Mutex<usize>,
+    }
+
+    impl Entries for Failing {
+        fn read(&self, name: &str) -> Result<Option<String>, String> {
+            Ok(self.entries.lock().unwrap().get(name).cloned())
+        }
+
+        fn write(&self, name: &str, value: &str) -> Result<(), String> {
+            assert!(value.len() <= CHUNK_BYTES);
+            let mut writes = self.writes.lock().unwrap();
+            *writes = writes.checked_sub(1).ok_or("locked")?;
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(name.into(), value.into());
+            Ok(())
+        }
+
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.entries.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_replaced_stays_readable() {
+        let long = |letter: &str| letter.repeat(5_000);
+        for (old, new) in [
+            (long("a"), long("b")),
+            ("a".to_owned(), long("b")),
+            (long("a"), "b".to_owned()),
+        ] {
+            for writes in 0..8 {
+                let keychain = Failing {
+                    entries: Mutex::default(),
+                    writes: Mutex::new(usize::MAX),
+                };
+                // Twice, so either set of names may be the one in use.
+                for before in [&new, &old] {
+                    write_secret(&keychain, "login", before).unwrap();
+                }
+                *keychain.writes.lock().unwrap() = writes;
+                let set = write_secret(&keychain, "login", &new);
+                let kept = read_secret(&keychain, "login").unwrap().unwrap();
+                assert_eq!(kept, *if set.is_ok() { &new } else { &old }, "{writes}");
+                *keychain.writes.lock().unwrap() = usize::MAX;
+                write_secret(&keychain, "login", &new).unwrap();
+                assert_eq!(read_secret(&keychain, "login").unwrap().unwrap(), new);
+                delete_secret(&keychain, "login").unwrap();
+                assert_eq!(read_secret(&keychain, "login").unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_saved_by_an_earlier_version_is_read() {
+        let keychain = Failing {
+            entries: Mutex::new(HashMap::from([
+                ("login".to_owned(), "moru-chunks:2".to_owned()),
+                ("login#1".to_owned(), "abc".to_owned()),
+                ("login#2".to_owned(), "def".to_owned()),
+            ])),
+            writes: Mutex::new(usize::MAX),
+        };
+        assert_eq!(read_secret(&keychain, "login").unwrap().unwrap(), "abcdef");
+        delete_secret(&keychain, "login").unwrap();
+        assert!(keychain.entries.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn splits_on_char_boundaries() {

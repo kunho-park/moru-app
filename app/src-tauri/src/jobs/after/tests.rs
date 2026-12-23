@@ -100,7 +100,9 @@ async fn it_goes_into_the_game_once_that_is_closed_and_to_the_site_at_once() {
     done.wb.finish_due(start + LOOK.as_millis() as u64).await;
     assert_eq!(done.stand()[0], ("waiting", Some(Hold::Game)));
     drop(playing);
-    done.wb.finish_due(start + 2 * LOOK.as_millis() as u64).await;
+    done.wb
+        .finish_due(start + 2 * LOOK.as_millis() as u64)
+        .await;
     assert_eq!(done.stand(), [("done", None), ("done", None)]);
     assert!(done.quests().contains("번역 Punch a tree"));
     let options = fs::read_to_string(done.pack.join("options.txt")).unwrap();
@@ -219,7 +221,9 @@ async fn a_finished_job_that_translated_more_since_is_delivered_again() {
             .map(|pack| fs::read(pack.unwrap().path()).unwrap())
             .any(|bytes| {
                 let zip = moru_core::archive::Archive::from_bytes(bytes).unwrap();
-                zip.names().iter().any(|name| name.contains("assets/create/"))
+                zip.names()
+                    .iter()
+                    .any(|name| name.contains("assets/create/"))
             })
     };
     assert!(!translated());

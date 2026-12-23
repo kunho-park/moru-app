@@ -389,7 +389,12 @@ struct ManualExport {
 
 impl AutoExportReceipt {
     fn moved_on(&self, job: &JobDir, notes: &Notes) -> Result<bool, String> {
-        moved_on(job, self.stamp.as_deref(), self.revision, &notes.path("auto"))
+        moved_on(
+            job,
+            self.stamp.as_deref(),
+            self.revision,
+            &notes.path("auto"),
+        )
     }
 }
 

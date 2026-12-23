@@ -28,10 +28,18 @@ fn a_preset_puts_the_two_models_of_the_ai_to_work_and_keeps_the_persons_own() {
     let mut settings = Settings::default();
     let all = |model: &String| [(); 4].map(|()| model.clone());
     let fast_first = |translate: &str, rest: &String| {
-        [translate.to_owned(), rest.clone(), rest.clone(), rest.clone()]
+        [
+            translate.to_owned(),
+            rest.clone(),
+            rest.clone(),
+            rest.clone(),
+        ]
     };
     assert_eq!(crew(&settings, Preset::Quick), all(&fast));
-    assert_eq!(crew(&settings, Preset::Balanced), fast_first(&fast, &strong));
+    assert_eq!(
+        crew(&settings, Preset::Balanced),
+        fast_first(&fast, &strong)
+    );
     assert_eq!(crew(&settings, Preset::Best), all(&strong));
 
     // A fast model of another maker leaves the reading to the strong one.
@@ -124,7 +132,10 @@ async fn a_2_0_translation_is_read_over_whole_with_one_action() {
     // Every sentence was read, and none translated again.
     assert!(server.take_lines().is_empty());
     let read = server.take_reviewed();
-    assert!(read.contains("Punch a tree") && read.contains("Turn the gear"), "{read:?}");
+    assert!(
+        read.contains("Punch a tree") && read.contains("Turn the gear"),
+        "{read:?}"
+    );
     let job = now(&wb, &id);
     assert_eq!(job.state, JobState::Completed);
     let quality = job.quality.unwrap();
@@ -153,7 +164,14 @@ async fn a_review_that_was_called_off_leaves_the_translation_finished() {
     let root = tempfile::tempdir().unwrap();
     write_pack(&root.path().join("pack"));
     let server = ModelServer::start().await;
-    let wb = open_told(root.path(), &server, "ollama/fixture", Told::default(), None).await;
+    let wb = open_told(
+        root.path(),
+        &server,
+        "ollama/fixture",
+        Told::default(),
+        None,
+    )
+    .await;
     let id = run(&wb, unpriced()).await.id;
     wb.finish_due(now_ms()).await;
     let after = now(&wb, &id).after;

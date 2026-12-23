@@ -136,7 +136,9 @@ impl Need {
             "nothing-to-translate" => Need::Nothing,
             "key-missing" => Need::SignIn,
             "model-unknown" | "signin-model" => Need::Model,
-            "signin-network" | "signin-timed-out" | "signin-busy" | "signin-in-use" => return None,
+            // No known cause may be a busy computer: worth another try.
+            "signin-network" | "signin-timed-out" | "signin-busy" | "signin-in-use"
+            | "signin-failed" => return None,
             _ if code.starts_with("signin-") => Need::SignIn,
             _ => return None,
         })

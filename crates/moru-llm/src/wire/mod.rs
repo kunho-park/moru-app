@@ -106,8 +106,6 @@ pub(crate) struct Prepared<'a> {
     pub api_key: Option<String>,
     /// Who the credential belongs to, when a login supplied it.
     pub account_id: Option<String>,
-    /// A stable per-install id for that account (Claude metadata).
-    pub device_id: Option<String>,
 }
 
 impl<'a> Prepared<'a> {
@@ -158,7 +156,6 @@ impl<'a> Prepared<'a> {
             messages,
             api_key,
             account_id: None,
-            device_id: None,
         }
     }
 
@@ -304,6 +301,7 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
         Protocol::AnthropicMessages => anthropic::build(prepared),
         Protocol::GoogleGenerativeAi => google::build(prepared),
         Protocol::OllamaChat => ollama::build(prepared),
+        Protocol::ClaudeCode => crate::claude_code::build(prepared),
         Protocol::Other(api) => Err(Failure::new(format!(
             "moru does not speak the `{api}` protocol yet"
         ))),
@@ -344,12 +342,9 @@ pub(crate) fn decoder(prepared: &Prepared<'_>, started_ms: i64) -> Box<dyn Decod
             started_ms,
             openai_responses::Dialect::Codex,
         )),
-        Protocol::AnthropicMessages => {
-            let prefixed = prepared
-                .api_key
-                .as_deref()
-                .is_some_and(crate::auth::claude::is_oauth_token);
-            Box::new(anthropic::Stream::new(model, started_ms).with_tool_prefix(prefixed))
+        // Claude Code's own lines are read by its seat's decoder.
+        Protocol::AnthropicMessages | Protocol::ClaudeCode => {
+            Box::new(anthropic::Stream::new(model, started_ms))
         }
         Protocol::GoogleGenerativeAi => Box::new(google::Stream::new(model, started_ms)),
         Protocol::OllamaChat | Protocol::Other(_) => {

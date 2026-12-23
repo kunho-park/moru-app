@@ -4,6 +4,7 @@
 use serde::Serialize;
 
 use super::plan;
+use crate::claude_code;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +71,7 @@ pub(crate) fn among<'a>(
 ) -> Recommended<'a> {
     let families = if plan::is_plan_provider(provider) {
         CHATGPT
-    } else if provider == "anthropic" {
+    } else if provider == "anthropic" || provider == claude_code::PROVIDER {
         ANTHROPIC
     } else {
         &[]

@@ -1,4 +1,4 @@
-//! What the two ChatGPT sign-ins share: the causes they end with, and the one
+//! What the sign-ins to a plan share: the causes they end with, and the one
 //! attempt at a time the window starts and cancels by its id.
 
 #[cfg(test)]
@@ -53,6 +53,10 @@ pub(crate) enum Cause {
     Busy,
     /// Signed out here; the provider did not confirm it.
     Unrevoked,
+    /// The program that has the sign-in is not on this computer.
+    NotInstalled,
+    /// That program is older than moru can work with.
+    TooOld,
     Failed,
 }
 
@@ -77,6 +81,8 @@ impl Cause {
             Self::Changed => "changed",
             Self::Busy => "busy",
             Self::Unrevoked => "unrevoked",
+            Self::NotInstalled => "not-installed",
+            Self::TooOld => "too-old",
             Self::Failed => "failed",
         }
     }
@@ -163,7 +169,7 @@ pub(crate) fn named(failure: Failure) -> Failure {
 
 const INTERRUPTED: Problem = Problem::new(
     Cause::Failed,
-    "ChatGPT 로그인을 마치지 못했어요. 다시 시도해 주세요.",
+    "로그인을 마치지 못했어요. 다시 시도해 주세요.",
 );
 
 /// One result many callers may wait for.

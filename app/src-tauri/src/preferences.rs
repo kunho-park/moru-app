@@ -13,8 +13,9 @@ use uuid::Uuid;
 use crate::{Settings, detail, read_json, write_json};
 
 /// Every setting 2.0 does not know.
-const LATER: [&str; 6] = [
+const LATER: [&str; 7] = [
     "ai",
+    "claude_path",
     "preset",
     "review",
     "auto_apply",

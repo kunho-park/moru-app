@@ -39,6 +39,7 @@
 
 - API 키: OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax 등
 - ChatGPT 요금제(무료 포함): *ChatGPT로 계속* 또는 *Codex로 로그인*
+- Claude 요금제: 내 컴퓨터에 깔린 [Claude Code](https://code.claude.com/docs/ko/setup)로 써요
 - 내 컴퓨터의 실행기: Ollama, LM Studio, vLLM, llama.cpp, LiteLLM
 - OpenAI 호환 서버: *커스텀 서버*에 주소와, 필요하면 키
 
@@ -105,9 +106,11 @@ moru 2는 따로 설치되는 앱이에요.
 
 - **연결:** *ChatGPT로 계속*은 [OpenAI 공식 로그인](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)을 써요.
   내 계정이나 워크스페이스에서 쓸 수 없으면 *Codex로 로그인*으로 같은 요금제를 연결해요. 브라우저나 코드로 로그인해요.
-  요금제 한도 안에서 쓰고, 한도가 차도 API 키로 자동 전환하지 않아요([사용량 관리](https://chatgpt.com/settings/usage)). Claude와 다른
-  제공자는 API 키로 연결해요. 유료 모델과의 대화는 모델마다 한 번만 확인하고, *설정 → 모델 → 대화 허용 모델*에서 취소할 수 있어요. 로컬
-  모델은 묻지 않아요.
+  요금제 한도 안에서 쓰고, 한도가 차도 API 키로 자동 전환하지 않아요([사용량 관리](https://chatgpt.com/settings/usage)).
+  *Claude Code*는 내 컴퓨터에 깔린 프로그램을 거기 로그인된 계정으로 돌려요. moru는 그 로그인을 보지 않아요. Claude 요금제는 한도 안에서
+  쓰고, 한도가 차면 돈을 더 쓰지 않고 풀릴 때까지 기다려요. Console이나 엔터프라이즈 로그인은 쓴 만큼 돈이 들어서, *쓴 만큼 청구*와 조직
+  이름이 보여요. 번역과 검수는 되고 대화는 안 돼요. 나머지 제공자와 Claude API는 API 키로 연결해요. 유료 모델과의 대화는 모델마다 한 번만
+  확인하고, *설정 → 모델 → 대화 허용 모델*에서 취소할 수 있어요. 로컬 모델은 묻지 않아요.
 - **역할과 프리셋:** 대화 · 번역 · 용어 · 검수 · 검수 정리 · 요약에 각각 모델을 정해요. *프리셋*(*싸게 · 균형 · 품질 · 로컬만*, 또는 *지금 배정
   저장*)은 연결된 제공자에서 모든 역할을 채우고, 모델 고르기에는 그 역할에 못 쓰는 모델과 이유가 보여요. 고르기 전에는 추천 모델이
   골라져 있어요. *대화 압축*은 *자동(창의 50%)*이나 *직접*으로 정해요.
@@ -215,7 +218,7 @@ cargo test
 cargo run -p moru-cli -- golden check                           # 1.4.0이 낸 결과와 비교
 cargo run --release -p moru-cli -- scan 모드팩/폴더 --timings
 cargo run -p moru-cli -- translate 모드팩/폴더 --target ko_kr --model anthropic/claude-sonnet-4-5
-cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model anthropic/claude-sonnet-4-5
+cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model claude-code/haiku   # 내 컴퓨터에 깔린 Claude Code
 (cd app && bun install && bun x tauri dev)                       # 네이티브 앱. bun run dev는 화면만 열어요
 ```
 

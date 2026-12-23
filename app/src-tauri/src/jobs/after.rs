@@ -378,7 +378,11 @@ impl Workbench {
     /// by itself, what was done by hand.
     fn after(&self, job: &JobDir) -> After {
         let by_hand = |done: bool| Step {
-            state: if done { StepState::Done } else { StepState::Off },
+            state: if done {
+                StepState::Done
+            } else {
+                StepState::Off
+            },
             ..Step::default()
         };
         After::load(&job.dir).unwrap_or_else(|| After {

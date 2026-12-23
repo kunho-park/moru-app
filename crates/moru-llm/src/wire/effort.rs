@@ -30,6 +30,7 @@ fn control(model: &Model, level: Effort) -> Option<Control<'_>> {
     let thinking = model.thinking.as_ref().filter(|t| !t.unverified)?;
     match model.protocol {
         Protocol::OllamaChat if model.provider == "ollama" => Some(Named("/think", level.as_str())),
+        Protocol::ClaudeCode => Some(Named("/effort", level.as_str())),
         Protocol::GoogleGenerativeAi if thinking.mode_is("google-level") => Some(Named(
             "/generationConfig/thinkingConfig/thinkingLevel",
             super::google::thinking_level(model, level),

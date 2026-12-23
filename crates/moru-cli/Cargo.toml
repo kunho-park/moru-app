@@ -19,7 +19,7 @@ moru-agent.workspace = true
 moru-translate.workspace = true
 moru-runtime.workspace = true
 moru-web-client.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 reqwest.workspace = true
 clap.workspace = true
 indexmap.workspace = true

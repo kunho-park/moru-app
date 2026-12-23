@@ -22,7 +22,7 @@ use moru_desktop::{
     ChatGptAccount, ChatGptProfile, ProviderPage, ToolEvent, ToolPick, ToolPickKind, ToolResult,
     ToolStream,
 };
-use moru_desktop::{CodexAccount, CodexStep};
+use moru_desktop::{ClaudeAccount, ClaudeStep, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
 use moru_desktop::{LauncherId, LauncherList};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
@@ -190,6 +190,9 @@ commands! {
     codex_account() -> CodexAccount;
     codex_cancel(attempt_id:Uuid) -> CodexAccount;
     codex_logout() -> CodexAccount;
+    claude_account() -> ClaudeAccount;
+    claude_cancel(attempt_id:Uuid) -> ClaudeAccount;
+    claude_choose(reset:bool) -> ClaudeAccount;
     open_provider_page(page:ProviderPage) -> ();
     toolbox_pick(id:String,field:String,as_folder:Option<bool>) -> Option<ToolPick>;
     toolbox_save(run_id:String,stream:ToolStream) -> Option<String>;
@@ -265,6 +268,20 @@ async fn codex_login(
     backend
         .ready()?
         .codex_login(attempt_id, device, move |step| {
+            let _ = on_event.send(step);
+        })
+        .await
+}
+
+#[tauri::command]
+async fn claude_login(
+    backend: State<'_, DesktopState>,
+    attempt_id: Uuid,
+    on_event: Channel<ClaudeStep>,
+) -> Result<ClaudeAccount, String> {
+    backend
+        .ready()?
+        .claude_login(attempt_id, move |step| {
             let _ = on_event.send(step);
         })
         .await
@@ -543,6 +560,10 @@ fn main() -> std::process::ExitCode {
             codex_login,
             codex_cancel,
             codex_logout,
+            claude_account,
+            claude_login,
+            claude_cancel,
+            claude_choose,
             open_provider_page,
             toolbox_catalog,
             toolbox_pick,
@@ -616,7 +637,13 @@ fn main() -> std::process::ExitCode {
             review_ai_saved,
             review_ai_dismiss,
         ])
-        .run(context)
-        .expect("starting the moru desktop window");
+        .build(context)
+        .expect("starting the moru desktop window")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Its answers have nowhere to go any more.
+                moru_llm::claude_code::stop_all();
+            }
+        });
     std::process::ExitCode::SUCCESS
 }

@@ -26,7 +26,7 @@ You translate the text of a Minecraft modpack or map from {source} into {target}
 
 ## Rows
 - A row is `number [what it is] "text"`. Headings and notes in brackets are for you; they are not translated.
-- `5.1`, `5.2`, `5.3` are one text cut into lines. Read them as one, write one text in {target}, and cut it again into as many lines where {target} pauses. A line need not have the words the original line had, but none is empty and nothing is said twice. Words in colour are the exception: they stay in the line that has their tokens, and the rest is arranged around them.
+- `5.1`, `5.2`, `5.3` are one text cut into lines. Read them as one, write one text in {target}, and cut it again into as many lines where {target} pauses. A line need not have the words the original line had, but none is empty and nothing is said twice. A word in colour stays in the line that has its tokens; arrange the rest around it.
 - `=` shows a row that is translated already, `~` one that is translated elsewhere. Fit in with them, but don't answer them.
 
 ## Answer

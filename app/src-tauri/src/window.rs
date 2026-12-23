@@ -24,14 +24,23 @@ pub fn watched(app: &AppHandle) -> bool {
             .is_some_and(|window| window.is_focused().unwrap_or(false))
 }
 
-/// Show the window, in front of whatever else is open.
+/// Show the window, in front of whatever else is open. A click on a
+/// notification and a second start come from threads of their own, and a tray
+/// icon may only be touched from the main one.
 pub fn bring_back(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN) {
-        AWAY.store(false, Ordering::Relaxed);
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        app.remove_tray_by_id(TRAY);
+    let back = app.clone();
+    let asked = app.run_on_main_thread(move || {
+        if let Some(window) = back.get_webview_window(MAIN) {
+            AWAY.store(false, Ordering::Relaxed);
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            #[expect(clippy::disallowed_methods, reason = "this is the main thread")]
+            back.remove_tray_by_id(TRAY);
+        }
+    });
+    if let Err(error) = asked {
+        moru_core::warn!("the window did not come back: {error}");
     }
 }
 

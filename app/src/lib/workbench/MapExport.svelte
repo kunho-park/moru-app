@@ -5,6 +5,7 @@
   import Notice from './Notice.svelte';
   import { errorDetail, type Job } from './ipc';
   import { mapCause, mapText } from './mapCopy';
+  import { deliveryProblem } from './publication';
   import type { WorkbenchState } from './state.svelte';
   import { withheldCopy, withheldCount } from './withheld';
 
@@ -30,7 +31,7 @@
   <p class="factline">{wb.text.completedOnly}</p>
 {:else}
   <p class="factline"><strong title={`${job.source} → ${job.target}`}>{wb.languagePair(job)}</strong>{#if job.instance?.minecraft_version}<span>MC {job.instance.minecraft_version}</span>{/if}</p>
-  {#if problem}<Notice text={wb.text} notice={{ title: 'error', cause: mapCause(problem, wb.locale) ?? undefined, detail: problem }} />{/if}
+  {#if problem}<Notice text={wb.text} notice={{ title: 'error', cause: deliveryProblem(wb.locale, problem) ?? mapCause(problem, wb.locale) ?? undefined, detail: problem }} />{/if}
   {#if busy}<p class="factline" role="status">{text.saving}</p>{/if}
   <ExportReceipt {wb} {job} />
   {#if saved}

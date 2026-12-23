@@ -656,7 +656,8 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       const query = text(args.query)?.trim().toLocaleLowerCase();
       const rows = unitRows(pack.units, pack.scope)
         .filter(({ unit }) => !query || [unitName(unit, wb.locale), unit.root, ...unit.ids].some(name => name.toLocaleLowerCase().includes(query)));
-      card.summary = count('mods', rows.length);
+      card.summary = (job ? job.is_map : wb.checked?.map)
+        ? rows.slice(0, 4).map(({ unit }) => unitName(unit, wb.locale)).join(' · ') : count('mods', rows.length);
       return done({
         total: rows.length,
         mods: rows.slice(0, 40).map(({ unit, lines, existing, out }) => ({

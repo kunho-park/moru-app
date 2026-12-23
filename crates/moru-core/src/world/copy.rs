@@ -20,6 +20,7 @@ use super::scan::{self, Kind, Piece, Scanned, Touched, beside, external_file, is
 use super::text::{Answers, Unit};
 use super::visit::Found;
 use crate::archive;
+use crate::cause::at;
 use crate::output::{FileOutput, RefusedRow};
 use crate::structured::datapack::structure;
 
@@ -42,7 +43,7 @@ pub struct Copied {
 }
 
 fn failed(path: &Path) -> impl Fn(io::Error) -> String + '_ {
-    move |error| format!("world-destination: {}: {error}", path.display())
+    move |error| format!("world-destination: {}", at(path.display(), error))
 }
 
 /// Where the copy goes, when nothing is in its way.

@@ -15,6 +15,7 @@ use flate2::read::MultiGzDecoder;
 
 use super::{nbt::Tag, region};
 use crate::archive::is_safe_name;
+use crate::cause::at;
 use crate::golden::is_link;
 
 const LEVEL: &str = "level.dat";
@@ -361,7 +362,7 @@ impl Save {
 
     fn open_zip(path: &Path, prefix: String) -> Result<Self> {
         let path = path.canonicalize().map_err(|_| NOT_A_SAVE)?;
-        let unreadable = |error: io::Error| format!("world-invalid: {}: {error}", path.display());
+        let unreadable = |error: io::Error| format!("world-invalid: {}", at(path.display(), error));
         let stamp = metadata(&path).map_err(unreadable)?;
         let mut archive = open_zip(&path).map_err(unreadable)?;
         let mut files = Vec::new();
@@ -609,7 +610,7 @@ fn slashed(path: &Path) -> String {
 /// Hold the lock Minecraft holds while a world is open. Before 1.16 the file
 /// only had a time in it, and a save without one was never opened here.
 fn session(path: &Path) -> Result<Option<Session>> {
-    let failed = |error: io::Error| format!("world-open: {}: {error}", path.display());
+    let failed = |error: io::Error| format!("world-open: {}", at(path.display(), error));
     let stamp = match metadata(path) {
         Ok(stamp) => stamp,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -647,7 +648,7 @@ fn inventory(root: &Path) -> Result<Vec<Entry>> {
         }
         let folder = root.join(relative);
         let failed =
-            |path: &Path, error: io::Error| format!("world-invalid: {}: {error}", path.display());
+            |path: &Path, error: io::Error| format!("world-invalid: {}", at(path.display(), error));
         for entry in fs::read_dir(&folder).map_err(|error| failed(&folder, error))? {
             let entry = entry.map_err(|error| failed(&folder, error))?;
             let path = relative.join(entry.file_name());

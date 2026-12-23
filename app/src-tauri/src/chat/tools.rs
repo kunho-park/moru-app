@@ -638,7 +638,7 @@ pub(super) struct PackContents {
 
 impl Forwarded for PackContents {
     const NAME: &'static str = "pack_contents";
-    const DESCRIPTION: &'static str = "What the checked pack, or this conversation's job, holds by mod and by kind of text: lines to translate, lines already in the target language, and what is left out.";
+    const DESCRIPTION: &'static str = "What the checked pack, or this conversation's job, holds by mod and by kind of text: lines to translate, lines already in the target language, and what is left out. A map has lists such as its signs and books in place of mods.";
     const WAIT: Duration = SCAN;
 
     fn check(&self) -> Result<(), String> {
@@ -662,7 +662,7 @@ pub(super) enum TextPart {
 #[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LeaveOut {
-    /// Mods, by id or name from pack_contents.
+    /// Mods, or lists of a map, by id or name from pack_contents.
     #[serde(skip_serializing_if = "Option::is_none")]
     mods: Option<Vec<String>>,
     /// Kinds of text in every mod.

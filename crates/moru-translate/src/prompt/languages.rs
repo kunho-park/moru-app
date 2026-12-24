@@ -101,6 +101,7 @@ const KOREAN: &str = "- Leave out what Korean leaves out: 당신, 너, 그것, �
 - No English in Korean words: not `~에 의해`, `~을 가지고 있다`, `~하는 것이 가능하다`, `~되어진다`, `~할 수 있게 해 준다`, but the verb a Korean would use. Say what happens, not what a thing grants or provides: `체력이 서서히 회복됩니다`, not `체력 재생을 제공합니다`; `더 빨리 달립니다`, not `이동 속도 증가를 부여합니다`. Short sentences in Korean order, with the condition first.
 - A particle fits the sound before it. After `{{ARG}}` or `{{VAR}}`, which may end either way, write both: `{{ARG}}을(를)`, `{{ARG}}이(가)`, `{{ARG}}(으)로`. Not in what somebody says: there the particle is left out (`{{ARG}} 봤어?`).
 - Counting: number, then unit, behind the thing: `열쇠 3개`, `늑대 두 마리`.
+- A map that people download and play is a 맵 (`이 맵`, `맵 제작자`), never a 지도: that is the item. A modpack is a 모드팩.
 - How someone died is told as the game tells it: `{{ARG1}}이(가) {{ARG2}}에게 {{ARG3}}(으)로 살해당했습니다`. Where 에게 doesn't go with the verb, the killer is the subject: `{{ARG2}}이(가) {{ARG1}}을(를) 불태웠습니다`.";
 const KOREAN_NAMES: &str = "- Write what is only a sound in Hangul as it is pronounced, the names of characters too, but not user names. Do not mix halves: a name is translated whole or written by sound whole, unless that is how players say it. Mods and brands keep their own letters.
 - A weapon called Blade is a 검; 칼날 is only its edge.
@@ -110,7 +111,8 @@ const JAPANESE_VOICE: &str = "- Unless the pack's own notes say otherwise, expla
 - Whoever talks keeps one level and one first person: plain speech among friends and family, from children, in jokes and when somebody talks to himself; です・ます where one is polite to a guest, a customer or an audience. A diary is in plain past（`雨が降った`）, a notice ends in a noun（`立入禁止`）.";
 const JAPANESE: &str = "- Leave out what Japanese leaves out: あなた、それ、彼、彼女. No 〜することができます where 〜できます or the verb alone will do; no passive that only copies English.
 - 、。！？「」 in full width, digits in half width, no spaces between Japanese words.
-- Counting with the right counter: `鍵を3本`、`オオカミ2匹`.";
+- Counting with the right counter: `鍵を3本`、`オオカミ2匹`.
+- A map that people download and play is a マップ, never a 地図: that is the item.";
 const JAPANESE_NAMES: &str = "- Katakana for what the Japanese game or its players write in katakana, and for what is only a sound; everyday words in kanji (`霜の槌`, not a string of katakana for plain words). A name is one or the other as a whole where possible. ・ only between the parts of a person's name.";
 
 const CHINESE_VOICE: &str = "- Unless the pack's own notes say otherwise, the player is 你, never 您, and explanations are plain and short. Tasks, goals and buttons begin with a verb（`收集40盏灯笼`、`保存`）.

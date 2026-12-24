@@ -1,6 +1,7 @@
 @import 'tailwindcss';
 @import '../../design/fonts.css';
 @import '../../design/tokens.css';
+@import '../../design/app.css';
 
 /* Utilities point at the tokens (`bg-surface` → var(--surface)). Tailwind's own palette and scales are cleared so a
    colour that isn't a token can't slip in, and `reference` stops Tailwind emitting second copies of the values. */

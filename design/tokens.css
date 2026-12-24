@@ -1,6 +1,7 @@
 /* moru design tokens, shared by the desktop app (app/) and moru.gg. This file is the original; moru.gg keeps a
    byte-identical copy, so change both together. Every colour has a role; contrast ratios are WCAG 2 against --bg
-   (#201f1c in dark, #f6f4ed in light) unless noted. */
+   (#201f1c) unless noted. What only the desktop app has, its light theme and the sizes of its stage, is in
+   moru-app's design/app.css. */
 
 :root {
   color-scheme: dark;
@@ -114,78 +115,6 @@
   --header-h: 64px;
   --app-sidebar: 232px;   /* desktop: jobs list */
   --app-panel: 420px;     /* desktop: lanes / review / log / upload */
-
-  /* Stage & fluid type scale calibrated to html 15px */
-  --radius-stage: 12px;
-  --radius-row: 10px;
-  --chrome-h: 56px;
-  --stage-max: 66rem;
-  --drawer-w: 28rem;
-  --fs-xs: 0.8rem;        /* 12px */
-  --fs-sm: 0.8667rem;     /* 13px */
-  --fs-base: 1rem;        /* 15px */
-  --fs-md: 1.1333rem;     /* 17px */
-  --fs-lg: 1.3333rem;     /* 20px */
-  --fs-xl: 1.6rem;        /* 24px */
-  --fs-2xl: 2rem;         /* 30px */
-  --fs-3xl: 2.4rem;       /* 36px */
-  --fs-hero-num: 3.2rem;  /* 48px */
-  --ease-ui: cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-/* Warm paper light theme — scoped strictly to :root so child controls never collide */
-:root[data-theme='light'] {
-  color-scheme: light;
-
-  --bg-deep: #ede9df;
-  --bg: #f6f4ed;
-  --surface: #fdfcf9;
-  --surface-2: #f0ede3;
-  --surface-3: #e5e1d5;
-
-  --line-soft: #e6e2d6;
-  --line: #d4cfc0;
-  --line-strong: #b6b0a0;
-
-  --fg: #1d1c19;
-  --fg-2: #434139;
-  --fg-muted: #605d53;
-  --fg-subtle: #6d695e;
-  --fg-faint: #a6a092;
-
-  --cream: #4b4231;
-  --cream-strong: #373023;
-  --cream-soft: #eae4d6;
-  --on-cream: #faf8f2;
-
-  --sage: #4a7324;
-  --sage-strong: #3d601d;
-  --sage-soft: #e6f0db;
-  --on-sage: #fbfcf9;
-
-  --ok: #3e691c;
-  --warn: #945f0a;
-  --danger: #b53b29;
-  --info: #295c91;
-  --star: #9f6d0d;
-
-  --warn-soft: #f7eedc;
-  --danger-soft: #f7e8e5;
-  --info-soft: #e6eff7;
-
-  --tone-1: #996538;
-  --tone-2: #4b7534;
-  --tone-3: #416890;
-  --tone-4: #96495f;
-  --tone-5: #685499;
-
-  --scrim: rgb(29 28 25 / 0.42);
-  --shadow-pop: 0 22px 52px -20px rgb(29 28 25 / 0.2), 0 0 0 1px rgb(29 28 25 / 0.08);
-}
-
-:root[data-theme='light'] ::selection {
-  background: rgb(75 66 49 / 0.22);
-  color: var(--fg);
 }
 
 @media (min-width: 768px) {

@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from 'bun:test';
+import { afterEach, expect, test } from 'bun:test';
 import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import { flowCopy, problemText } from './flowCopy';
@@ -49,7 +49,8 @@ const job: Job = {
   apply: true, applied: false, created_ms: 1, updated_ms: 2,
 };
 
-beforeEach(() => stored.clear());
+// After each, not before: the other files run in this process and would read what is left.
+afterEach(() => stored.clear());
 
 async function opened(jobs: Job[] = [], answers: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
   const calls: { command: string; args: Record<string, unknown> }[] = [];

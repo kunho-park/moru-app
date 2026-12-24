@@ -23,6 +23,11 @@ use crate::{lock, path_text};
 
 pub(crate) use claude_code::PROVIDER;
 
+/// Whether this app offers Claude Code. A product that runs it needs its maker
+/// to agree to Anthropic's commercial terms first:
+/// <https://code.claude.com/docs/en/legal-and-compliance>
+pub(crate) const OFFERED: bool = false;
+
 /// `claude_path` for the one inside Windows' Linux. No path is only a word.
 const IN_WSL: &str = "wsl";
 /// Less than the program waits, so that the person hears why.

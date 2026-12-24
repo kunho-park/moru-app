@@ -57,7 +57,6 @@
 AI가 하나 있어야 해요. 내 컴퓨터에 이미 있는 것을 찾아서 어떤 걸로 할지 물어봐요.
 
 - **ChatGPT 요금제**(무료 포함): OpenAI의 공식 로그인
-- **Claude 요금제:** 내 컴퓨터에 깔린 [Claude Code](https://code.claude.com/docs/ko/setup)
 - **API 키:** OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax 등
 - **내 컴퓨터의 모델:** Ollama, LM Studio, vLLM, llama.cpp, LiteLLM, 그리고 OpenAI 호환 서버
 
@@ -93,8 +92,7 @@ Electron으로 만든 moru 1.x는 1.6.0이 마지막이에요. moru 2는 따로 
 
 - 시작 화면의 금액은 상한이에요. 호출을 보내기 전에 최대로 들 수 있는 돈을 잡아 두고 실제로 쓴 만큼 정산해요. 실패했어도 과금된 몫은 세요.
   다음 호출이 상한에 들어가지 않으면 멈추고 물어봐요.
-- 구독 한도가 돈으로 바뀌는 일은 없어요. 한도를 다 쓰면 풀릴 때까지 기다리고, 원하면 다른 AI로 이어 가요. Claude Code에 Console이나
-  엔터프라이즈 계정으로 로그인했다면 쓴 만큼 청구되고, 시작하기 전에 조직 이름이 보여요.
+- 구독 한도가 돈으로 바뀌는 일은 없어요. 한도를 다 쓰면 풀릴 때까지 기다리고, 원하면 다른 AI로 이어 가요.
 - 단가를 모르면 무료가 아니라 *단가 미확인*이라고 해요. 상한을 지킬 수 없는 모델은 상한을 건 채로 시작할 수 없어요.
 - *느긋하게*를 켜면 Anthropic이나 OpenAI의 배치 API로 보내서 약 반값이에요. 최대 하루가 걸릴 수 있어요.
 - 호출 도중에 앱이 강제로 꺼지면 그 비용이 기록에서 빠질 수 있어요. 정확한 금액은 제공자의 사용 내역에서 확인해 주세요.
@@ -170,7 +168,6 @@ cargo test
 cargo run -p moru-cli -- golden check                           # 1.4.0이 낸 결과와 비교
 cargo run --release -p moru-cli -- scan 모드팩/폴더 --timings
 cargo run -p moru-cli -- translate 모드팩/폴더 --target ko_kr --model anthropic/claude-sonnet-4-5
-cargo run -p moru-cli -- translate 맵.zip --target ko_kr --model claude-code/haiku   # 내 컴퓨터에 깔린 Claude Code
 (cd app && bun install && bun x tauri dev)                       # 네이티브 앱. bun run dev는 화면만 열어요
 ```
 

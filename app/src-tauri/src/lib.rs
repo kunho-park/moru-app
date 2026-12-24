@@ -517,7 +517,7 @@ impl Workbench {
         );
         let codex = codex::Codex::new(!environment.portable(), &data, model_transport.clone());
         let claude = claude_code::Claude::new(
-            !environment.portable(),
+            claude_code::OFFERED && !environment.portable(),
             &data,
             &preferences.settings.claude_path,
         );

@@ -285,8 +285,10 @@
           <ProviderAccounts {wb} {plan} owner={signInOwner} active={provider.trim() === plan.provider} disabled={busy}
             onPick={() => usePlan(plan.provider)} onCodex={codexInstead} />
         {/each}
-        <ClaudeCodeAccount {wb} claude={plans.claude} owner={signInOwner} active={provider.trim() === plans.claude.provider}
-          disabled={busy} onPick={() => usePlan(plans.claude.provider)} />
+        {#if plans.claude.account && plans.claude.account !== 'unavailable'}
+          <ClaudeCodeAccount {wb} claude={plans.claude} owner={signInOwner} active={provider.trim() === plans.claude.provider}
+            disabled={busy} onPick={() => usePlan(plans.claude.provider)} />
+        {/if}
       </div>
     </section>
 

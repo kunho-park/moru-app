@@ -60,7 +60,6 @@ restart it, never in the middle of a translation.
 You need one AI. moru looks for what your computer already has and asks which to use:
 
 - **a ChatGPT plan**, the free one included, through OpenAI's own sign-in
-- **a Claude plan**, through the [Claude Code](https://code.claude.com/docs/en/setup) installed on your computer
 - **an API key:** OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Groq, OpenRouter, Qwen, Kimi, GLM, MiniMax and more
 - **a model on your computer:** Ollama, LM Studio, vLLM, llama.cpp or LiteLLM, or any OpenAI-compatible server
 
@@ -99,8 +98,7 @@ moru 1.x, the Electron app, is retired; 1.6.0 was its last update. moru 2 is a s
 - The price on the start screen is a ceiling. moru reserves the most a call can cost before it sends it and settles at what was
   used, failed calls included. If the next one wouldn't fit, the job pauses and asks.
 - A plan's limit is never turned into a bill. When it is used up, moru waits for it to open again, or goes on with another AI if
-  you say so. Claude Code signed in with a Console or enterprise account is billed per use, and moru shows the organization's name
-  before anything runs.
+  you say so.
 - An unknown price is called unknown, not free: a model without a price can't be started under a ceiling it couldn't keep.
 - *Slow mode* sends the work through Anthropic's or OpenAI's batch API at about half the price. It can take up to a day.
 - If the app is killed in the middle of a call, that call can be missing from the record. Your provider's bill is the last word.
@@ -181,7 +179,6 @@ cargo test
 cargo run -p moru-cli -- golden check                           # compare with 1.4.0's recorded behaviour
 cargo run --release -p moru-cli -- scan path/to/modpack --timings
 cargo run -p moru-cli -- translate path/to/modpack --target ko_kr --model anthropic/claude-sonnet-4-5
-cargo run -p moru-cli -- translate path/to/map.zip --target ko_kr --model claude-code/haiku   # the Claude Code installed here
 (cd app && bun install && bun x tauri dev)                       # native workbench (bun run dev starts only the web UI)
 ```
 

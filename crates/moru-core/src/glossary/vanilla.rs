@@ -130,10 +130,11 @@ pub fn lang_file(locale: &str) -> Option<IndexMap<String, String>> {
 }
 
 /// Key kinds whose `<kind>.minecraft.<id>` entries name the game's content,
-/// the names a mod's text may borrow, and `attribute.name.<id>` what a
-/// player has more or less of. Deeper keys under them are interface pieces:
-/// firework colours (`Red`), bundle states (`Empty`), pattern blurbs.
-const CONTENT_KINDS: [&str; 7] = [
+/// the names a mod's text may borrow, `attribute.name.<id>` what a player has
+/// more or less of and `gameMode.<id>` how one plays. Deeper keys under them
+/// are interface pieces: firework colours (`Red`), bundle states (`Empty`),
+/// pattern blurbs.
+const CONTENT_KINDS: [&str; 8] = [
     "block",
     "item",
     "entity",
@@ -141,6 +142,7 @@ const CONTENT_KINDS: [&str; 7] = [
     "enchantment",
     "biome",
     "attribute",
+    "gameMode",
 ];
 
 /// Kinds whose one-word names are everyday words: `Infested`, `Speed` or
@@ -148,11 +150,12 @@ const CONTENT_KINDS: [&str; 7] = [
 const EVERYDAY_KINDS: [&str; 4] = ["effect", "enchantment", "biome", "attribute"];
 
 /// What the game itself calls so is no name anybody uses for it.
-const TECHNICAL: [&str; 4] = [
+const TECHNICAL: [&str; 5] = [
     "entity.minecraft.interaction",
     "entity.minecraft.item",
     "entity.minecraft.marker",
     "entity.minecraft.player",
+    "gameMode.changed",
 ];
 
 /// Other names of the game that a text uses for something else as often: a
@@ -218,6 +221,7 @@ impl Game {
             let mut parts = key.split('.').take(if trade { 3 } else { usize::MAX });
             let kind = match (parts.next(), parts.next(), parts.next(), parts.next()) {
                 (Some("attribute"), Some("name"), Some(_), _) => Some("attribute"),
+                (Some("gameMode"), Some(_), None, _) => Some("gameMode"),
                 (Some(kind), Some("minecraft"), Some(_), None) => Some(kind),
                 _ => None,
             };
@@ -244,16 +248,19 @@ impl Game {
     }
 
     /// Whether `text` is the game's name for a block, item, entity, effect,
-    /// enchantment or biome, not an interface string such as `Hold`.
+    /// enchantment, biome or game mode, not an interface string such as `Hold`.
     pub fn names(&self, text: &str) -> bool {
         self.names.contains_key(text)
     }
 
     /// What `text` names in the game: `block`, `item`, `mob`, `effect`,
-    /// `enchantment`, `biome` or `attribute`.
+    /// `enchantment`, `biome`, `attribute` or `game mode`.
     pub fn kind(&self, text: &str) -> Option<&'static str> {
-        let kind = CONTENT_KINDS[*self.names.get(text)?];
-        Some(if kind == "entity" { "mob" } else { kind })
+        Some(match CONTENT_KINDS[*self.names.get(text)?] {
+            "entity" => "mob",
+            "gameMode" => "game mode",
+            kind => kind,
+        })
     }
 
     /// Whether the game's name `text` is a word any sentence may use.

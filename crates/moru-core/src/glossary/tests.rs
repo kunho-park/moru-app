@@ -427,13 +427,25 @@ fn the_game_names_its_content_not_its_interface() {
         "The End",
         "Sharpness",
         "Leatherworker",
+        "Survival Mode",
     ] {
         assert!(game.names(name), "{name}");
     }
+    assert_eq!(game.kind("Creative Mode"), Some("game mode"));
     assert!(game.is_everyday("Mason") && !game.is_everyday("Villager"));
     // Options, colours, menus and pieces under content keys
     // (`item.minecraft.firework_star.red`, `item.minecraft.bundle.empty`).
-    for text in ["Hold", "Right", "Upgrade", "Red", "Empty", "Thing", "Dyed"] {
+    for text in [
+        "Hold",
+        "Right",
+        "Upgrade",
+        "Red",
+        "Empty",
+        "Thing",
+        "Dyed",
+        "Survival",
+        "Your game mode has been updated to %s",
+    ] {
         assert!(!game.names(text), "{text}");
     }
     assert!(game.defines("item.minecraft.diamond"));

@@ -14,6 +14,8 @@ pub const YELLOW: Rgb = [240, 230, 40];
 pub const ORANGE: Rgb = [250, 160, 30];
 /// Nothing here has it but what is drawn in it.
 pub const PINK: Rgb = [230, 20, 220];
+/// What is around a button.
+pub const FRAME: Rgb = [215, 110, 60];
 
 impl Image {
     pub fn painted(width: u32, height: u32, colour: impl Fn(u32, u32) -> [u8; 4]) -> Self {
@@ -42,6 +44,29 @@ impl Image {
             let [r, g, b] = [70.0, 90.0, 40.0].map(|c| (c * (0.5 + light)) as u8);
             [r + (wave(0.05, 0.03) * 60.0) as u8, g, b, 255]
         })
+    }
+
+    /// Boards in a frame, lighter in the middle and with a line between two of
+    /// them, as somebody draws a button pixel by pixel.
+    pub fn button() -> Self {
+        Self::painted(64, 64, |x, y| {
+            let far = (x as f32 - 32.0).hypot((y as f32 - 32.0) * 1.4);
+            let [r, g, b] = match () {
+                () if x < 6 || x >= 58 || y < 8 || y >= 56 => FRAME,
+                () if (y == 20 || y == 44) && far > 26.0 => [200, 80, 40],
+                () if y == 20 || y == 44 || far > 30.0 => [235, 170, 75],
+                () if far > 22.0 => [240, 190, 120],
+                () => [250, 210, 160],
+            };
+            [r, g, b, 255]
+        })
+    }
+
+    /// Something with a line around it, on a button from `top` down.
+    pub fn tool(&mut self, top: u32, line: Rgb) {
+        self.block([24, top, 40, top + 18], line);
+        self.block([25, top + 1, 39, top + 14], YELLOW);
+        self.block([25, top + 14, 39, top + 17], [215, 70, 0]);
     }
 
     /// Fill the part from `left` and `top` up to `right` and `bottom`.
@@ -108,6 +133,21 @@ pub fn words(text: &'static str, x: f32, y: f32, square: f32, colour: Rgb) -> Le
         depth: None,
         soft: false,
     }
+}
+
+/// Words on a button, with a shadow in the colour of its frame or in two
+/// colours, and the line around a drawing that goes with each.
+pub fn on_a_button(text: &'static str) -> [(&'static str, Lettering, Rgb); 2] {
+    let plain = words(text, 9.0, 17.0, 2.0, WHITE);
+    let raised = Lettering {
+        depth: Some((FRAME, (0.0, 1.0))),
+        ..plain.clone()
+    };
+    let halved = Lettering {
+        fill: vec![[137, 30, 43], [196, 36, 48]],
+        ..plain
+    };
+    [("raised", raised, WHITE), ("halved", halved, [93, 44, 40])]
 }
 
 /// A word in every look there is.

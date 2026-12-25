@@ -97,6 +97,32 @@ fn a_box_a_little_wrong_is_put_right() {
     }
 }
 
+/// A box far too narrow, too high and to one side of the letters, as when it
+/// was told in another order: all of them are found or it stays as it was.
+#[test]
+fn a_box_is_never_moved_by_half() {
+    let one = words("HOTEL", 40.0, 40.0, 3.0, WHITE);
+    for (ground, plate) in grounds() {
+        let image = plate.clone().with(&[&one]);
+        let truth = reading(&image, &[&one]);
+        for by in [
+            [40.0, -20.0, 4.0, -2.0],
+            [55.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -55.0, 0.0],
+        ] {
+            let told = moved(&truth, by);
+            let mut found = told.clone();
+            settle(&image, &mut found);
+            assert!(
+                off(&found, &truth) < 2.0 || found == told,
+                "{by:?} on {ground}: {:?} is {} off",
+                found.pieces[0].bounds,
+                off(&found, &truth)
+            );
+        }
+    }
+}
+
 #[test]
 fn every_line_of_a_list_finds_its_own_letters() {
     for (ground, plate) in grounds() {

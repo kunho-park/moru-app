@@ -72,6 +72,15 @@ impl Mask {
         within.then(|| y as usize * self.width + x as usize)
     }
 
+    /// Whether two parts of a picture are less than `reach` apart.
+    pub fn is_near(&self, other: &Mask, reach: u32) -> bool {
+        let near = |low: u32, size: usize, other: u32, its: usize| {
+            low < other + its as u32 + reach && other < low + size as u32 + reach
+        };
+        near(self.left, self.width, other.left, other.width)
+            && near(self.top, self.height, other.top, other.height)
+    }
+
     pub fn has(&self, x: i64, y: i64) -> bool {
         self.index(x, y).is_some_and(|at| self.on[at])
     }

@@ -4,6 +4,7 @@
 //!
 //! Nothing here knows what the picture is for, reads a file or asks a model.
 
+mod art;
 mod colour;
 mod draw;
 mod fill;

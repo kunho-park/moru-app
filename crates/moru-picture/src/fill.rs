@@ -1,5 +1,7 @@
 //! What was behind the letters.
 
+use std::collections::HashSet;
+
 use crate::Image;
 use crate::colour::Lab;
 use crate::find::Old;
@@ -10,24 +12,23 @@ use crate::near::Ground;
 /// nothing, one colour, the picture without its lettering, or else more of
 /// what is around them.
 pub(crate) fn clear(image: &mut Image, olds: &[&Old], plate: Option<&Image>) {
-    let mut holes: Vec<&Mask> = Vec::new();
-    for Old { mask, ground, .. } in olds {
-        match (ground, plate) {
+    let mut holes: Vec<&Old> = Vec::new();
+    for old in olds {
+        match (old.ground, plate) {
             (Ground::Clear(colour) | Ground::Flat(colour), _) => {
-                paint(image, mask, |_, _| *colour);
+                paint(image, &old.mask, |_, _| colour);
             }
-            (Ground::Picture, Some(plate)) => paint(image, mask, |x, y| plate.at(x, y)),
-            (Ground::Picture, None) => holes.push(mask),
+            (Ground::Picture, Some(plate)) => paint(image, &old.mask, |x, y| plate.at(x, y)),
+            (Ground::Picture, None) => holes.push(old),
         }
     }
     // The letters of a piece are not what is behind the one beside it.
-    while let Some((mask, others)) = holes.split_first() {
-        let around = Around::of(image, mask, others);
+    for (at, old) in holes.iter().enumerate() {
+        let around = Around::of(image, old, &holes[at + 1..]);
         let cells = around.filled();
-        paint(image, mask, |x, y| {
+        paint(image, &old.mask, |x, y| {
             cells[(y - around.top) as usize * around.width + (x - around.left) as usize]
         });
-        holes = others.to_vec();
     }
 }
 
@@ -52,21 +53,30 @@ struct Around {
 /// Up to this many pixels are filled with the texture around them; a larger
 /// hole only gets its colours.
 const TEXTURED: usize = 14_000;
+/// With no more colours around it, a picture was made pixel by pixel.
+const FEW: usize = 64;
 /// A patch is this many pixels to every side of its middle.
 const PATCH: i64 = 3;
 
 impl Around {
-    fn of(image: &Image, mask: &Mask, others: &[&Mask]) -> Self {
+    fn of(image: &Image, old: &Old, others: &[&Old]) -> Self {
         const MARGIN: u32 = 28;
+        let mask = &old.mask;
         let left = mask.left.saturating_sub(MARGIN);
         let top = mask.top.saturating_sub(MARGIN);
         let right = (mask.left + mask.width as u32 + MARGIN).min(image.width);
         let bottom = (mask.top + mask.height as u32 + MARGIN).min(image.height);
         let places = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
         let in_hole = |(x, y)| mask.has(i64::from(x), i64::from(y));
+        // A drawing beside the letters ends there, and does not go on behind
+        // them.
+        let unknown = others.iter().map(|other| &other.mask).chain([&old.drawing]);
+        let unknown: Vec<&Mask> = unknown
+            .filter(|other| other.is_near(mask, MARGIN))
+            .collect();
         let in_any = |(x, y)| {
-            let mut others = others.iter();
-            others.any(|other| other.has(i64::from(x), i64::from(y)))
+            let mut unknown = unknown.iter();
+            unknown.any(|other| other.has(i64::from(x), i64::from(y)))
         };
         Around {
             left,
@@ -80,12 +90,74 @@ impl Around {
     }
 
     fn filled(&self) -> Vec<[u8; 4]> {
+        let known = self.cells.iter().zip(&self.missing);
+        let known = known
+            .filter(|(_, missing)| !**missing)
+            .map(|(cell, _)| cell);
+        let mut colours = HashSet::new();
+        if known.into_iter().all(|cell| {
+            colours.insert(cell);
+            colours.len() <= FEW
+        }) {
+            return self.nearest();
+        }
         let smooth = self.smooth();
         let holes = self.hole.iter().filter(|hole| **hole).count();
         match holes <= TEXTURED {
             true => self.textured(smooth),
             false => smooth,
         }
+    }
+
+    /// What is made of few colours goes on along the row or the column where
+    /// both ends of a gap are alike, as boards and frames do, and else as the
+    /// nearest pixel is.
+    fn nearest(&self) -> Vec<[u8; 4]> {
+        let (width, height) = (self.width as i64, self.height as i64);
+        let beside = |at: usize, (dx, dy): (i64, i64)| {
+            let (x, y) = (at as i64 % width + dx, at as i64 / width + dy);
+            let within = (0..width).contains(&x) && (0..height).contains(&y);
+            within.then_some((y * width + x) as usize)
+        };
+        // The first known pixel to one side, and how far it is to it.
+        let seek = |at: usize, step: (i64, i64)| {
+            let way = std::iter::successors(beside(at, step), |at| beside(*at, step));
+            (1u32..).zip(way).find(|(_, at)| !self.missing[*at])
+        };
+        // Whether a line one pixel wide runs through a pixel, as between two
+        // boards.
+        let is_line = |at: usize, (dx, dy): (i64, i64)| {
+            [(dy, dx), (-dy, -dx)].into_iter().all(|step| {
+                let other = beside(at, step).filter(|at| !self.missing[*at]);
+                other.is_some_and(|other| self.cells[other] != self.cells[at])
+            })
+        };
+        let known = |at: usize| {
+            let ways = [[(-1, 0), (1, 0)], [(0, -1), (0, 1)]];
+            let ends = ways.map(|way| way.map(|step| seek(at, step)));
+            let across = ways.iter().zip(&ends).filter_map(|(way, ends)| {
+                let [Some(one), Some(other)] = ends else {
+                    return None;
+                };
+                let nearer = one.min(other).1;
+                match is_line(one.1, way[0]) && is_line(other.1, way[0]) {
+                    true => Some((0, nearer)),
+                    false if self.cells[one.1] == self.cells[other.1] => {
+                        Some((one.0 + other.0, nearer))
+                    }
+                    false => None,
+                }
+            });
+            let near = ends.iter().flatten().flatten().copied();
+            across.min().or(near.min())
+        };
+        let mut out = self.cells.clone();
+        for at in (0..out.len()).filter(|at| self.hole[*at]) {
+            if let Some((_, known)) = known(at) {
+                out[at] = self.cells[known];
+            }
+        }
+        out
     }
 
     /// Shrink what is known until nothing is missing, then let every missing
@@ -146,72 +218,76 @@ impl Around {
             return smooth;
         }
         let stride = sources.len().div_ceil(9_000);
+        let sources: Vec<usize> = sources.into_iter().step_by(stride).collect();
         let lab = |[r, g, b, a]: [u8; 4]| (a >= 128).then(|| Lab::of([r, g, b]));
-        let offsets: Vec<i64> = steps.iter().map(|(dx, dy)| dy * width + dx).collect();
         let mut out = smooth;
         let mut labs: Vec<Option<Lab>> = out.iter().map(|cell| lab(*cell)).collect();
         let mut open = self.missing.clone();
+        // The patch around a pixel as far as there is one.
+        let patch = |of: usize| {
+            let (x, y) = (of as i64 % width, of as i64 / width);
+            let places = steps.iter().map(move |(dx, dy)| (x + dx, y + dy));
+            let within = |(x, y): &(i64, i64)| (0..width).contains(x) && (0..height).contains(y);
+            places.filter(within).map(|(x, y)| at(x, y))
+        };
+        let mut left: Vec<usize> = (0..open.len()).filter(|at| self.hole[*at]).collect();
+        // How much is known around each of them.
+        let mut known = vec![0u8; open.len()];
+        for hole in &left {
+            known[*hole] = patch(*hole).filter(|at| !open[*at]).count() as u8;
+        }
         loop {
-            // How much is known around each pixel at the edge of the hole.
-            let mut edge: Vec<(usize, usize)> = Vec::new();
-            for hole in (0..open.len()).filter(|at| open[*at] && self.hole[*at]) {
-                let (x, y) = (hole as i64 % width, hole as i64 / width);
-                let known = steps.iter().filter(|(dx, dy)| {
-                    let (x, y) = (x + dx, y + dy);
-                    (0..width).contains(&x) && (0..height).contains(&y) && !open[at(x, y)]
-                });
-                let known = known.count();
-                if known > 0 {
-                    edge.push((known, hole));
-                }
-            }
+            left.retain(|hole| open[*hole]);
+            let edge = left.iter().map(|hole| (known[*hole], *hole));
+            let mut edge: Vec<(u8, usize)> = edge.filter(|(known, _)| *known > 0).collect();
             edge.sort_unstable_by(|a, b| b.cmp(a));
             let Some(&(most, _)) = edge.first() else {
                 break;
             };
-            for (known, hole) in edge {
-                if known * 10 < most * 9 {
+            for (much, hole) in edge {
+                if u32::from(much) * 10 < u32::from(most) * 9 {
                     break;
                 }
                 if !open[hole] {
                     continue;
                 }
+                // What is known first: it tells soonest what does not go on
+                // from there.
+                let (new, old): (Vec<usize>, Vec<usize>) = patch(hole).partition(|at| open[*at]);
+                let counts = old.iter().map(|at| (at, 1.0));
+                let inside = counts.chain(new.iter().map(|at| (at, 0.12)));
+                let inside: Vec<(usize, Option<Lab>, f32)> =
+                    inside.map(|(at, much)| (*at, labs[*at], much)).collect();
                 let (x, y) = (hole as i64 % width, hole as i64 / width);
-                let inside: Vec<(i64, bool)> = steps
-                    .iter()
-                    .zip(&offsets)
-                    .filter(|((dx, dy), _)| {
-                        (0..width).contains(&(x + dx)) && (0..height).contains(&(y + dy))
-                    })
-                    .map(|(_, offset)| (*offset, open[(hole as i64 + offset) as usize]))
-                    .collect();
                 let mut best = (f32::MAX, sources[0]);
-                for source in sources.iter().copied().step_by(stride) {
-                    let mut far = 0.0;
-                    for (offset, open) in &inside {
-                        let here = labs[(hole as i64 + offset) as usize];
-                        let there = labs[(source as i64 + offset) as usize];
-                        let apart = match (here, there) {
-                            (Some(here), Some(there)) => here.distance(there),
-                            (None, None) => 0.0,
-                            // At the end of a picture its colours matter more.
-                            _ => 0.15,
-                        };
-                        far += apart * apart * if *open { 0.12 } else { 1.0 };
+                for source in &sources {
+                    // Of two as good ones the nearer has more to do with it.
+                    let (sx, sy) = (*source as i64 % width, *source as i64 / width);
+                    let mut far = (sx - x).abs().max((sy - y).abs()) as f32 * 0.0004;
+                    for (at, here, much) in &inside {
+                        let there = labs[at + source - hole];
+                        far += much
+                            * match (here, there) {
+                                (Some(here), Some(there)) => here.squares(there),
+                                (None, None) => 0.0,
+                                // At the end of a picture its colours matter
+                                // more.
+                                _ => 0.0225,
+                            };
                         if far >= best.0 {
                             break;
                         }
                     }
                     if far < best.0 {
-                        best = (far, source);
+                        best = (far, *source);
                     }
                 }
-                for (offset, _) in inside.into_iter().filter(|(_, open)| *open) {
-                    let to = (hole as i64 + offset) as usize;
-                    let from = (best.1 as i64 + offset) as usize;
+                for to in new {
+                    let from = to + best.1 - hole;
                     out[to] = self.cells[from];
                     labs[to] = labs[from];
                     open[to] = false;
+                    patch(to).for_each(|at| known[at] += 1);
                 }
             }
         }

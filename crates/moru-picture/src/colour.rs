@@ -58,8 +58,18 @@ impl Lab {
     }
 
     pub fn distance(self, other: Lab) -> f32 {
+        self.squares(other).sqrt()
+    }
+
+    /// The distance times itself.
+    pub fn squares(self, other: Lab) -> f32 {
         let squares = self.0.iter().zip(other.0).map(|(a, b)| (a - b) * (a - b));
-        squares.sum::<f32>().sqrt()
+        squares.sum()
+    }
+
+    /// What it has in common with the colours that look the same.
+    pub fn cell(self) -> [i16; 3] {
+        self.0.map(|c| (c * 50.0).floor() as i16)
     }
 
     /// Whether it is one of `colours`, or part one and part another, as a

@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use moru_core::world::MapSource;
 use moru_llm::Effort;
+use moru_translate::pictures::Readings;
 use moru_translate::{
     JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Preset, Quality, ReviewDepth, Scope,
     UsageTotals,
@@ -439,6 +440,8 @@ pub struct Job {
     again: bool,
     /// What it took of the limits of the plans that translated it.
     plan_use: Vec<jobs::PlanUse>,
+    /// Pictures that stay as they are because no model could read them.
+    pictures_unread: usize,
 }
 
 /// Each lease's key, with the control of one that is a run.
@@ -1076,6 +1079,7 @@ impl Workbench {
             again: jobs::reads_again(job),
             after: self.after_view(job),
             plan_use: jobs::plan_use(job),
+            pictures_unread: Readings::load(job).map_or(0, |pictures| pictures.unread.len()),
         })
     }
 

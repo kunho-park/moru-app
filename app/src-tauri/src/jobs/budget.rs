@@ -132,6 +132,15 @@ impl Chains {
             .unwrap_or(Pays::Nothing)
     }
 
+    /// Whether a run has somebody to read pictures: a role whose stand-ins
+    /// see too, as whichever is asked gets the picture.
+    pub(super) fn sees(&self) -> bool {
+        ROLES
+            .into_iter()
+            .map(|role| self.of(role))
+            .any(|chain| !chain.is_empty() && chain.iter().all(|(model, _)| model.accepts_images()))
+    }
+
     /// A model that may bill at a price nobody knows.
     pub(super) fn unpriced(&self) -> Option<String> {
         self.members()
@@ -201,6 +210,11 @@ impl Chains {
         limit: Option<u32>,
         before: &Before,
     ) -> Quote {
+        let mut work = work.clone();
+        if !self.sees() {
+            work.pictures = 0;
+        }
+        let work = &work;
         let own = estimate(work, options, |role| {
             let member = self.of(role).first()?;
             Some(self.price(role, member, 0))
@@ -255,6 +269,7 @@ impl Chains {
             minutes: (!self.slow && estimate.minutes.1 > 0.0).then_some(estimate.minutes),
             asks_first: pays == Pays::Money
                 && (unpriced.is_some() || most > limit.map_or(CHAT_LIMIT_USD, f64::from)),
+            sees: self.sees(),
             unpriced,
         }
     }

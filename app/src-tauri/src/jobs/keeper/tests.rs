@@ -511,6 +511,7 @@ fn a_run_holds_to_the_cap_that_was_shown_whatever_it_costs_now() {
         unpriced: unknown.then(|| "custom/fixture".to_owned()),
         minutes: None,
         asks_first: false,
+        sees: true,
     };
     let shown = |cap_usd, unpriced| Approved::new(SeenPrice { cap_usd, unpriced }, None);
 

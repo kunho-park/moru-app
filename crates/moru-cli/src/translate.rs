@@ -12,6 +12,7 @@ use moru_core::scanner::minecraft_version;
 use moru_core::world::{self, MapWay};
 use moru_runtime::pictures::{self, FontShelf};
 use moru_translate::job::now_ms;
+use moru_translate::pictures::Readings;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::scope;
 use moru_translate::{
@@ -333,6 +334,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         })),
         "map": copied,
         "map_pack": packed,
+        "pictures_unread": Readings::load(&job).map_or(0, |pictures| pictures.unread.len()),
     });
     println!(
         "{}",

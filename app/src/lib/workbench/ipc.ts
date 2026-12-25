@@ -188,6 +188,8 @@ export type Job = {
   again?: boolean;
   /** What it took of a plan's limits, in percent, where its provider says: the person's own use counts too. */
   plan_use?: PlanUse[];
+  /** Pictures that stay as they are because no model could read them. */
+  pictures_unread?: number;
   created_ms: number;
   updated_ms: number;
 };
@@ -231,6 +233,8 @@ export type After = Record<FinishStep, StepView> & {
 export type Quote = {
   lines: number; pays: 'nothing' | 'plan' | 'money'; expected_usd: number | null; cap_usd: number | null;
   spent_usd: number; unpriced: string | null; minutes: [number, number] | null; asks_first: boolean;
+  /** One of its models sees. Without one the pictures stay as they are. */
+  sees?: boolean;
 };
 export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | null };
 /** The choices a run starts with and the price its button showed; one left out is the person's usual. */

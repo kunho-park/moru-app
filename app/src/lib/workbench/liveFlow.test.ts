@@ -977,3 +977,30 @@ test('ScopePreview ways update both map way cards when toggling a kind', async (
   await flow.setScope({ kinds: ['pictures'] });
   expect(flow.start?.ways).toEqual(updatedWays);
 });
+
+test('pictures no model could read are told and read on a press', async () => {
+  const unread: Job = { ...ended, pictures_unread: 3 };
+  const { flow, orders } = await opened([unread], { job_quote: () => ({ ...quote, lines: 0, cap_usd: 0.4, sees: true }) });
+  flow.openJob(unread.id);
+  await Bun.sleep(1);
+  expect(flow.done?.picturesUnread).toMatchObject({ count: 3, sees: true, problem: null });
+  await flow.readPictures();
+  expect(orders('resume_job')).toEqual([{ id: unread.id, order: { capUsd: 0.4, unpriced: false } }]);
+
+  // Nothing is said where all of them were read, and an AI that can't see is named as the reason.
+  const read = await opened([ended]);
+  read.flow.openJob(ended.id);
+  await Bun.sleep(1);
+  expect(read.flow.done?.picturesUnread).toBeNull();
+  const blind = await opened([unread], { job_quote: () => ({ ...quote, sees: false }) });
+  blind.flow.openJob(unread.id);
+  await Bun.sleep(1);
+  expect(blind.flow.done?.picturesUnread?.sees).toBe(false);
+});
+
+test('an AI that cannot see says so before the start', async () => {
+  const offers = scan.offers!.map(offer => ({ ...offer, quote: { ...offer.quote, sees: false } }));
+  const { flow } = await opened([], { scan_selected: () => ({ ...scan, pictures: 11, offers }) });
+  await flow.pickFolder();
+  expect(flow.start?.offers?.every(offer => offer.blind)).toBe(true);
+});

@@ -115,6 +115,52 @@ fn a_maps_ending_and_its_other_files_of_text_are_translated_in_its_pack() {
 }
 
 #[test]
+fn what_a_pack_calls_its_sounds_and_says_in_an_overlay_is_text_too() {
+    let world = small(4189, "1.21.4", "", "say hi");
+    let sounds = r#"{"door.creak":{"subtitle":"A door creaks","sounds":["castle:creak"]},
+        "door.slam":{"subtitle":"Slam","sounds":[]},"door.knock":{"subtitle":"castle.sound.knock","sounds":[]}}"#;
+    let ending = "The gate is open.\n";
+    let pack = zipped(&[
+        ("pack.mcmeta", br#"{"pack":{"pack_format":46}}"#),
+        ("assets/castle/sounds.json", sounds.as_bytes()),
+        ("winter/assets/minecraft/texts/end.txt", ending.as_bytes()),
+        (
+            "winter/assets/castle/lang/en_us.json",
+            br#"{"castle.sound.knock":"Someone knocks"}"#,
+        ),
+    ]);
+    world.file("resources.zip", &pack);
+    let found = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&found)),
+        [
+            ("functions/p/p#f#1.say", "hi"),
+            ("resources#sounds.door_creak.subtitle", "A door creaks"),
+            ("resources#sounds.door_slam.subtitle", "Slam"),
+            ("resources#minecraft_texts_end#1.line", "The gate is open."),
+            (
+                "resources.zip!/winter/assets/castle/lang/en_us.json#castle.sound.knock",
+                "Someone knocks"
+            ),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    let mut after = members(std::fs::read(copy.path.join("resources.zip")).unwrap());
+    let mut text = |name: &str| String::from_utf8(after.remove(name).unwrap()).unwrap();
+    assert_eq!(
+        text("assets/castle/sounds.json"),
+        sounds
+            .replace("A door creaks", "A DOOR CREAKS")
+            .replace("Slam", "SLAM")
+    );
+    assert_eq!(
+        text("winter/assets/minecraft/texts/end.txt"),
+        "THE GATE IS OPEN.\n"
+    );
+    assert!(text("winter/assets/castle/lang/ko_kr.json").contains("SOMEONE KNOCKS"));
+}
+
+#[test]
 fn old_credits_are_lines_with_names_that_stay() {
     let world = small(2586, "1.16.5", "", "say hi");
     let credits = "[C]§f============\n[C]§eMojang\n[C]§eThe Castle\n\n§7Stone Masons\n§f          Ann Example\n";

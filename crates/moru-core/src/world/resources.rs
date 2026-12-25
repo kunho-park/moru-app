@@ -2,7 +2,7 @@
 //! has in files of their own, and the fonts a translation needs letters of.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 use super::document::{Edits, Text};
 use super::save::Save;
 use super::scan::{self, Kind};
+use super::text::worded;
 use crate::archive::member_path;
+use crate::handlers::extract_language_text;
 use crate::progress::ScanError;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value;
@@ -33,6 +35,8 @@ pub(super) struct Resources {
     pub texts: Vec<Member>,
     /// Those of both that can't be read, or the pack itself, by whole path.
     pub unreadable: Vec<String>,
+    /// What its language files have lines for, once somebody asks.
+    keys: OnceLock<HashSet<String>>,
 }
 
 impl Resources {
@@ -80,13 +84,44 @@ impl Resources {
         found.textures = scan::textured_names(&mut pack);
         Ok(found)
     }
+
+    /// Whether the game shows `key` itself where it looks for a line of that
+    /// name, as it does when there is none. All of its own have a dot and no
+    /// spaces, and so do most a map adds.
+    pub fn says(&self, key: &str) -> bool {
+        let word = || {
+            let code = key.starts_with(|c: char| c.is_ascii_lowercase());
+            !code && !key.contains(['.', '_', ':', '/']) && worded(key)
+        };
+        (key.trim().contains(' ') || word()) && !self.keys().contains(key)
+    }
+
+    fn keys(&self) -> &HashSet<String> {
+        self.keys.get_or_init(|| {
+            let files = self.languages.iter();
+            let lines = files.filter_map(|(path, bytes)| {
+                extract_language_text(path, &crate::text::decode(bytes)).ok()
+            });
+            lines.flat_map(|lines| lines.into_keys()).collect()
+        })
+    }
+}
+
+/// A member's path below `assets/`, there or in an overlay's folder.
+fn asset(name: &str) -> Option<&str> {
+    let own = name.strip_prefix("assets/");
+    own.or_else(|| name.split_once('/')?.1.strip_prefix("assets/"))
 }
 
 fn kind(name: &str) -> Option<Kind> {
     if name == "pack.mcmeta" {
         return Some(Kind::PackMeta);
     }
-    Some(match name.strip_prefix("assets/minecraft/texts/")? {
+    let inside = asset(name)?;
+    if inside.split_once('/')?.1 == "sounds.json" {
+        return Some(Kind::Sounds);
+    }
+    Some(match inside.strip_prefix("minecraft/texts/")? {
         // The credits were lines of text before Java 1.17.
         "end.txt" | "credits.txt" | "postcredits.txt" => Kind::Ending,
         "credits.json" => Kind::Credits,
@@ -129,11 +164,12 @@ pub(super) fn is_own_font(name: &str) -> bool {
         let font = rest.strip_prefix("font/")?.strip_suffix(".json")?;
         Some((namespace.to_owned(), font.to_owned()))
     };
-    let own = name.strip_prefix("assets/").and_then(inside);
-    own.is_some_and(|(namespace, font)| {
-        namespace != "minecraft"
-            || !(GAMES_FONTS.contains(&font.as_str()) || font.starts_with("include/"))
-    })
+    asset(name)
+        .and_then(inside)
+        .is_some_and(|(namespace, font)| {
+            namespace != "minecraft"
+                || !(GAMES_FONTS.contains(&font.as_str()) || font.starts_with("include/"))
+        })
 }
 
 /// The font `source` with the game's plain letters behind its own, when any

@@ -154,3 +154,307 @@ fn a_name_changes_in_the_number_and_the_enchantment_that_ask_for_it() {
     let written = edge.replace("Keen Edge", "KEEN EDGE");
     assert_eq!(file, written.replace("Smith", "SMITH"));
 }
+
+/// The rows of a small map, and its chunk and its function when all of them
+/// are said loud.
+fn spoken(world: &World, version: i32) -> (Vec<(String, String)>, String, String) {
+    let found = scan(&world.root);
+    assert_eq!(found.map.as_ref().unwrap().unreadable.chunks(), 0);
+    let out = tempfile::tempdir().unwrap();
+    let copy = copy_to(&world.root, out.path(), "copy", |_, text| Some(loud(text)));
+    assert!(copy.refused.is_empty(), "{:?}", copy.refused);
+    let read = |path: &str| std::fs::read(copy.path.join(path)).unwrap();
+    let function = String::from_utf8(read(function_path(version))).unwrap();
+    (rows(&found), chunk_text(&read(TERRAIN), 0), function)
+}
+
+fn said(rows: &[(String, String)]) -> Vec<&str> {
+    rows.iter().map(|(_, text)| text.as_str()).collect()
+}
+
+#[test]
+fn a_tooltip_has_lines_from_more_than_name_and_lore() {
+    let chest = r#"{id:"minecraft:chest",x:1,y:2,z:3,Items:[{Slot:0b,id:"minecraft:goat_horn",count:1,components:{
+  "minecraft:item_name":"War Horn",
+  "minecraft:attribute_modifiers":[{type:"armor",amount:1.0d,operation:"add_value",id:"p:a",display:{type:"override",value:{text:"Calls the guard"}}}],
+  "minecraft:instrument":{sound_event:"p:horn",use_duration:7.0f,range:256.0f,description:{text:"Deep and long"}},
+  "minecraft:trim":{pattern:{asset_id:"p:wave",description:{text:"Wave Trim"}},material:{asset_name:"p",description:"Coral"}},
+  "minecraft:potion_contents":{custom_name:"Healing"},
+  "minecraft:sign_text_front":{messages:["Knock","twice","",""]}}}]}"#;
+    let world = small(TYPES.0, TYPES.1, chest, "say Hello\n");
+    let (rows, chunk, _) = spoken(&world, TYPES.0);
+    assert_eq!(
+        listed(&rows),
+        [
+            ("names#item.war_horn", "War Horn"),
+            ("items#war_horn.tooltip", "Calls the guard"),
+            ("items#war_horn.tooltip~2", "Deep and long"),
+            ("items#war_horn.tooltip~3", "Wave Trim"),
+            ("items#war_horn.tooltip~4", "Coral"),
+            ("signs/overworld#1_2_3.front", "Knock\ntwice"),
+            ("functions/p/p#f#1.say", "Hello"),
+        ]
+    );
+    for text in [
+        "CALLS THE GUARD",
+        "DEEP AND LONG",
+        "WAVE TRIM",
+        "CORAL",
+        "KNOCK",
+        "Healing",
+    ] {
+        assert!(chunk.contains(&format!("\"{text}\"")), "{text} in {chunk}");
+    }
+}
+
+#[test]
+fn a_mannequin_says_what_it_is_below_its_name() {
+    let function = "summon mannequin ~ ~ ~ {CustomName:\"Rina\",description:{text:\"Keeps the inn\"}}\n\
+        data merge entity @e[tag=inn,limit=1] {description:\"Closed for today\"}\n\
+        data modify entity @e[tag=inn,limit=1] description set value \"Open again\"\n\
+        summon mannequin ~ ~ ~ {description:\"Never seen\",hide_description:1b}\n\
+        summon pig ~ ~ ~ {description:\"No such thing\"}\n";
+    let world = small(4554, "1.21.9", "", function);
+    let (rows, _, function) = spoken(&world, 4554);
+    assert_eq!(
+        listed(&rows),
+        [
+            ("names#entity.rina", "Rina"),
+            ("displays/p/p#f#1.description", "Keeps the inn"),
+            ("displays/p/p#f#2.description", "Closed for today"),
+            ("displays/p/p#f#3.description", "Open again"),
+        ]
+    );
+    for text in [
+        "KEEPS THE INN",
+        "CLOSED FOR TODAY",
+        "OPEN AGAIN",
+        "Never seen",
+    ] {
+        assert!(function.contains(text), "{text} in {function}");
+    }
+}
+
+#[test]
+fn a_click_opens_a_dialog_that_is_all_there() {
+    let function = "tellraw @a {text:'Ask',click_event:{action:'show_dialog',dialog:{type:'multi_action',title:'The Gate',\
+        inputs:[{type:'text',key:'name',label:'Your name',initial:'A brave knight'},\
+        {type:'number_range',key:'n',label:'Coins',label_format:'You pay %s: %s'},\
+        {type:'number_range',key:'m',label:'Days',label_format:'options.generic_value'},\
+        {type:'single_option',key:'road',label:'Road',options:['North',{id:'south'},{id:'e',display:'East'}]}],\
+        actions:[{label:'Go',action:{type:'dynamic/run_command',template:'say $(name) goes $(road)'}}]}}}\n\
+        tellraw @a {text:'More',click_event:{action:'show_dialog',dialog:'p:rules'}}\n";
+    let world = small(DIALOGS.0, DIALOGS.1, "", function);
+    let (rows, _, written) = spoken(&world, DIALOGS.0);
+    assert_eq!(
+        listed(&rows),
+        [
+            ("functions/p/p#f#1.dialog.title", "The Gate"),
+            ("functions/p/p#f#1.dialog.inputs.1.label", "Your name"),
+            ("functions/p/p#f#1.dialog.inputs.2.label", "Coins"),
+            (
+                "functions/p/p#f#1.dialog.inputs.2.label_format",
+                "You pay %s: %s"
+            ),
+            ("functions/p/p#f#1.dialog.inputs.3.label", "Days"),
+            ("functions/p/p#f#1.dialog.inputs.4.label", "Road"),
+            (
+                "functions/p/p#f#1.dialog.inputs.4.options.1.display",
+                "North"
+            ),
+            (
+                "functions/p/p#f#1.dialog.inputs.4.options.2.display",
+                "south"
+            ),
+            (
+                "functions/p/p#f#1.dialog.inputs.4.options.3.display",
+                "East"
+            ),
+            ("functions/p/p#f#1.dialog.actions.1.label", "Go"),
+            (
+                "functions/p/p#f#1.dialog.actions.1.action.say",
+                "$(name) goes $(road)",
+            ),
+            ("functions/p/p#f#1.tellraw", "Ask"),
+            ("functions/p/p#f#2.tellraw", "More"),
+        ]
+    );
+    // What a command gets of an option is what it always got.
+    let options = r#"options:[{"id":'North',"display":"NORTH"},{id:'south',"display":"SOUTH"},{id:'e',display:'EAST'}]"#;
+    assert!(written.contains(options), "{written}");
+    assert!(
+        written.contains("label_format:'YOU PAY %s: %s'"),
+        "{written}"
+    );
+    assert!(written.contains("initial:'A brave knight'"), "{written}");
+    let stays = ("A brave knight".to_owned(), Reason::Argument);
+    assert_eq!(left(&world), [stays]);
+}
+
+#[test]
+fn a_broken_tooltip_takes_nothing_with_it() {
+    // The game shows an item by its ID, and nothing for what it can't read.
+    for hover in [
+        r#"{"action":"show_item","contents":"minecraft:bell"}"#,
+        r#"{"action":"show_item","value":"{id:"}"#,
+        r#"{"action":"show_item","contents":{"id":"bell","tag":"{display:"}}"#,
+        r#"{"action":"show_text","contents":{"selector":"@e[type=cow"}}"#,
+    ] {
+        let sign = format!(
+            r#"{{id:"minecraft:sign",x:1,y:1,z:1,Text1:'{{"text":"Knock","hoverEvent":{hover}}}'}}"#
+        );
+        let world = small(3465, "1.20.1", &sign, "say Hello\n");
+        let (rows, chunk, _) = spoken(&world, 3465);
+        assert_eq!(said(&rows), ["Knock", "Hello"], "{hover}");
+        assert!(chunk.contains("KNOCK"), "{hover}");
+    }
+}
+
+#[test]
+fn a_tooltip_before_java_1_16_has_its_item_in_a_string() {
+    let function = r#"tellraw @a {"text":"A","hoverEvent":{"action":"show_item","value":"{id:\"bell\",tag:{display:{Name:'{\"text\":\"Old Bell\"}'}}}"}}
+tellraw @a {"text":"B","hoverEvent":{"action":"show_item","value":{"text":"{id:\"bell\",tag:{display:{Name:'{\"text\":\"New Bell\"}'}}}"}}}
+tellraw @a {"text":"C","hoverEvent":{"action":"show_entity","value":"{type:\"cow\",name:'{\"text\":\"Bessy\"}'}"}}
+"#;
+    let world = small(2230, "1.15.2", "", function);
+    let (rows, _, written) = spoken(&world, 2230);
+    assert_eq!(
+        said(&rows),
+        ["Bessy", "New Bell", "Old Bell", "A", "B", "C"]
+    );
+    let wanted = ["Old Bell", "New Bell", "Bessy"].iter();
+    let wanted = wanted.fold(function.to_owned(), |all, name| {
+        all.replace(name, &name.to_uppercase())
+    });
+    assert_eq!(written, wanted);
+}
+
+#[test]
+fn what_a_command_sets_is_read_by_where_it_goes() {
+    let function = r#"data modify entity @e[tag=cart,limit=1] Passengers set value [{id:"text_display",text:"Mind the gap"}]
+data modify entity @e[tag=cart,limit=1] Passengers[0].text set value "All aboard"
+data modify block 1 2 3 SpawnData.entity.Passengers append value {id:"text_display",text:"Do not feed"}
+data modify entity @p Item.components."minecraft:written_book_content" set value {title:"Log",author:"Mira",pages:["Day one"]}
+data modify entity @p Item.components."minecraft:lore"[0] set value "Still warm"
+data modify block 1 2 3 Lock set value "Rusty Key"
+give @p stone[custom_name="Rusty Key"]
+"#;
+    let world = small(4325, "1.21.5", "", function);
+    let (rows, _, written) = spoken(&world, 4325);
+    let texts = [
+        "Mind the gap",
+        "All aboard",
+        "Do not feed",
+        "Log",
+        "Mira",
+        "Day one",
+        "Still warm",
+        "Rusty Key",
+    ];
+    let mut found = said(&rows);
+    found.sort_unstable();
+    let mut sorted = texts;
+    sorted.sort_unstable();
+    assert_eq!(found, sorted);
+    let wanted = texts.iter().fold(function.to_owned(), |all, text| {
+        all.replace(
+            &format!("\"{text}\""),
+            &format!("\"{}\"", text.to_uppercase()),
+        )
+    });
+    assert_eq!(written, wanted);
+}
+
+#[test]
+fn a_data_pack_describes_more_than_its_items() {
+    let files = [
+        (
+            "painting_variant/dusk.json",
+            r#"{"asset_id":"p:dusk","width":2,"height":1,"title":"Dusk","author":{"text":"The old keeper"}}"#,
+        ),
+        (
+            "chat_type/shout.json",
+            r#"{"chat":{"translation_key":"%s shouts: %s","parameters":["sender","content"]},"narration":{"translation_key":"chat.type.text.narrate","parameters":["sender","content"]}}"#,
+        ),
+        (
+            "dimension_type/cave.json",
+            r#"{"attributes":{"minecraft:gameplay/bed_rule":{"can_sleep":"never","error_message":{"text":"Too loud to sleep"}}}}"#,
+        ),
+        (
+            "worldgen/processor_list/inn.json",
+            r#"{"processors":[{"processor_type":"rule","rules":[{"block_entity_modifier":{"type":"append_static","data":{"front_text":{"messages":["The Inn","","",""]}}}}]}]}"#,
+        ),
+        (
+            "worldgen/biome/cave.json",
+            r#"{"effects":{"name":"Not a text"}}"#,
+        ),
+    ];
+    let world = packed((4671, "1.21.11"), &files);
+    let found = rows(&scan(&world.root));
+    assert_eq!(
+        listed(&found),
+        [
+            ("signs/p/p#processor_list_inn.front", "The Inn"),
+            ("descriptions/p/p#shout.chat", "%s shouts: %s"),
+            ("descriptions/p/p#cave.error_message", "Too loud to sleep"),
+            ("descriptions/p/p#dusk.title", "Dusk"),
+            ("descriptions/p/p#dusk.author", "The old keeper"),
+        ]
+    );
+    for (path, contents) in files {
+        let written = found.iter().fold(contents.to_owned(), |all, (_, text)| {
+            all.replace(&format!("\"{text}\""), &format!("\"{}\"", loud(text)))
+        });
+        assert_eq!(copied(&world, path).1, written);
+    }
+}
+
+#[test]
+fn a_key_nobody_has_a_line_for_is_the_text() {
+    let function = "tellraw @a {\"translate\":\"Welcome\"}\n\
+        tellraw @a {\"translate\":\"Greeting\",\"with\":[\"Mira\"]}\n\
+        tellraw @a {\"translate\":\"My Quest\"}\n\
+        tellraw @a {\"translate\":\"quest.done\"}\n\
+        tellraw @a {\"translate\":\"welcome_back\"}\n";
+    let world = small(3465, "1.20.1", "", function);
+    world.file(
+        "resources.zip",
+        zipped(&[
+            (
+                "pack.mcmeta",
+                br#"{"pack":{"pack_format":15,"description":""}}"#,
+            ),
+            (
+                "assets/quest/lang/en_us.json",
+                br#"{"Greeting":"Hello, %s!","My Quest":"The Long Road"}"#,
+            ),
+        ]),
+    );
+    let (rows, _, written) = spoken(&world, 3465);
+    assert_eq!(
+        listed(&rows),
+        [
+            ("functions/p/p#f#1.tellraw", "Welcome"),
+            ("functions/p/p#f#2.tellraw.hover", "Mira"),
+            (
+                "resources.zip!/assets/quest/lang/en_us.json#Greeting",
+                "Hello, %s!"
+            ),
+            (
+                "resources.zip!/assets/quest/lang/en_us.json#My Quest",
+                "The Long Road"
+            ),
+        ]
+    );
+    let changed = function.replace("Welcome\"", "WELCOME\"");
+    assert_eq!(written, changed.replace("Mira", "MIRA"));
+}
+
+#[test]
+fn who_is_sent_away_is_told_why() {
+    let world = small(3465, "1.20.1", "", "kick @s Come back tomorrow\nkick @s\n");
+    let (rows, _, written) = spoken(&world, 3465);
+    let row = ("functions/p/p#f#1.kick", "Come back tomorrow");
+    assert_eq!(listed(&rows), [row]);
+    assert_eq!(written, "kick @s COME BACK TOMORROW\nkick @s\n");
+}

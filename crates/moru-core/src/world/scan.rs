@@ -59,8 +59,12 @@ pub(super) enum Kind {
     Loot,
     Predicate,
     Dialog,
-    /// Data whose one text is this field.
+    /// Data whose text is this field.
     Described(&'static str),
+    /// How chat shows what somebody says.
+    ChatType,
+    /// Dimensions, biomes, and what is done to structures.
+    Generation,
     /// JSON with items in it: recipes, trades, spawners.
     Items,
     /// Of the world's resource pack: what it says of itself, and the texts
@@ -69,6 +73,7 @@ pub(super) enum Kind {
     Ending,
     Splashes,
     Credits,
+    Sounds,
 }
 
 /// A file to read: what it is, and the name its rows are listed under.
@@ -195,6 +200,8 @@ fn registry(directory: &str, extension: &str) -> Option<Kind> {
             Kind::Described("description")
         }
         ("painting_variant", _) => Kind::Described("title"),
+        ("chat_type", _) => Kind::ChatType,
+        ("dimension_type" | "timeline" | "worldgen", _) => Kind::Generation,
         ("recipe" | "recipes" | "villager_trade" | "trial_spawner", _) => Kind::Items,
         _ => return None,
     })
@@ -338,13 +345,14 @@ pub(super) struct Piece<'d> {
     pub version: i32,
     /// The document, and the chunk of it.
     pub id: SiteId,
+    pub resources: &'d Resources,
 }
 
 impl Piece<'_> {
     /// Look through `bytes`, putting in the translations `answers` has.
     pub fn visit(&self, bytes: &[u8], answers: Option<&Answers>) -> Result<(Found, Edits), String> {
         let new = |version, lane, role| {
-            let mut visitor = Visitor::new(answers, version, lane, role);
+            let mut visitor = Visitor::new((answers, self.resources), version, lane, role);
             visitor.of_document(self.id);
             visitor
         };
@@ -386,7 +394,9 @@ impl Piece<'_> {
                 }
                 Ok(visitor.finish())
             }
-            Kind::PackMeta | Kind::Credits => {
+            // There are thousands of these, and hardly one with a text.
+            Kind::Generation if !has_text(bytes) => Ok(<(Found, Edits)>::default()),
+            Kind::PackMeta | Kind::Credits | Kind::Sounds => {
                 self.json(bytes, new(self.version, Lane::Resources, Role::Shown))
             }
             Kind::FunctionTag
@@ -395,6 +405,8 @@ impl Piece<'_> {
             | Kind::Predicate
             | Kind::Dialog
             | Kind::Described(_)
+            | Kind::ChatType
+            | Kind::Generation
             | Kind::Items => self.json(bytes, new(self.version, Lane::Functions, Role::Shown)),
             _ => self.nbt(bytes, answers),
         }
@@ -476,10 +488,28 @@ impl Piece<'_> {
             Kind::Loot => visitor.loot(root),
             Kind::Predicate => visitor.comparing(|visitor| visitor.predicate(root)),
             Kind::Dialog => visitor.dialog(root, Lane::Dialogs),
-            Kind::Described(field) => root.fields([field, "effects"]).and_then(|read| {
-                let [text, effects] = read;
+            Kind::ChatType => root.members(&mut |of, style| {
+                let [text] = style.fields(["translation_key"])?;
+                text.map_or(Ok(()), |text| {
+                    visitor.looked_up(text, Lane::Descriptions, of)
+                })
+            }),
+            Kind::Sounds => root.members(&mut |sound, about| {
+                let [subtitle] = about.fields(["subtitle"])?;
+                subtitle.map_or(Ok(()), |text| {
+                    visitor.within(&slug(sound), |visitor| {
+                        visitor.looked_up(text, Lane::Resources, "subtitle")
+                    })
+                })
+            }),
+            Kind::Generation => visitor.generation(root),
+            Kind::Described(field) => root.fields([field, "author", "effects"]).and_then(|read| {
+                let [text, author, effects] = read;
                 text.map_or(Ok(()), |text| {
                     visitor.described(text, Lane::Descriptions, field)
+                })?;
+                author.map_or(Ok(()), |author| {
+                    visitor.described(author, Lane::Descriptions, "author")
                 })?;
                 // What an enchantment asks of those it works on.
                 effects.map_or(Ok(()), |effects| {
@@ -508,7 +538,7 @@ impl Piece<'_> {
             Kind::Storage => (Lane::Storage, Role::Shown),
             _ => (Lane::Commands, Role::Shown),
         };
-        let mut visitor = Visitor::new(answers, version, lane, role);
+        let mut visitor = Visitor::new((answers, self.resources), version, lane, role);
         visitor.of_document(self.id);
         visitor.commands_of(self.version);
         match self.kind {
@@ -534,6 +564,13 @@ impl Piece<'_> {
         .map_err(str::to_owned)?;
         Ok(visitor.finish())
     }
+}
+
+/// Whether a file on how a world is made has something to read in it.
+fn has_text(bytes: &[u8]) -> bool {
+    let source = String::from_utf8_lossy(bytes);
+    let mut named = ["error_message", "append_static", "output_nbt"].iter();
+    named.any(|name| source.contains(name))
 }
 
 type Unpacked<'b> = (Option<&'b [u8]>, Cow<'b, [u8]>);
@@ -618,6 +655,8 @@ impl Read {
                     | Kind::Predicate
                     | Kind::Dialog
                     | Kind::Described(_)
+                    | Kind::ChatType
+                    | Kind::Generation
                     | Kind::Items
             );
             self.found.push(FoundIn {
@@ -755,9 +794,9 @@ pub(super) fn scan<O: Observer>(
                             kind: *kind,
                             area: area.clone(),
                         };
-                        file(save, reader, document, observer)?
+                        file((save, &resources), reader, document, observer)?
                     }
-                    None => pack(save, reader, listed.file, observer)?,
+                    None => pack((save, &resources), reader, listed.file, observer)?,
                 };
                 observer.advance();
                 tally.add(size(listed));
@@ -769,7 +808,6 @@ pub(super) fn scan<O: Observer>(
     for (read, listed) in reads.into_iter().zip(&documents) {
         if listed.off { &mut off } else { &mut all }.add(read);
     }
-    all.unreadable.files.append(&mut resources.unreadable);
     if let Some(file) = self::resources(save) {
         let path = &save.files[file].path;
         for member in &resources.texts {
@@ -779,12 +817,14 @@ pub(super) fn scan<O: Observer>(
                 kind: member.kind,
                 area: "resources".to_owned(),
             };
-            if !one(&mut all, &document, path, save.version, &member.bytes) {
+            let around = (save, &resources);
+            if !one(&mut all, &document, path, around, &member.bytes) {
                 let full = crate::archive::member_path(path, &member.name);
                 all.unreadable.files.push(full);
             }
         }
     }
+    all.unreadable.files.append(&mut resources.unreadable);
     observer.check()?;
     save.verify().map_err(ScanError)?;
     typed::settle(&mut all.found);
@@ -807,8 +847,11 @@ pub(super) fn scan<O: Observer>(
     })
 }
 
+/// A save and the resource pack in it.
+pub(super) type World<'s> = (&'s Save, &'s Resources);
+
 fn file<O: Observer>(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     document: Document,
     observer: &O,
@@ -822,23 +865,30 @@ fn file<O: Observer>(
         }
     };
     if let Kind::Region { at } = document.kind {
-        return region_file(save, reader, document, at, &bytes, observer);
+        return region_file((save, resources), reader, document, at, &bytes, observer);
     }
     read.documents = 1;
-    if !one(&mut read, &document, path, save.version, &bytes) {
+    if !one(&mut read, &document, path, (save, resources), &bytes) {
         read.unreadable.files.push(path.clone());
     }
     Ok(read)
 }
 
 /// Read a document that isn't a region file; `false` when it can't be.
-fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[u8]) -> bool {
+fn one(
+    read: &mut Read,
+    document: &Document,
+    path: &str,
+    (save, resources): World<'_>,
+    bytes: &[u8],
+) -> bool {
     let own = document.member.as_ref().map(|(_, member)| member.as_str());
     let piece = Piece {
         kind: document.kind,
         path: own.unwrap_or(path),
-        version,
+        version: save.version,
         id: document.id(),
+        resources,
     };
     if document.kind == Kind::Function {
         read.marks.insert(mark(b"func", bytes));
@@ -858,7 +908,7 @@ fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[
 }
 
 fn region_file<O: Observer>(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     document: Document,
     at: (i64, i64),
@@ -877,6 +927,7 @@ fn region_file<O: Observer>(
                 chunk,
                 ..document.id()
             },
+            resources,
         };
         Ok::<_, ControlledScanError>(nbt.and_then(|nbt| match piece.visit(nbt, None) {
             Ok((found, _)) => Ok((chunk, found)),
@@ -963,7 +1014,7 @@ pub(super) fn beside(path: &str, name: &str) -> String {
 
 /// A zipped data pack.
 fn pack<O: Observer>(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     index: usize,
     observer: &O,
@@ -1005,7 +1056,9 @@ fn pack<O: Observer>(
                 };
                 let full = crate::archive::member_path(path, name);
                 let bytes = read_member(archive, *member);
-                if !bytes.is_ok_and(|bytes| one(&mut read, document, path, save.version, &bytes)) {
+                let mut read_in =
+                    |bytes: Vec<u8>| one(&mut read, document, path, (save, resources), &bytes);
+                if !bytes.is_ok_and(&mut read_in) {
                     read.unreadable.files.push(full);
                 }
                 Ok::<_, ControlledScanError>(read)

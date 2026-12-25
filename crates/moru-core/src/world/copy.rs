@@ -16,7 +16,7 @@ use super::plan::{self, Left};
 use super::region;
 use super::resources::{is_own_font, with_letters};
 use super::save::{Reader, Save};
-use super::scan::{self, Kind, Piece, Scanned, Touched, beside, external_file, is_nbt};
+use super::scan::{self, Kind, Piece, Scanned, Touched, World, beside, external_file, is_nbt};
 use super::text::{Answers, Unit};
 use super::visit::Found;
 use crate::archive;
@@ -235,10 +235,11 @@ fn rewrite(
                     None => None,
                 };
                 let mut refuse = |found: Found| lock(&refused).extend(found.refused);
+                let world = (save, &scanned.resources);
                 let kind = touched.first().map(|touched| touched.document.kind);
                 let written = match (touched.as_slice(), kind) {
                     (documents @ [first, ..], _) if first.document.member.is_some() => {
-                        pack(save, path, bytes, documents, answers, &mut refuse)?.map(
+                        pack(world, path, bytes, documents, answers, &mut refuse)?.map(
                             |(bytes, names)| {
                                 lock(&dropped).extend(names);
                                 vec![(path.clone(), bytes)]
@@ -246,7 +247,7 @@ fn rewrite(
                         )
                     }
                     ([region], Some(Kind::Region { at })) => {
-                        region_file(save, reader, region, at, bytes, answers, &mut refuse)?
+                        region_file(world, reader, region, at, bytes, answers, &mut refuse)?
                     }
                     (documents, _) => {
                         // A map item can have both, a picture and the names
@@ -254,7 +255,7 @@ fn rewrite(
                         let bytes = painted.as_deref().unwrap_or(&bytes);
                         let named = match documents {
                             [first, ..] => {
-                                document(save, path, bytes, first, answers, &mut refuse)?
+                                document(world, path, bytes, first, answers, &mut refuse)?
                             }
                             [] => None,
                         };
@@ -298,7 +299,8 @@ fn texts(
             continue;
         };
         let mut refuse = |found: Found| refused.extend(found.refused);
-        let new = document(save, name, &member.bytes, touched, answers, &mut refuse)?;
+        let world = (save, &scanned.resources);
+        let new = document(world, name, &member.bytes, touched, answers, &mut refuse)?;
         texts.extend(new.map(|new| (name.clone(), new)));
     }
     Ok(texts)
@@ -340,7 +342,7 @@ fn visit(
 }
 
 fn document(
-    save: &Save,
+    (save, resources): World<'_>,
     path: &str,
     bytes: &[u8],
     touched: &Touched,
@@ -352,6 +354,7 @@ fn document(
         path,
         version: save.version,
         id: touched.document.id(),
+        resources,
     };
     if !is_nbt(piece.kind) {
         return visit(&piece, bytes, answers, refuse);
@@ -367,7 +370,7 @@ fn document(
 }
 
 fn region_file(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     touched: &Touched,
     at: (i64, i64),
@@ -381,6 +384,7 @@ fn region_file(
         path,
         version: save.version,
         id: touched.document.id(),
+        resources,
     };
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut files = Vec::new();
@@ -432,7 +436,7 @@ fn region_file(
 /// A zipped data pack with its changed members in their places, and the
 /// members it can't keep.
 fn pack(
-    save: &Save,
+    world: World<'_>,
     path: &str,
     bytes: Vec<u8>,
     documents: &[&Touched],
@@ -449,7 +453,7 @@ fn pack(
         };
         let (index, name) = (*index, name.as_str());
         let bytes = scan::read_member(&mut archive, index).map_err(unreadable)?;
-        if let Some(new) = document(save, name, &bytes, touched, answers, refuse)? {
+        if let Some(new) = document(world, name, &bytes, touched, answers, refuse)? {
             members.insert(name.to_owned(), new);
         }
     }

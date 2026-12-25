@@ -1199,7 +1199,7 @@ pub(super) fn holds(path: &str, key: &str) -> Option<Holds> {
         ("signs", side) => Class::Sign(Board::of_key(side)),
         (_, "old_name") => Class::Title,
         (_, "old_prefix" | "old_suffix") => Class::Affix,
-        (_, "say" | "me" | "tell" | "teammsg" | "tm") => Class::Chat,
+        (_, "say" | "me" | "tell" | "teammsg" | "tm" | "kick") => Class::Chat,
         (_, "words") => Class::Kept,
         (_, "typed") => Class::Typed,
         (_, "line") => Class::Line,

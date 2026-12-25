@@ -114,6 +114,10 @@ describe('Step 3 start screen facts, CTA and cap', () => {
     const packPicOnly = startActionInfo({ ...flowSamples['3-start'].start!, lines: 0, pictures: 312 }, 'ko', ko);
     expect(packPicOnly.headline).toContain('312');
     expect(packPicOnly.ctaKind).toBe('begin');
+
+    const mapPackWay = startActionInfo(flowSamples['3-start-map-all-covered'].start!, 'ko', ko);
+    expect(mapPackWay.headline).toContain('871');
+    expect(mapPackWay.ctaLabel).toBe(ko.startCtaMapPack);
   });
 
   test('never invents a price for an unpriced preset and states exact USD cap for priced presets', () => {
@@ -205,6 +209,11 @@ describe('Step 5 done CTA variants', () => {
       .toMatchObject({ kind: 'save-pack', secondaryKind: 'open-map-folder' });
     expect(donePrimaryAction({ ...baseMap, packOnly: { covered: 620, total: 871, full: false } }, 'ko', ko).kind)
       .toBe('open-map-folder');
+  });
+
+  test('shows pack-specific headline and folder CTA for a job that ran as pack-only', () => {
+    const packDone = donePrimaryAction(flowSamples['5-done-map-way-pack'].done!, 'ko', ko);
+    expect(packDone).toMatchObject({ kind: 'open-map-folder', label: ko.ctaOpenPackFolder, headline: ko.doneMapPackTitle });
   });
 
   test('says what the last step waits for', () => {

@@ -15,6 +15,7 @@ const words = {
   saveZip: ['ZIP으로 저장', 'Save as a ZIP', 'ZIP として保存', '保存为 ZIP'],
   savePack: ['리소스팩만 저장', 'Save resource pack only', 'リソースパックだけ保存', '仅保存资源包'],
   packOnlyTitle: ['리소스팩만', 'Resource pack only', 'リソースパックのみ', '仅资源包'],
+  wayCopyTitle: ['맵 수정', 'Change the map', 'マップを修正', '修改地图'],
   packOnlyLabel: ['원본 맵 그대로 · 서버에서도', 'Untouched map · works on servers', '元のマップのまま・サーバーでも', '不改原地图 · 服务器可用'],
   packOnlyCoverage: ['{total}줄 중 {covered}줄', '{covered} of {total} {total|line|lines}', '{total} 行中 {covered} 行', '共 {total} 行中 {covered} 行'],
   recommended: ['추천', 'Recommended', 'おすすめ', '推荐'],
@@ -90,7 +91,29 @@ const lists: Record<string, Words> = {
   dialogs: sources.dialogs!,
   descriptions: sources.descriptions!,
   pictures: sources.pictures!,
+  languages: ['언어 파일', 'Language files', '言語ファイル', '语言文件'],
 };
+
+/** Compact kind names for `ways[].stays` summaries (e.g. 「표지판 41 · 책 12쪽 · 명령 87」). */
+const stayNames: Record<string, Words> = {
+  signs: ['표지판', 'Signs', '看板', '告示牌'],
+  books: ['책', 'Books', '本', '书'],
+  names: ['이름', 'Names', '名前', '名称'],
+  items: ['아이템', 'Items', 'アイテム', '物品'],
+  commands: ['명령', 'Commands', 'コマンド', '命令'],
+  functions: ['함수', 'Functions', '関数', '函数'],
+  displays: ['글자 표시', 'Displays', 'テキスト表示', '文本展示'],
+  dialogs: ['대화 상자', 'Dialogs', 'ダイアログ', '对话框'],
+  advancements: ['발전 과제', 'Advancements', '進捗', '进度'],
+  descriptions: ['설명', 'Descriptions', '説明', '说明'],
+  level: ['점수판·보스바', 'Level UI', 'スコア・ボスバー', '记分板·Boss栏'],
+  storage: ['저장소', 'Storage', 'ストレージ', '命令存储'],
+  resources: ['리소스팩', 'Resource pack', 'リソースパック', '资源包'],
+  pictures: ['그림', 'Pictures', '画像', '图片'],
+  languages: ['언어 파일', 'Language files', '言語ファイル', '语言文件'],
+};
+
+const stayMore: Words = ['외 {n}줄', '+{n} more', 'ほか {n} 行', '其余 {n} 行'];
 
 const dimensions: Record<string, Words> = {
   overworld: ['오버월드', 'Overworld', 'オーバーワールド', '主世界'],
@@ -119,6 +142,44 @@ export function mapSources(map: Pick<MapInfo, 'sources'>, locale: Locale): { lab
   return Object.entries(map.sources)
     .map(([source, count]) => ({ label: Object.hasOwn(sources, source) ? sources[source]![index[locale]] : source, count }))
     .sort((a, b) => b.count - a.count);
+}
+
+/** Rows that stay in the source language, sorted largest first, formatted as concise kind + count pairs. */
+export function mapStayItems(stays: Record<string, number>, locale: Locale): { key: string; label: string; count: number; text: string }[] {
+  const num = new Intl.NumberFormat(locale);
+  const col = index[locale];
+  return Object.entries(stays)
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([key, count]) => {
+      const label = Object.hasOwn(stayNames, key)
+        ? stayNames[key]![col]
+        : Object.hasOwn(lists, key) ? lists[key]![col] : key;
+      const formatted = num.format(count);
+      const text = key === 'books' && locale === 'ko' ? `${label} ${formatted}쪽` : `${label} ${formatted}`;
+      return { key, label, count, text };
+    });
+}
+
+/** Trailing "+N more" count when `items` exceeds `limit`, else empty string. */
+export function mapStayTail(items: readonly { count: number }[], locale: Locale, limit = 4): string {
+  if (items.length <= limit) return '';
+  const rest = items.slice(limit).reduce((sum, item) => sum + item.count, 0);
+  return stayMore[index[locale]].replace('{n}', new Intl.NumberFormat(locale).format(rest));
+}
+
+/** One concise line for `stays`, capped to `limit` kinds with a remaining-lines tail. */
+export function mapStayLine(stays: Record<string, number>, locale: Locale, limit = 4): string {
+  const items = mapStayItems(stays, locale);
+  if (!items.length) return '';
+  if (items.length <= limit) return items.map(item => item.text).join(' · ');
+  return `${items.slice(0, limit).map(item => item.text).join(' · ')} ${mapStayTail(items, locale, limit)}`;
+}
+
+/** Top two untranslated kind labels joined by a middot (e.g. 「표지판·책」) for upgrade prompts. */
+export function mapStayKinds(stays: Record<string, number>, locale: Locale): string {
+  const items = mapStayItems(stays, locale);
+  return items.slice(0, 2).map(item => item.label).join(locale === 'en' ? ' & ' : '·');
 }
 
 export function unreadableChunks(map: Pick<MapInfo, 'unreadable'>): number {

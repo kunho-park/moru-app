@@ -1,5 +1,5 @@
 import type { Key } from './copy';
-import { basename, type LeftOut, type Locale, type Scope, type ScopeFile, type ScopeUnit, type TextKind } from './ipc';
+import { basename, type LeftOut, type Locale, type MapWay, type Scope, type ScopeFile, type ScopeUnit, type TextKind } from './ipc';
 import { mapList } from './mapCopy';
 
 // What a job leaves out, decided as the app's own `scope.rs` does: by mod, by
@@ -89,6 +89,7 @@ function edit(scope: Scope, change: (sets: Sets) => void): Scope {
     ...sets.mods.size ? { mods: [...sets.mods].sort() } : {},
     ...sets.kinds.size ? { kinds: textKinds.filter(kind => sets.kinds.has(kind)) } : {},
     ...sets.files.size ? { files: [...sets.files].sort() } : {},
+    ...scope.way ? { way: scope.way } : {},
   };
 }
 
@@ -135,6 +136,17 @@ export function picturesLeftOut(scope: Scope): boolean {
 /** Leave pictures out of a job, or put them back. */
 export function pickPictures(scope: Scope, out: boolean): Scope {
   return pickKind(scope, 'pictures', out);
+}
+
+/** Which way a map scope translates: `pack` (resource pack only) or `copy` (translated copy of the map). */
+export function mapWayOf(scope?: Scope | null): MapWay {
+  return scope?.way === 'pack' ? 'pack' : 'copy';
+}
+
+/** Switch a map's translation way while keeping the rest of `scope` intact. */
+export function pickWay(scope: Scope, way: MapWay): Scope {
+  const { way: _prev, ...rest } = scope;
+  return way === 'pack' ? { ...rest, way: 'pack' } : rest;
 }
 
 /** Mods or places a person or the chat model names, by id, by the name shown or by folder; `unknown` ones match nothing. */

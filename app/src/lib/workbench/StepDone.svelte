@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Package, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
+  import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Map as MapIcon, Package, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
   import type { Cost, DoneView, Flow, Problem } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
@@ -8,6 +8,7 @@
   import type { Locale } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { loaderLabel } from './launcherCopy';
+  import { mapStayItems, mapStayKinds, mapStayTail } from './mapCopy';
   import PackAvatar from './PackAvatar.svelte';
   import PictureLook from './PictureLook.svelte';
   import ProgressBar from './ProgressBar.svelte';
@@ -65,8 +66,16 @@
     done ? (done.share.state === 'waiting' && done.share.hold === 'name') || done.share.state === 'failed' : false
   );
   let hasExtraRightCard = $derived(
-    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.left.length > 0 || done.picture))
+    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.expandMap || done.left.length > 0 || done.picture))
   );
+  let donePackWay = $derived(Boolean(done && done.job.pack.map && (done.copy?.way === 'pack' || done.job.way === 'pack')));
+  let expandTitle = $derived.by(() => {
+    if (!done?.expandMap) return '';
+    const kinds = mapStayKinds(done.expandMap.stays, locale);
+    return kinds ? fmt(t.expandMapTitleKinds, { kinds }) : t.expandMapTitlePlain;
+  });
+  let expandStayItems = $derived(done?.expandMap ? mapStayItems(done.expandMap.stays, locale) : []);
+  let expandStayTail = $derived(mapStayTail(expandStayItems, locale, 4));
   let previewSamples = $derived(done?.samples?.slice(0, hasExtraRightCard ? 2 : 3) ?? []);
   let utilityCount = $derived(done ? 2 + (done.applied ? 1 : 0) + (!shown.includes('open-map-folder') ? 1 : 0) : 0);
 
@@ -128,7 +137,15 @@
             </span>
           </div>
           <div class="pack-anchor-text">
-            <span class="pack-anchor-name name-original" title={done.job.pack.name}>{done.job.pack.name}</span>
+            <div class="pack-anchor-title-row">
+              <span class="pack-anchor-name name-original" title={done.job.pack.name}>{done.job.pack.name}</span>
+              {#if done.job.pack.map && done.job.way}
+                <span class={['pill', done.job.way === 'pack' ? 'pill-sage' : '']}>
+                  {#if done.job.way === 'pack'}<Package size={12} aria-hidden="true" />{t.wayPackTitle}
+                  {:else}<MapIcon size={12} aria-hidden="true" />{t.wayCopyTitle}{/if}
+                </span>
+              {/if}
+            </div>
             {#if packMeta}<span class="fact-line">{packMeta}</span>{/if}
           </div>
         </div>
@@ -143,7 +160,7 @@
           </ul>
         {/if}
         {#if done.copy}
-          <p class="sub-copy">{fmt(t.mapCopySaved, { dir: done.copy.directory })}</p>
+          <p class="sub-copy">{fmt(donePackWay ? t.mapPackSaved : t.mapCopySaved, { dir: done.copy.directory })}</p>
         {:else if done.files.length > 0}
           <ul class="behind-list">
             {#each done.files as file (file.name)}
@@ -294,6 +311,39 @@
               </button>
             </div>
             {@render cost(done.review)}
+          </div>
+        {/if}
+
+        <!-- After a pack-only map job, translate only the remaining lines into a map copy -->
+        {#if done.expandMap}
+          <div class="plate plate-pad expand-card">
+            <div class="expand-head">
+              <h2 class="section-title">{expandTitle}</h2>
+              <span class="pill">{fmt(t.stageUnitLines, { n: num.format(done.expandMap.lines) })}</span>
+            </div>
+            {#if expandStayItems.length > 0}
+              <p class="expand-stays">
+                {#each expandStayItems.slice(0, 4) as entry, sIdx (entry.key)}
+                  {#if sIdx > 0}<span class="stay-sep" aria-hidden="true">·</span>{/if}
+                  <span class="stay-token">{entry.text}</span>
+                {/each}
+                {#if expandStayTail}
+                  <span class="stay-token subtle">{expandStayTail}</span>
+                {/if}
+              </p>
+            {/if}
+            <p class="fact-line">{t.expandMapMeta}</p>
+            <div class="action-bar">
+              <button
+                type="button"
+                class="btn btn-secondary"
+                disabled={busy || (!done.expandMap.cost && !done.expandMap.problem)}
+                onclick={() => void flow.expandToCopy?.()}
+              >
+                <MapIcon size={16} aria-hidden="true" />{fmt(t.ctaExpandMap, { n: num.format(done.expandMap.lines) })}
+              </button>
+            </div>
+            {@render cost(done.expandMap)}
           </div>
         {/if}
 
@@ -474,6 +524,7 @@
   .avatar-badge.is-warn { background: var(--warn); color: var(--bg-deep); }
   .avatar-badge.is-info { background: var(--info); color: var(--bg-deep); }
   .pack-anchor-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .pack-anchor-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-copy { margin: 0; font-size: var(--fs-base); color: var(--fg-2); line-height: var(--leading-body); }
   .progress-stack { display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
@@ -493,6 +544,11 @@
   }
   .utility-links.is-quad :global(.btn-ghost) { justify-content: flex-start; }
   .review-card { display: flex; flex-direction: column; gap: 10px; }
+  .expand-card { display: flex; flex-direction: column; gap: 8px; }
+  .expand-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .expand-stays { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 2px; font-size: var(--fs-sm); color: var(--fg-2); font-variant-numeric: tabular-nums; }
+  .stay-token { white-space: nowrap; }
+  .stay-sep { color: var(--fg-faint); }
   .behind-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); color: var(--fg-2); }
   .behind-list li { display: flex; align-items: center; gap: 8px; }
   .behind-list li.saved-file { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }

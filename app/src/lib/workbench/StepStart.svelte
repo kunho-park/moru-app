@@ -1,19 +1,19 @@
 <script lang="ts">
-  import { Check, ChevronRight, CircleAlert, Clock, LoaderCircle, Search, SlidersHorizontal, TriangleAlert, X } from '@lucide/svelte';
+  import { Check, ChevronRight, CircleAlert, Clock, LoaderCircle, Map as MapIcon, Package, Search, SlidersHorizontal, TriangleAlert, X } from '@lucide/svelte';
   import { copy as baseCopy, gameLocales } from './copy';
   import type { Flow } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
   import { price, usd } from './flowFigures';
   import { activeOfferCost, chosenOffer, formatOfferPrice, formatOfferTime, startActionInfo } from './flowView';
-  import type { Locale, SpeechLevel, TermStyle } from './ipc';
+  import type { Locale, MapWay, SpeechLevel, TermStyle } from './ipc';
   import { loaderLabel } from './launcherCopy';
   import LanguageSelects from './LanguageSelects.svelte';
-  import { mapSources, unreadableChunks } from './mapCopy';
+  import { mapSources, mapStayItems, mapStayTail, unreadableChunks } from './mapCopy';
   import { modal } from './focus';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
   import ZipNote from './ZipNote.svelte';
-  import { kindRows, pickKind, pickPictures, pickUnit, picturesLeftOut, unitName, unitRows } from './scope';
+  import { kindRows, mapWayOf, pickKind, pickPictures, pickUnit, pickWay, picturesLeftOut, unitName, unitRows } from './scope';
   import { settingsCopy } from './settingsCopy';
 
   let { flow, locale }: { flow: Flow; locale: Locale } = $props();
@@ -51,6 +51,8 @@
   });
   let shownUnits = $derived(filteredUnits.slice(modPage * modPageSize, (modPage + 1) * modPageSize));
   let kinds = $derived(start ? kindRows(start.units, start.scope) : []);
+  let ways = $derived(start?.ways ?? []);
+  let activeWay = $derived<MapWay>(start ? mapWayOf(start.scope) : 'copy');
   let pictureCount = $derived(start?.pictures ?? 0);
   let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
   let picturesLabel = $derived(start?.map ? t.switchPicturesLabel : t.switchPackPicturesLabel);
@@ -198,15 +200,86 @@
         </div>
       </section>
 
-      <!-- Right column: presets (carrying local price & duration once) + slow option + 2 switches -->
+      <!-- Right column: map output ways (if map) + presets (carrying local price & duration once) + switches -->
       <section class="split-right">
+        {#if ways.length > 0}
+          <div class="way-grid" role="radiogroup" aria-label={t.wayGroupLabel}>
+            {#each ways as item (item.way)}
+              {@const isPack = item.way === 'pack'}
+              {@const blocked = item.blocked !== null}
+              {@const selected = !blocked && activeWay === item.way}
+              {@const stayItems = mapStayItems(item.stays, locale)}
+              {@const shownStays = stayItems.slice(0, 4)}
+              {@const stayTail = mapStayTail(stayItems, locale, 4)}
+              {@const stayFull = stayItems.map((entry) => entry.text).join(' · ')}
+              {@const coversAll = isPack && !blocked && stayItems.length === 0}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-disabled={blocked}
+                disabled={blocked || start.blocked === 'starting'}
+                class={['way-card', { 'is-selected': selected, 'is-blocked': blocked }]}
+                onclick={() => { if (!blocked && activeWay !== item.way) void flow.setScope(pickWay(start.scope, item.way)); }}
+              >
+                <div class="way-head">
+                  <span class={['way-icon', { 'is-selected': selected }]} aria-hidden="true">
+                    {#if isPack}<Package size={16} strokeWidth={1.9} />{:else}<MapIcon size={16} strokeWidth={1.9} />{/if}
+                  </span>
+                  <div class="way-head-end">
+                    {#if coversAll}
+                      <span class="pill pill-sage">{t.wayCoversAll}</span>
+                    {/if}
+                    {#if !blocked}
+                      <span class="way-radio" aria-hidden="true"></span>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="way-identity">
+                  <strong class="way-title">{isPack ? t.wayPackTitle : t.wayCopyTitle}</strong>
+                  <span class="way-outcome">{isPack ? t.wayPackOutcome : t.wayCopyOutcome}</span>
+                </div>
+
+                <div class="way-lines">
+                  {fmt(t.wayTranslateLines, { n: num.format(item.lines) })}
+                </div>
+
+                {#if blocked}
+                  <div class="way-foot is-muted">{t.wayPackEmpty}</div>
+                {:else if stayItems.length > 0}
+                  <div class="way-stays" title={stayFull}>
+                    <span class="way-stays-head">{t.wayStaysLabel}</span>
+                    <span class="way-stays-list">
+                      {#each shownStays as entry, sIdx (entry.key)}
+                        {#if sIdx > 0}<span class="stay-sep" aria-hidden="true">·</span>{/if}
+                        <span class="stay-token">{entry.text}</span>
+                      {/each}
+                      {#if stayTail}
+                        <span class="stay-token stay-tail">{stayTail}</span>
+                      {/if}
+                    </span>
+                  </div>
+                {:else if isPack}
+                  <div class="way-foot is-ok">
+                    <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                    <span>{t.wayNoStays}</span>
+                  </div>
+                {:else}
+                  <div class="way-foot is-muted">{t.wayAllMap}</div>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
         {#if start.offers === null}
           <div class="plate plate-pad loading-offers" role="status">
             <LoaderCircle size={18} class="spin" aria-hidden="true" />
             <span>{t.detailLoadingOffers}</span>
           </div>
         {:else if start.offers.length > 0}
-          <div class="choice-stack" role="radiogroup" aria-label={t.startCtaFresh}>
+          <div class={['choice-stack', { 'is-recounting': start.blocked === 'counting' }]} role="radiogroup" aria-label={t.startCtaFresh}>
             {#each start.offers as item (item.preset)}
               {@const selected = start.chosen === item.preset}
               {@const activeItem = activeOfferCost(item, start.slow && selected)}
@@ -272,7 +345,7 @@
             </div>
           {/if}
 
-          {#if start.apply !== null}
+          {#if start.apply !== null && ways.length === 0}
             <div class="switch-row">
               <div class="switch-info">
                 <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
@@ -456,4 +529,125 @@
   .scope-row:hover { background: var(--surface-2); }
   .scope-name { font-size: var(--fs-sm); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .scope-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  /* Map output way cards — distinct outcome picker above presets, ready for 2 or 3 ways */
+  .way-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+  }
+  .way-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 15px;
+    border-radius: var(--radius-stage);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    text-align: start;
+    transition: background-color 160ms ease, border-color 160ms ease, transform 160ms var(--ease-ui);
+  }
+  .way-card:hover:not(:disabled) {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+  }
+  .way-card:active:not(:disabled) { transform: scale(0.985); }
+  .way-card.is-selected {
+    background: var(--sage-soft);
+    border-color: var(--sage);
+  }
+  .way-card.is-selected :global(.pill-sage) {
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  }
+  .way-card.is-blocked {
+    border-style: dashed;
+    border-color: var(--line);
+    background: var(--bg-deep);
+    cursor: not-allowed;
+  }
+  .way-card.is-blocked .way-icon { opacity: 0.65; }
+  .way-card.is-blocked .way-title { color: var(--fg-2); }
+  .way-card.is-blocked .way-outcome { color: var(--fg-muted); }
+  .way-card.is-blocked .way-foot { color: var(--fg-2); }
+  .way-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .way-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-control);
+    display: grid;
+    place-items: center;
+    background: var(--surface-2);
+    color: var(--fg-2);
+    flex: none;
+  }
+  .way-icon.is-selected {
+    background: var(--sage);
+    color: var(--on-sage);
+  }
+  .way-head-end { display: inline-flex; align-items: center; gap: 8px; }
+  .way-radio {
+    width: 18px;
+    height: 18px;
+    border-radius: var(--radius-full);
+    border: 2px solid var(--line-strong);
+    display: grid;
+    place-items: center;
+    flex: none;
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+  .way-card.is-selected .way-radio { border-color: var(--sage); background: var(--sage); }
+  .way-card.is-selected .way-radio::after {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: var(--radius-full);
+    background: var(--on-sage);
+  }
+  .way-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .way-title { font-size: var(--fs-md); font-weight: 700; color: var(--fg); line-height: 1.25; }
+  .way-outcome { font-size: var(--fs-xs); color: var(--fg-2); line-height: 1.35; }
+  .way-lines {
+    font-size: var(--fs-base);
+    font-weight: 700;
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  .way-card.is-blocked .way-lines { color: var(--fg-muted); font-weight: 600; }
+  .way-stays {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: auto;
+    padding: 7px 9px;
+    border-radius: var(--radius-control);
+    background: var(--bg-deep);
+    border: 1px solid var(--line-soft);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .way-card.is-selected .way-stays {
+    background: color-mix(in srgb, var(--bg-deep) 82%, var(--surface));
+    border-color: color-mix(in srgb, var(--sage) 28%, var(--line));
+  }
+  .way-stays-head { font-weight: 650; color: var(--warn); line-height: 1.25; }
+  .way-stays-list { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 5px; row-gap: 2px; color: var(--fg-2); line-height: 1.35; }
+  .stay-token { white-space: nowrap; }
+  .stay-sep { color: var(--fg-faint); }
+  .stay-tail { color: var(--fg-muted); }
+  .way-foot {
+    margin-top: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+  }
+  .way-foot.is-ok { color: var(--ok); font-weight: 600; }
+  .way-foot.is-muted { color: var(--fg-muted); }
+  .choice-stack.is-recounting { opacity: 0.65; transition: opacity 150ms ease; }
+  @media (prefers-reduced-motion: reduce) {
+    .way-card:active:not(:disabled) { transform: none; }
+  }
 </style>

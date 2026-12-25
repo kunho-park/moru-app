@@ -208,9 +208,17 @@ export type StepView = {
   hold: 'game' | 'game_unsure' | 'folder' | 'network' | 'site' | 'name' | null;
   at_ms: number | null; error: string | null;
 };
+/** How a map is translated: a resource pack alone, or a translated copy of the map. */
+export type MapWay = 'pack' | 'copy';
+export type MapWayOption = {
+  way: MapWay;
+  lines: number;
+  stays: Record<string, number>;
+  blocked: 'pack-empty' | null;
+};
 /** `behind`: lines changed since the copy was made. `pictures`: pictures with their words translated. */
 export type After = Record<FinishStep, StepView> & {
-  copy: { directory: string; path: string; zip: boolean; behind?: boolean } | null;
+  copy: { directory: string; path: string; zip: boolean; way?: MapWay; behind?: boolean } | null;
   pictures?: number;
   /** Rows of a map that a resource pack alone covers, when the map has any. */
   pack_rows?: number;
@@ -278,6 +286,8 @@ export type Scan = LanguagePair & {
   left_out?: LeftOut;
   /** What a map holds; absent for a modpack. */
   map?: MapInfo | null;
+  /** Ways a map can be translated (pack only vs. map copy); empty for a modpack. */
+  ways?: MapWayOption[];
   /** Pictures that may have words (wall pictures on a map, menus and guides in a modpack). */
   pictures?: number;
 };
@@ -545,8 +555,9 @@ export type ReviewTerm = {source:string; target:string; key_scope:string[]};
 /** What a file's text is for. */
 export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data' | 'world' | 'pictures';
 /** What a job leaves out: mods by declared id, kinds of text, and scan paths, where one ending in `/` is everything
- * below it. Everything else in the pack is translated, also what an update adds. */
-export type Scope = { mods?: string[]; kinds?: TextKind[]; files?: string[] };
+ * below it. Everything else in the pack is translated, also what an update adds. `way: 'pack'` translates only what
+ * a resource pack alone can change on a map; absent changes a copy of the map. */
+export type Scope = { mods?: string[]; kinds?: TextKind[]; files?: string[]; way?: 'pack' };
 export type ScopeFile = { path: string; kind: TextKind; lines: number; existing: number };
 /** A mod jar, one of the pack's own folders and archives, or one list of a map, with the text in it. `root` starts the
  * scan path of each of its `files`; `ids` is empty for all but mods. `lines` a run would translate, `existing` ones are in the
@@ -558,10 +569,10 @@ export type ScopeUnit = {
 };
 export type LeftOut = { files: number; lines: number };
 export type ScopePreview = Pick<Scan, 'files' | 'entries' | 'existing' | 'pending' | 'offers'> & {
-  scope: Scope; left_out: LeftOut; previous: PreviousPreview | null;
+  scope: Scope; left_out: LeftOut; previous: PreviousPreview | null; ways?: MapWayOption[];
 };
 /** `pending`: lines a resumed run would send with this choice. */
-export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
+export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number; ways?: MapWayOption[] };
 /** What the window hears about jobs, whoever started them. */
 export type JobsEvent =
   | { event: 'run'; id: string; message: JobEvent }
@@ -590,6 +601,7 @@ export type AiConnection = {
 /** A map's translation on moru.gg. `exact`: made from the very same text. `lines` of the map's `of` lines fit. */
 export type SharedMap = {
   id: string; name: string; version: string | null; url: string; exact: boolean; lines: number; of: number; author: string | null; downloads: number;
+  way?: MapWay | null;
 };
 export type PlanUse = { provider: string; session: number | null; week: number | null };
 /** What everyone who worked on a job was told about its pack. `about`, `who`, `how` and `rules` are English, for the models;

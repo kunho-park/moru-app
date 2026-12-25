@@ -647,12 +647,33 @@
       : base.done;
     const done = doneBase && locale === 'en' && doneBase.copy ? {
       ...doneBase,
-      copy: { ...doneBase.copy, directory: doneBase.copy.directory.replace('(한국어)', '(Korean)') },
+      copy: {
+        ...doneBase.copy,
+        directory: doneBase.copy.directory.replace('(한국어 리소스팩)', '(Korean resource pack)').replace('(한국어)', '(Korean)'),
+      },
     } : doneBase;
+
+    const activeScope = scopeChoice ?? base.start?.scope;
+    const selectedWay = base.start?.ways?.find((item) => item.way === (activeScope?.way === 'pack' ? 'pack' : 'copy'));
+    const wayLines = selectedWay ? selectedWay.lines : base.start?.lines ?? 0;
+    const baseLines = base.start?.lines || 1;
+    const wayScale = selectedWay && base.start && base.start.lines > 0 ? wayLines / baseLines : 1;
+    const scaledOffers = base.start?.offers && wayScale !== 1
+      ? base.start.offers.map((item) => ({
+          ...item,
+          cost: {
+            ...item.cost,
+            usd: item.cost.usd ? [Math.max(0.001, item.cost.usd[0] * wayScale), Math.max(0.002, item.cost.usd[1] * wayScale)] as [number, number] : null,
+            capUsd: item.cost.capUsd != null ? Math.max(0.002, item.cost.capUsd * wayScale) : null,
+          },
+        }))
+      : base.start?.offers ?? null;
 
     const start = base.start ? {
       ...base.start,
-      scope: scopeChoice ?? base.start.scope,
+      lines: selectedWay ? wayLines : base.start.lines,
+      offers: scaledOffers,
+      scope: activeScope ?? base.start.scope,
       chosen: presetChoice ?? base.start.chosen,
       slow: slowChoice ?? base.start.slow,
       apply: applyChoice ?? base.start.apply,
@@ -697,6 +718,7 @@
       async findFolder() { switchSample('5-done'); },
       async translateFresh() { switchSample('4-working'); },
       async reviewAll() { switchSample('4-working-review'); },
+      async expandToCopy() { switchSample('4-working'); },
       async savePack() { shell?.showToast('리소스팩을 저장했어요'); return true; },
     };
   }

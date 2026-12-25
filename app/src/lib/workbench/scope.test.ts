@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Scope, ScopeUnit } from './ipc';
-import { findUnits, kindRows, leavesOut, leftOut, MAP_PICTURES_FILE, pickKind, pickPictures, pickUnit, picturesLeftOut, unitName, unitRows } from './scope';
+import { findUnits, kindRows, leavesOut, leftOut, MAP_PICTURES_FILE, mapWayOf, pickKind, pickPictures, pickUnit, pickWay, picturesLeftOut, unitName, unitRows } from './scope';
 
 const create: ScopeUnit = {
   ids: ['create', 'flywheel'], root: 'mods/create-6.0.jar!/', name: 'Create',
@@ -101,4 +101,14 @@ test('pictures of a map or modpack can be left out and put back through scope.ki
   const kept = pickPictures({ kinds: ['books'], files: ['level.dat!/names'] }, true);
   expect(kept).toEqual({ kinds: ['books', 'pictures'], files: ['level.dat!/names'] });
   expect(pickPictures(kept, false)).toEqual({ kinds: ['books'], files: ['level.dat!/names'] });
+});
+
+test('a map translation way toggles cleanly and survives kind or picture edits', () => {
+  expect(mapWayOf({})).toBe('copy');
+  expect(mapWayOf({ way: 'pack' })).toBe('pack');
+  const packScope = pickWay({ kinds: ['pictures'] }, 'pack');
+  expect(packScope).toEqual({ kinds: ['pictures'], way: 'pack' });
+  expect(pickPictures(packScope, false)).toEqual({ way: 'pack' });
+  expect(pickKind({ way: 'pack' }, 'books', true)).toEqual({ kinds: ['books'], way: 'pack' });
+  expect(pickWay(packScope, 'copy')).toEqual({ kinds: ['pictures'] });
 });

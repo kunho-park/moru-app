@@ -171,17 +171,22 @@ export function startActionInfo(start: StartView, locale: Locale, t: FlowCopy): 
   const updated = start.kept > 0 && !start.map;
   const picturesOnly = Boolean(start.lines === 0 && (start.pictures ?? 0) > 0 && !picturesLeftOut(start.scope));
   const picNum = new Intl.NumberFormat(locale).format(start.pictures ?? 0);
+  const packWay = Boolean(start.map && start.scope.way === 'pack');
   const headline = start.map
-    ? picturesOnly
-      ? fmt(t.startTitleMapPictures, { pictures: picNum })
-      : fmt(t.startTitleMap, { lines: num })
+    ? packWay
+      ? picturesOnly
+        ? fmt(t.startTitleMapPackPictures, { pictures: picNum })
+        : fmt(t.startTitleMapPack, { lines: num })
+      : picturesOnly
+        ? fmt(t.startTitleMapPictures, { pictures: picNum })
+        : fmt(t.startTitleMap, { lines: num })
     : picturesOnly
       ? fmt(t.startTitlePackPictures, { pictures: picNum })
       : updated
         ? fmt(t.startTitleUpdated, { lines: num })
         : fmt(t.startTitleFresh, { lines: num });
   const baseCta = start.map
-    ? t.startCtaMap
+    ? packWay ? t.startCtaMapPack : t.startCtaMap
     : updated
       ? fmt(t.startCtaUpdated, { lines: num })
       : t.startCtaFresh;
@@ -283,7 +288,8 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
 
   const { place } = done;
   const { map } = done.job.pack;
-  const now: Button = { kind: 'apply-now', label: map ? t.ctaMakeCopy : t.ctaApplyGameNow };
+  const packWay = Boolean(map && (done.copy?.way === 'pack' || done.job.way === 'pack'));
+  const now: Button = { kind: 'apply-now', label: map ? (packWay ? t.ctaMakePack : t.ctaMakeCopy) : t.ctaApplyGameNow };
   if (place.state === 'waiting' && place.hold === 'folder') {
     return say(t.doneFolderTitle, 'warn', { kind: 'find-folder', label: t.fix_find_folder }, other);
   }
@@ -291,21 +297,22 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
     return say(t.doneUnsureTitle, 'warn', { kind: 'apply-now', label: t.ctaGameIsClosed }, other);
   }
   if (place.state === 'waiting' && place.hold === 'game') return say(t.doneRunningTitle, 'info', now, other);
-  const folder: Button | null = done.copy ? { kind: 'open-map-folder', label: t.ctaOpenMapFolder }
+  const folder: Button | null = done.copy
+    ? { kind: 'open-map-folder', label: packWay ? t.ctaOpenPackFolder : t.ctaOpenMapFolder }
     : done.job.pack.zip ? { kind: 'open-map-folder', label: t.ctaOpenFolder } : null;
-  const packOnlyBtn: Button | null = done.packOnly ? { kind: 'save-pack', label: t.ctaSavePack } : null;
+  const packOnlyBtn: Button | null = !packWay && done.packOnly ? { kind: 'save-pack', label: t.ctaSavePack } : null;
   if (folder) {
-    const headline = done.copy ? t.doneMapTitle : t.doneTitle;
+    const headline = done.copy ? (packWay ? t.doneMapPackTitle : t.doneMapTitle) : t.doneTitle;
     if (send) return say(t.behindTitle, 'warn', send, folder);
     if (done.copy && done.packOnly?.full && packOnlyBtn) {
       return say(headline, 'sage', packOnlyBtn, retry ?? folder);
     }
-    return say(headline, 'sage', folder, retry ?? (done.copy ? { kind: 'save-zip', label: t.ctaSaveZip } : other));
+    return say(headline, 'sage', folder, retry ?? (done.copy && !packWay ? { kind: 'save-zip', label: t.ctaSaveZip } : other));
   }
   if (map && done.packOnly?.full && packOnlyBtn && place.state === 'done') {
     return say(t.doneMapTitle, 'sage', packOnlyBtn, retry ?? { kind: 'save-zip', label: t.ctaSaveZip });
   }
-  if (place.state === 'failed') return say(map ? t.doneFailedCopyTitle : t.doneFailedPlaceTitle, 'warn', now, other);
+  if (place.state === 'failed') return say(map ? (packWay ? t.doneFailedPackTitle : t.doneFailedCopyTitle) : t.doneFailedPlaceTitle, 'warn', now, other);
   if (place.state === 'off') return say(done.takenOut ? t.doneTakenOutTitle : t.doneTitle, done.takenOut ? 'info' : 'sage', now, send ?? other);
   if (send) return say(t.behindTitle, 'warn', send, play);
   if (done.older) return say(t.doneV20Title, 'info', { kind: 'review', label: t.ctaReviewAll }, play);

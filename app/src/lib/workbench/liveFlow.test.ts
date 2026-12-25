@@ -3,7 +3,7 @@ import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import { flowCopy, problemText } from './flowCopy';
 import { donePrimaryAction, planUseLine, workRecoveryAction } from './flowView';
-import type { AiConnection, DesktopClient, DropEvent, Job, JobAi, JobEvent, JobsEvent, Order, Quote, RunResult, Scan, Settings } from './ipc';
+import type { AiConnection, DesktopClient, DropEvent, Job, JobAi, JobEvent, JobsEvent, Order, Quote, RunResult, Scan, Scope, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real flow runs here.
@@ -785,4 +785,63 @@ test('a finished map or modpack with translated pictures keeps After.pictures an
   expect(orders('picture')).toEqual([{ id: job.id, picture: 'wall2' }]);
   expect(await flow.savePack()).toBe(true);
   expect(orders('export_map_pack')).toEqual([{ id: job.id }]);
+});
+
+test('a map exposes pack-vs-copy ways on start, updates prices on switch, and offers expanding a pack-only job to a map copy', async () => {
+  const instance = { name: 'Permafrost', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const map = { name: 'Permafrost', release: '1.21.4', regions: 6, chunks: 2410, sources: { resources: 871, functions: 32, signs: 3 }, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
+  const ways = [
+    { way: 'pack' as const, lines: 871, stays: { functions: 32, signs: 3 }, blocked: null },
+    { way: 'copy' as const, lines: 906, stays: {}, blocked: null },
+  ];
+  const { flow, orders } = await opened([], {
+    choose_map: () => folder,
+    selected_instance: () => instance,
+    scan_selected: () => ({ ...scan, entries: 871, existing: 0, pending: 871, map, scope: { way: 'pack' }, ways }),
+    scope_preview: ({ scope }: Record<string, unknown>) => ({
+      scope, files: 4, entries: 906, existing: 0, pending: 906, left_out: { files: 0, lines: 0 }, previous: null,
+      offers: [{ ...scan.offers[0]!, quote: { ...quote, lines: 906, expected_usd: 0.03, cap_usd: 0.05 } }],
+      ways,
+    }),
+    start_job: ({ order }: Record<string, unknown>) => ({ ...running, is_map: true, scope: (order as { scope?: Scope }).scope ?? null }),
+  });
+
+  await flow.pickMap(true);
+  expect([flow.step, flow.start?.scope.way, flow.start?.ways?.length, flow.start?.lines]).toEqual(['start', 'pack', 2, 871]);
+
+  await flow.setScope({});
+  expect([flow.start?.scope.way, flow.start?.lines, flow.start?.offers?.[0]?.cost.capUsd]).toEqual([undefined, 906, 0.05]);
+  expect(orders('scope_preview')).toEqual([{ source: 'en_us', target: 'ko_kr', scope: {}, shared: null }]);
+
+  await flow.setScope({ way: 'pack' });
+  await flow.begin();
+  expect(orders('start_job')[0]).toMatchObject({ order: { scope: { way: 'pack' } } });
+
+  const packDone: Job = {
+    ...ended,
+    id: 'job-pack-done',
+    is_map: true,
+    scope: { way: 'pack' },
+    after: {
+      files: step('off'), place: step('done'), share: step('off'),
+      copy: { directory: '/out/Permafrost-ko.zip', path: '/out/Permafrost-ko.zip', zip: true, way: 'pack', behind: false },
+      pictures: 0,
+    },
+  };
+  const doneFlow = await opened([packDone], {
+    job_scope: () => ({ scope: { way: 'pack' }, units: [], left_out: { files: 2, lines: 35 }, pending: 0, ways }),
+    job_quote: ({ scope }: Record<string, unknown>) => ({
+      ...quote, lines: (scope as Scope | null)?.way === 'pack' ? 0 : 35, expected_usd: 0.004, cap_usd: 0.006,
+    }),
+    resume_job: () => ({ ...running, id: packDone.id, is_map: true, scope: {} }),
+  });
+  doneFlow.flow.openJob(packDone.id);
+  await Bun.sleep(5);
+  expect(doneFlow.flow.done?.job.way).toBe('pack');
+  expect(doneFlow.flow.done?.packOnly).toBeNull();
+  expect(doneFlow.flow.done?.expandMap).toMatchObject({ lines: 35, stays: { functions: 32, signs: 3 } });
+  expect(doneFlow.flow.done?.expandMap?.cost?.capUsd).toBe(0.006);
+
+  await doneFlow.flow.expandToCopy();
+  expect(doneFlow.orders('resume_job')).toEqual([{ id: packDone.id, order: { scope: {}, capUsd: 0.006, unpriced: false } }]);
 });

@@ -1,7 +1,7 @@
 import type { Range } from './flowFigures';
 import type { OpenReason } from './reviewText';
 import type {
-  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, PlanUse, PrepPhase, Preset, PreviousPreview, RowId, Sample,
+  AiConnection, CodexStep, ExistingTranslation, JobNeed, LauncherId, LeftOut, MapInfo, MapWay, MapWayOption, PlanUse, PrepPhase, Preset, PreviousPreview, RowId, Sample,
   Scope, ScopeUnit, SharedMap, SignInCause, SpeechLevel, TermStyle, TextKind,
 } from './ipc';
 
@@ -88,6 +88,8 @@ export type JobCard = {
   unseen: boolean;
   applied: boolean;
   shared: boolean;
+  /** For a map job, whether it made a resource pack alone or a translated copy of the map. */
+  way?: MapWay | null;
   /** What it left untranslated. */
   left: number;
   changedAt: number;
@@ -167,6 +169,8 @@ export type StartView = {
   /** Files that cannot be read or written, by path. */
   unreadable: string[];
   map: MapInfo | null;
+  /** Available translation ways for a map (resource pack only vs. translated map copy); empty for a modpack. */
+  ways?: MapWayOption[];
   /** Pictures that may have words (wall pictures on a map, menu/guide pictures in a modpack). */
   pictures?: number;
   /** The pack by mod and kind, and what is left out of it (`scope.ts` edits it). */
@@ -298,14 +302,16 @@ export type DoneView = {
   applied: { language: string | null; resourcePack: string | null; manualDatapack: boolean } | null;
   /** The page on moru.gg it came from, when nobody here made it. */
   takenFrom: string | null;
-  /** A map's copy: the folder that opens. */
-  copy: { directory: string; path: string; zip: boolean } | null;
+  /** A map's copy or resource pack: the folder that opens. */
+  copy: { directory: string; path: string; zip: boolean; way?: MapWay } | null;
   /** Pictures with their words translated (map copy or modpack files). */
   pictures?: number;
   /** One translated picture shown on the done screen. */
   picture?: import('./ipc').MapPicture | null;
   /** Resource-pack-only coverage for a map whose text lives behind language keys. */
   packOnly?: { covered: number; total: number; full: boolean } | null;
+  /** After a pack-only map job, switching to a modified map copy translates only the remaining lines. */
+  expandMap?: { lines: number; stays: Record<string, number>; cost: Cost | null; problem: Problem | null } | null;
   /** What came of a modpack ZIP, for the person to put into the pack themselves, and where each goes. Empty where moru does it. */
   files: { name: string; to: 'resourcepacks' | 'pack' }[];
   /** Lines changed since it went where it is used: what still has the old ones. */
@@ -450,6 +456,8 @@ export interface Flow {
   saveZip(): Promise<boolean>;
   /** Save only the resource pack covering a map's language-key rows; returns whether it was saved. */
   savePack?(): Promise<boolean>;
+  /** Switch a finished pack-only map job to a full map copy, keeping translated lines and translating only the rest. */
+  expandToCopy?(): Promise<void>;
   /** Say where the pack of a job went. */
   findFolder(): Promise<void>;
   /** Put the corrected lines where the translation is used: the game or a map's copy, and moru.gg. */

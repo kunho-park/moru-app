@@ -122,7 +122,7 @@
     if (loader) parts.push(loader);
     if (p.minecraft) parts.push(`MC ${p.minecraft}`);
     if (p.launcher) parts.push(launcherName(p.launcher));
-    else if (p.map) parts.push(t.mapOrZip.split('·')[0]?.trim() || 'Map');
+    else if (p.map) parts.push(job.way ? (job.way === 'pack' ? t.wayPackTitle : t.wayCopyTitle) : (t.mapOrZip.split('·')[0]?.trim() || 'Map'));
     else if (p.zip) parts.push('ZIP');
     parts.push(formatRelativeTime(job.changedAt, now, t));
     return parts;

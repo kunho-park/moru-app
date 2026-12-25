@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CircleAlert, Download, Globe, LoaderCircle } from '@lucide/svelte';
+  import { CircleAlert, Download, Globe, LoaderCircle, Map as MapIcon, Package } from '@lucide/svelte';
   import type { CheckView, Flow } from './flow';
   import { flowCopy, fmt, problemText } from './flowCopy';
   import type { Locale } from './ipc';
@@ -14,13 +14,14 @@
   let num = $derived(new Intl.NumberFormat(locale));
   let shared = $derived(view.shared);
   let left = $derived(shared.of - shared.lines);
+  let packWay = $derived(shared.way === 'pack');
   // Mostly there: a copy now is worth more than the rest.
   let mostly = $derived(shared.lines >= shared.of * 0.8);
 </script>
 
 {#snippet take(primary: boolean)}
   <button type="button" class={['btn', primary ? 'btn-lg btn-primary' : 'btn-secondary']} onclick={() => void flow.takeShared()}>
-    <Download size={primary ? 18 : 16} aria-hidden="true" />{left ? t.sharedMapTakePart : t.sharedMapTake}
+    <Download size={primary ? 18 : 16} aria-hidden="true" />{left ? t.sharedMapTakePart : packWay ? t.sharedMapTakePack : t.sharedMapTake}
   </button>
 {/snippet}
 {#snippet rest(primary: boolean)}
@@ -41,7 +42,7 @@
     </div>
   {/if}
   {#if view.taking}
-    <p class="fact-line" role="status"><LoaderCircle size={15} class="spin" aria-hidden="true" />{t.sharedMapTaking}</p>
+    <p class="fact-line" role="status"><LoaderCircle size={15} class="spin" aria-hidden="true" />{packWay ? t.sharedMapTakingPack : t.sharedMapTaking}</p>
   {:else}
     <div class="action-bar">
       {#if !left}{@render take(true)}
@@ -61,6 +62,11 @@
   <div class="plate plate-pad facts">
     <div class="fact-line">
       <span class="pill pill-sage"><Globe size={13} aria-hidden="true" />moru.gg</span>
+      {#if shared.way === 'pack'}
+        <span class="pill pill-sage"><Package size={12} aria-hidden="true" />{t.wayPackTitle}</span>
+      {:else if shared.way === 'copy'}
+        <span class="pill"><MapIcon size={12} aria-hidden="true" />{t.wayCopyTitle}</span>
+      {/if}
       <span class="name-original">{[shared.name, shared.version, shared.author].filter(Boolean).join(' · ')}</span>
     </div>
     <div class="stat-grid">

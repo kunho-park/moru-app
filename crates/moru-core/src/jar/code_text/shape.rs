@@ -55,6 +55,8 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
           | !?/[a-z]\S*(?:\s.*)?                           # a command
           | [a-z]+(?:[A-Z][a-z0-9]*)+                      # camelCase
           | [a-z0-9]+(?:[_\-][a-z0-9\x01]+)+               # snake_case
+          | [A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+                  # A_CONSTANT
+          | [\w\-%\x01]*\*?\.[a-z0-9]{2,5}                 # files of a kind
           | [IVXLCDM]{1,6}                                 # a Roman number
           | [\#0-9A-Fa-f\x01x]+                            # a number, a colour
         )$",
@@ -106,6 +108,9 @@ mod tests {
             "https://moru.gg/a",
             "epicDrop",
             "armor_negation",
+            "DAMAGE_LAYERS",
+            "*.png",
+            "%s.csh",
             "Lcom/foo/Bar;",
             "config/create.toml",
             "0x1F",

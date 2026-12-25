@@ -16,7 +16,6 @@ pub struct Args {
     pub json: bool,
     pub cache_dir: Option<PathBuf>,
     pub timings: bool,
-    pub code: bool,
     pub pictures: bool,
 }
 
@@ -147,22 +146,6 @@ fn print_report(report: &Value) {
             );
         }
     }
-    if let Some(mods) = report["code"].as_array() {
-        println!("[code] ({})", mods.len());
-        for found in mods {
-            let texts = items(&found["texts"]);
-            println!(
-                "  {} {} version={} texts={}",
-                text(&found["id"]),
-                text(&found["jar"]),
-                text(&found["version"]),
-                texts.len()
-            );
-            for found in texts {
-                println!("    [{}] {}", text(&found["use"]), text(&found["text"]));
-            }
-        }
-    }
 }
 
 fn print_map(map: &Value) {
@@ -234,16 +217,12 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         cache_dir: args.cache_dir.clone(),
     };
     let (result, timings) = Scanner::new(&args.source, &args.target, &[])
-        .with_code_text(args.code)
         .with_pictures(args.pictures)
         .scan_with(&args.modpack, &options)
         .map_err(|error| format!("scan failed: {error}"))?;
     let mut report = report(&result);
     if let Some(map) = &result.map {
         report["map"] = json!(map);
-    }
-    if args.code {
-        report["code"] = json!(result.code);
     }
     if args.pictures {
         report["pictures"] = result

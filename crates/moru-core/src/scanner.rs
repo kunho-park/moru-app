@@ -8,6 +8,7 @@
 //! read in parallel; the result keeps a fixed order.
 
 pub mod cache;
+mod code_rows;
 pub mod minecraft_version;
 pub mod overrides;
 pub mod walk;
@@ -277,15 +278,15 @@ pub struct ScanResult {
     pub total_source_files: usize,
     pub total_target_files: usize,
     pub total_paired: usize,
-    /// Mods with text in their code, in scan order. Empty unless the scanner
-    /// looked for it.
+    /// Mods with text in their code, in scan order. What players see of it is
+    /// among the rows of `translation_files` too.
     pub code: Vec<CodeMod>,
     /// Pictures the game shows that may have words in them. Empty unless the
     /// scanner looked for them.
     pub textures: Vec<Texture>,
     /// What was scanned, when it is a map and not a modpack.
     pub map: Option<MapInfo>,
-    /// What a map knows of where its rows show; empty for a modpack.
+    /// What a map, or the code of a mod, knows of where its rows show.
     pub scenes: Vec<Scene>,
     language_resolution: HashMap<usize, overrides::Resolution>,
 }
@@ -911,7 +912,6 @@ pub struct Scanner {
     source_locale: String,
     target_locale: String,
     mod_blacklist: BTreeSet<String>,
-    code_text: bool,
     pictures: bool,
 }
 
@@ -925,17 +925,8 @@ impl Scanner {
                 .filter(|entry| !entry.trim().is_empty())
                 .map(|entry| normalize_mod_id(entry))
                 .collect(),
-            code_text: false,
             pictures: false,
         }
-    }
-
-    /// Also look for text in the code of mods ([`ScanResult::code`]). What is
-    /// found is kept with each archive's cache record, so an unchanged jar is
-    /// read once.
-    pub fn with_code_text(mut self, on: bool) -> Self {
-        self.code_text = on;
-        self
     }
 
     /// Also look for pictures that may have words in them
@@ -1096,6 +1087,8 @@ impl Scanner {
             keep.extend(read.cache_key);
         }
         result.textures = overrides::on_top(result.textures, &glyphs, &enabled_packs);
+
+        code_rows::add(&mut result);
 
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
@@ -1545,9 +1538,8 @@ impl Scanner {
         let cached = cache
             .get_with(rel, stamp, fingerprint, observer)?
             .filter(|record| record.members.is_some() || blacklisted(record).is_some());
-        let wants_classes = |record: &ArchiveRecord| {
-            self.code_text && kind == ArchiveKind::ModJar && blacklisted(record).is_none()
-        };
+        let wants_classes =
+            |record: &ArchiveRecord| kind == ArchiveKind::ModJar && blacklisted(record).is_none();
         let lacks_code = |record: &ArchiveRecord| {
             let code = record.code.as_ref();
             wants_classes(record) && code.is_none_or(|code| code.locale != self.source_locale)
@@ -1694,8 +1686,7 @@ impl Scanner {
                 })
                 .collect();
         }
-        if self.code_text
-            && kind == ArchiveKind::ModJar
+        if kind == ArchiveKind::ModJar
             && let Some(code) = record.code.take()
             && code.locale == self.source_locale
         {

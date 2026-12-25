@@ -20,8 +20,6 @@ use crate::web::Unshared;
 use crate::{MapCopy, read_json, write_json};
 
 const AFTER_FILE: &str = "after.json";
-/// The mods that are reported at most.
-const REPORTED_MODS: usize = 15;
 
 /// What follows a translation, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -94,7 +92,6 @@ struct Step {
 struct Found {
     failed: usize,
     unsupported: usize,
-    hardcoded: Vec<Hardcoded>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -349,8 +346,6 @@ impl Workbench {
     pub(super) fn begin_after(&self, job: &JobDir, run: &Translated) -> Result<(), String> {
         let options = &job.record.options;
         let mine = !self.is_example(job);
-        let mut hardcoded = run.hardcoded.clone();
-        hardcoded.truncate(REPORTED_MODS);
         self.keep_after(
             job,
             &After {
@@ -361,7 +356,6 @@ impl Workbench {
                 found: Some(Found {
                     failed: run.stats.failed_entries,
                     unsupported: run.unsupported.len(),
-                    hardcoded,
                 }),
                 copy: None,
                 pictures: 0,
@@ -773,9 +767,7 @@ impl Workbench {
         }
         let found = After::load(&job.dir).and_then(|after| after.found);
         if let Some(found) = found
-            && let Err(error) = self
-                .report_run(job, found.failed, found.unsupported, &found.hardcoded)
-                .await
+            && let Err(error) = self.report_run(job, found.failed, found.unsupported).await
         {
             moru_core::warn!("the run's report did not reach moru.gg: {error}");
         }

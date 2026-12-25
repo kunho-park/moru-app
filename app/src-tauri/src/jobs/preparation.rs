@@ -512,7 +512,6 @@ impl<'a> Run<'a> {
             job: self.wb.view(&job, false)?,
             stats: translated.stats,
             unsupported_files: translated.unsupported,
-            hardcoded: hardcoded::views(&translated.hardcoded),
         })
     }
 }
@@ -524,8 +523,6 @@ pub(super) struct Translated {
     pub(super) stats: Stats,
     /// Source files it could not read.
     pub(super) unsupported: Vec<String>,
-    /// Mods whose classes hold display text.
-    pub(super) hardcoded: Vec<Hardcoded>,
 }
 
 /// A role's models, asked with one call first when nobody asked for the run.
@@ -692,7 +689,6 @@ impl Run<'_> {
             completed: outcome.stop == Stop::Completed,
             stats: outcome.stats,
             unsupported: scan.unsupported,
-            hardcoded: scan.hardcoded,
         }))
     }
 

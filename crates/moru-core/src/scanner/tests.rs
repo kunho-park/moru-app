@@ -1256,26 +1256,19 @@ fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
     let cache = tempfile::tempdir().unwrap();
     let jar = root.path().join("mods/sample-2.0.jar");
     code_jar(&jar, "2.0");
-    zip(
-        &root.path().join("mods/plain.jar"),
-        &[("assets/plain/lang/en_us.json", LANG)],
-    );
     let options = ScanOptions {
         cache_dir: Some(cache.path().into()),
     };
-    let plain = Scanner::new("en_us", "ko_kr", &[]);
-    let code = Scanner::new("en_us", "ko_kr", &[]).with_code_text(true);
-    let scan = |scanner: &Scanner| {
-        scanner
+    let scan = || {
+        Scanner::new("en_us", "ko_kr", &[])
             .scan_controlled(root.path(), &options, &|| false, &|_| {})
             .unwrap()
     };
+    let coupled = "Only Minecarts can be coupled";
+    let has =
+        |scan: &ScanResult, sought: &str| scan.code[0].texts.iter().any(|text| text.text == sought);
 
-    let (without, _) = scan(&plain);
-    assert!(without.code.is_empty());
-    // The next one looks into the archives it knows already.
-    let (found, timing) = scan(&code);
-    assert_eq!(timing.archives_cached, 2);
+    let (found, _) = scan();
     let mods: Vec<_> = found
         .code
         .iter()
@@ -1292,16 +1285,7 @@ fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
             ),
         ]
     );
-    let coupled = "Only Minecarts can be coupled";
-    assert!(found.code[0].texts.iter().any(|text| text.text == coupled));
-    // Everything else is as in a scan that did not look.
-    assert_eq!(
-        ScanResult {
-            code: Vec::new(),
-            ..found.clone()
-        },
-        without
-    );
+    assert!(has(&found, coupled));
 
     // What is known comes from the record, as it is written there.
     let record = cache_record(
@@ -1311,27 +1295,86 @@ fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
     let stored = fs::read_to_string(&record).unwrap();
     assert!(stored.contains(coupled));
     fs::write(&record, stored.replace(coupled, "From the record")).unwrap();
-    let (again, timing) = scan(&code);
-    assert_eq!(timing.archives_cached, 2);
-    assert!(
-        again.code[0]
-            .texts
-            .iter()
-            .any(|text| text.text == "From the record")
-    );
-    assert!(scan(&plain).0.code.is_empty());
+    let (again, timing) = scan();
+    assert_eq!(timing.archives_cached, 1);
+    assert!(has(&again, "From the record"));
 
     // A new jar is looked through again.
     code_jar(&jar, "2.1");
-    let (changed, timing) = scan(&code);
-    assert_eq!(timing.archives_cached, 1);
+    let (changed, timing) = scan();
+    assert_eq!(timing.archives_cached, 0);
     assert_eq!(changed.code[0].version.as_deref(), Some("2.1"));
-    assert!(
-        changed.code[0]
-            .texts
-            .iter()
-            .any(|text| text.text == coupled)
+    assert!(has(&changed, coupled));
+}
+
+/// They are lines of the mod like any other: beside its own, with the
+/// translation a pack already has for them, and once for a mod that several
+/// jars bring along.
+#[test]
+fn text_in_code_is_among_the_rows_of_its_mod() {
+    let root = tempfile::tempdir().unwrap();
+    code_jar(&root.path().join("mods/sample.jar"), "1.0");
+    code_jar(&root.path().join("mods/also.jar"), "1.0");
+    let key = |id, text| code_text::key(id, text);
+    let coupled = key("sample", "Only Minecarts can be coupled");
+    let translated = serde_json::json!({ coupled.clone(): "광산 수레끼리만 이을 수 있어요" });
+    zip(
+        &root.path().join("resourcepacks/korean.zip"),
+        &[
+            ("pack.mcmeta", "{}"),
+            ("assets/sample/lang/ko_kr.json", &translated.to_string()),
+        ],
     );
+    write(
+        &root.path().join("options.txt"),
+        "resourcePacks:[\"vanilla\",\"file/korean.zip\"]\n",
+    );
+    let (scan, _) = Scanner::new("en_us", "ko_kr", &[])
+        .scan_controlled(root.path(), &ScanOptions::default(), &|| false, &|_| {})
+        .unwrap();
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    let mut existing = Entries::new();
+    for pair in scan.all_translation_pairs() {
+        let (source, target) = scan.lane_entries(pair, &|| false).unwrap().unwrap();
+        rows.extend(
+            source
+                .into_iter()
+                .map(|(key, text)| (pair.source_path.clone(), key, text)),
+        );
+        existing.extend(target);
+    }
+    let of = |sought: &str| {
+        let mut found = rows.iter().filter(|(_, key, _)| key == sought);
+        let row = found.next().unwrap_or_else(|| panic!("{sought}"));
+        assert!(found.next().is_none(), "{sought} twice");
+        (row.0.as_str(), row.2.as_str())
+    };
+    // The mod has a file for it already; the one inside has none.
+    assert!(
+        of("sample.title")
+            .0
+            .ends_with(".jar!/assets/sample/lang/en_us.json")
+    );
+    assert_eq!(of(&coupled).0, of("sample.title").0);
+    assert_eq!(of(&key("sample", "Speed: %s%% RPM")).1, "Speed: %s%% RPM");
+    let (file, text) = of(&key("inner", "Said by the inner mod"));
+    assert!(file.ends_with("!/META-INF/jarjar/inner.jar!/assets/inner/lang/en_us.json"));
+    assert_eq!(text, "Said by the inner mod");
+    assert_eq!(
+        existing.get(&coupled).map(String::as_str),
+        Some("광산 수레끼리만 이을 수 있어요")
+    );
+    // A setting's explanation is nobody's to pay for.
+    assert!(!rows.iter().any(|(_, _, text)| text == "How fast trains go"));
+
+    let scene = scan
+        .scenes
+        .iter()
+        .find(|scene| scene.rows.iter().any(|row| row.key == coupled))
+        .unwrap();
+    assert_eq!(scene.about, "Text in the code of the mod sample");
+    assert_eq!(scene.notes[0], "in Shown");
+    assert_eq!(scene.rows.len(), scene.notes.len());
 }
 
 #[test]
@@ -1339,18 +1382,16 @@ fn looking_through_code_stops_with_the_scan() {
     let root = tempfile::tempdir().unwrap();
     code_jar(&root.path().join("mods/sample.jar"), "1.0");
     let reading = std::sync::atomic::AtomicBool::new(false);
-    let stopped = Scanner::new("en_us", "ko_kr", &[])
-        .with_code_text(true)
-        .scan_controlled(
-            root.path(),
-            &ScanOptions::default(),
-            &|| reading.load(Ordering::Relaxed),
-            &|p| {
-                if p.phase == ScanPhase::Read {
-                    reading.store(true, Ordering::Relaxed);
-                }
-            },
-        );
+    let stopped = Scanner::new("en_us", "ko_kr", &[]).scan_controlled(
+        root.path(),
+        &ScanOptions::default(),
+        &|| reading.load(Ordering::Relaxed),
+        &|p| {
+            if p.phase == ScanPhase::Read {
+                reading.store(true, Ordering::Relaxed);
+            }
+        },
+    );
     assert!(matches!(stopped, Err(ControlledScanError::Interrupted)));
 }
 

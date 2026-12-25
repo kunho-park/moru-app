@@ -241,6 +241,13 @@ pub(super) fn asset_language(path: &str) -> Option<(&str, &str, &str, &'static s
     ))
 }
 
+/// Whether the jar of a mod is mounted there, or one inside it, and not a
+/// pack the mod brings.
+fn is_mod_jar(mount: &str) -> bool {
+    let jar = mount.rsplit(archive::MEMBER_SEPARATOR).next();
+    jar.is_some_and(|jar| jar.to_ascii_lowercase().ends_with(".jar"))
+}
+
 /// KubeJS mounts `kubejs/assets` and Resource Loader `resources` over every
 /// mod, below the selected packs, whether or not options.txt names them.
 const ALWAYS_ON: [&str; 2] = ["kubejs", "resources"];
@@ -358,9 +365,7 @@ pub(super) fn resolve<'a>(
         let Some((mount, namespace, locale, format)) = asset_language(&file.input_path) else {
             continue;
         };
-        let priority = if file.file_type == "mod"
-            && archive::split_member(&file.input_path).is_some_and(|(jar, _)| jar == mount)
-        {
+        let priority = if file.file_type == "mod" && is_mod_jar(mount) {
             Some(MOD)
         } else if let Some(index) = enabled.get_index_of(mount) {
             Some(index + FIRST_PACK)

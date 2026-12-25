@@ -35,7 +35,6 @@ mod budget;
 mod facts;
 #[cfg(test)]
 pub(crate) mod fixtures;
-mod hardcoded;
 mod keeper;
 pub(crate) mod lock;
 mod notices;
@@ -52,10 +51,6 @@ mod stamp;
 pub use after::FinishStep;
 pub(crate) use after::{AfterView, Finishing};
 pub use facts::{JobFacts, Sample};
-pub(crate) use hardcoded::{
-    Hardcoded, HardcodedView, REPORTED_SAMPLES, short as hardcoded_short,
-    utf16_prefix as hardcoded_utf16_prefix,
-};
 pub use keeper::JobsEvent;
 pub(crate) use keeper::{Keeper, Now};
 pub use order::{Order, SeenPrice};
@@ -86,8 +81,6 @@ pub struct ScanSummary {
     minecraft_version: Option<String>,
     /// What translating it comes to with each preset; none without an AI.
     offers: Vec<quotes::Offer>,
-    /// Mods whose classes hold display text no language file reaches.
-    hardcoded: Vec<HardcodedView>,
     /// The whole pack by mod and kind; the numbers above are without what
     /// `scope` leaves out.
     units: Vec<Unit>,
@@ -135,7 +128,6 @@ pub struct JobResult {
     pub(crate) job: Job,
     stats: Stats,
     unsupported_files: Vec<String>,
-    hardcoded: Vec<HardcodedView>,
 }
 
 #[derive(Serialize)]
@@ -180,13 +172,12 @@ pub(crate) struct Scan {
     left_unsupported: Vec<String>,
     pub(crate) manual_review: Vec<String>,
     pub(crate) version: Option<String>,
-    pub(crate) hardcoded: Vec<Hardcoded>,
     /// The whole pack by mod and kind, and what a scope names its mods by.
     units: Vec<Unit>,
     mods: Vec<ModJar>,
     target: String,
     pub(crate) map: Option<MapInfo>,
-    /// Where a map's rows show.
+    /// Where rows show, as far as a map or a mod's code says.
     scenes: Vec<Scene>,
     /// What may have words in it, on a map's walls or in a pack's menus.
     pictures: Vec<Drawn>,
@@ -239,7 +230,6 @@ impl Scan {
             unsupported,
             manual_review,
             version,
-            hardcoded: hardcoded::hardcoded(&scan.code),
             units,
             mods: scan.mods,
             target: scan.target_locale,
@@ -308,7 +298,6 @@ impl Workbench {
                 minecraft_version: scan.version.clone(),
                 manual_review: scan.manual_review.clone(),
                 offers: this.offers(scan, &pair, None),
-                hardcoded: hardcoded::views(&scan.hardcoded),
                 units: scan.units.clone(),
                 left_out: (&scan.left_out).into(),
                 scope: scanned.scope.clone(),
@@ -359,9 +348,7 @@ impl Workbench {
         // read as it was before, so its own text never becomes a new job's
         // source; a translation from another language reads it as it is.
         let originals = self.originals_of(folder, &pair.source)?;
-        let scanner = Scanner::new(&pair.source, &pair.target, &[])
-            .with_code_text(true)
-            .with_pictures(true);
+        let scanner = Scanner::new(&pair.source, &pair.target, &[]).with_pictures(true);
         let scan = match scanner.scan_controlled_over(
             folder,
             &options,

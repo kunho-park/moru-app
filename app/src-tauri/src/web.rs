@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::jobs::{Hardcoded, check_source, moved_on, stamp};
+use crate::jobs::{check_source, moved_on, stamp};
 use crate::locations::identity::pack_identity;
 use crate::locations::label;
 use crate::prompts::Lang;
@@ -911,15 +911,13 @@ impl Workbench {
         Ok((url, id))
     }
 
-    /// What the site is told of a run that was shared: counts, and for text
-    /// in a mod's code its own short strings. Never a local path, a
-    /// provider's error, a log or a stack.
+    /// What the site is told of a run that was shared: counts. Never a local
+    /// path, a provider's error, a log or a stack.
     pub(crate) async fn report_run(
         &self,
         job: &JobDir,
         failed: usize,
         unsupported: usize,
-        hardcoded: &[Hardcoded],
     ) -> Result<(), String> {
         if self.web_origin().is_none() || self.is_example(job) || self.is_mock(job) {
             return Ok(());
@@ -940,8 +938,7 @@ impl Workbench {
                 format!("{unsupported} source files were unsupported"),
             )
         });
-        let hardcoded = if untranslatable { hardcoded } else { &[] };
-        if failures.is_none() && files.is_none() && hardcoded.is_empty() {
+        if failures.is_none() && files.is_none() {
             return Ok(());
         }
         let Some(token) = self.web_token().await? else {
@@ -963,12 +960,6 @@ impl Workbench {
             report.source_lang = Some(job.record.source.clone());
             report.target_lang = Some(job.record.target.clone());
             reports.push(report);
-        }
-        if !hardcoded.is_empty() {
-            reports.extend(
-                self.hardcoded_reports(job, hardcoded, &web, install_id)
-                    .await,
-            );
         }
         for report in reports {
             match web.send_report(&report, &cancel).await {

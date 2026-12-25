@@ -103,6 +103,16 @@ pub fn key(mod_id: &str, text: &str) -> String {
     )
 }
 
+/// Whether `key` is one that [`key`] makes.
+pub fn is_key(key: &str) -> bool {
+    let hash = key
+        .strip_prefix("moru.")
+        .and_then(|rest| rest.rsplit_once('.'));
+    hash.is_some_and(|(_, hash)| {
+        hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Libraries that many jars bring along. What they do is known by their
 /// names, and they show nothing by themselves.
 static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
@@ -112,10 +122,16 @@ static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
     .expect("library pattern compiles")
 });
 
-/// Classes nobody meets in play.
+/// Classes nobody meets in play: tests, demos, and what writes a mod's data
+/// files while it is built.
 static FOR_DEVELOPERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|/)(?:gametests?|tests?|testplots|datagen|debug)/|(?:Test|Tests|TestPlots?|GameTest\w*|Debug\w*Command)$")
-        .expect("developer pattern compiles")
+    Regex::new(
+        r"(?x)
+        (?:^|/)(?i:gametests?|tests?|testplots|debug|datagen|data/(?:gen|generators?|recipes?|advancements?|providers?))/
+        | (?:Test|Tests|Testing|TestPlots?|GameTest\w*|Debug\w*Command|Demo|DataGen\w*)$
+        | (?:Lang|Language|Recipe|Advancement|Model|BlockState|Tag|Loot\w*|Book)s?(?:Generator|Provider|Gen)$",
+    )
+    .expect("developer pattern compiles")
 });
 
 /// The texts in the code of the jar's mod and of the mods in jars inside it,

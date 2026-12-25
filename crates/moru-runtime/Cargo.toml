@@ -14,14 +14,21 @@ moru-llm.workspace = true
 moru-picture.workspace = true
 moru-translate.workspace = true
 moru-web-client.workspace = true
+futures-util.workspace = true
 indexmap.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["gzip"] }
 serde.workspace = true
 serde_json.workspace = true
 sha1_smol.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+encoding_rs = "0.8"
+flate2.workspace = true
+skrifa = "0.50"
 
 [lints]
 workspace = true

@@ -248,7 +248,11 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
                 std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
             }
             let out = args.out.as_ref().unwrap_or(&own);
-            moru_runtime::export_map(&job, FontShelf::of(&data), out, &|_| ())
+            let fonts = FontShelf {
+                data: &data,
+                offline: args.run.fetches_nothing(),
+            };
+            moru_runtime::export_map(&job, fonts, out, &|_| ())
         })
         .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));

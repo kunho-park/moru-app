@@ -3,9 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+use flate2::{Compression, write::GzEncoder};
 use moru_core::archive::{NewMember, write_zip};
 use moru_core::scanner::Scanner;
 use serde_json::{Value, json};
@@ -305,4 +307,96 @@ fn a_map_job_pauses_resumes_and_ends_in_a_copy() {
     let path = Path::new(shared["map"]["path"].as_str().unwrap());
     assert_eq!(path.file_name().unwrap(), "Ruins 한글패치.zip");
     assert_eq!(texts(path), translated);
+}
+
+/// The payload of an NBT compound with these tags, each by its type.
+fn compound(tags: &[(u8, &str, &[u8])]) -> Vec<u8> {
+    let mut nbt = Vec::new();
+    for (kind, name, payload) in tags {
+        nbt.extend([*kind, 0, name.len() as u8]);
+        nbt.extend([name.as_bytes(), payload].concat());
+    }
+    nbt.push(0);
+    nbt
+}
+
+fn write_nbt(path: &Path, root: &[(u8, &str, &[u8])]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = GzEncoder::new(fs::File::create(path).unwrap(), Compression::fast());
+    file.write_all(&[&[10, 0, 0][..], &compound(root)].concat())
+        .unwrap();
+    file.finish().unwrap();
+}
+
+/// Its texts are translated all the same, and the picture stays as it is.
+#[test]
+fn a_picture_whose_font_cannot_be_had_names_the_font() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let (map, data, copy) = (at("Gate"), at("data"), at("copy"));
+    let version = 3465i32.to_be_bytes();
+    let release = compound(&[(8, "Name", b"\0\x061.20.1")]);
+    let level = compound(&[(3, "DataVersion", &version), (10, "Version", &release)]);
+    write_nbt(&root.join("Gate/level.dat"), &[(10, "Data", &level)]);
+    let cells: Vec<u8> = (0..128 * 128).map(|cell| 4 + (cell % 97) as u8).collect();
+    let cells = [&(cells.len() as i32).to_be_bytes()[..], &cells].concat();
+    let item = compound(&[(1, "locked", &[1]), (7, "colors", &cells)]);
+    let picture = root.join("Gate/data/map_0.dat");
+    write_nbt(&picture, &[(10, "data", &item)]);
+    let function = "datapacks/gate/data/gate/functions/open.mcfunction";
+    let commands = "tellraw @a {\"text\":\"Open the gate\"}\ngive @a filled_map{map:0}\n";
+    fs::create_dir_all(root.join("Gate").join(function).parent().unwrap()).unwrap();
+    fs::write(root.join("Gate").join(function), commands).unwrap();
+
+    // What an earlier job read in it, so that no model has to look.
+    let (listed, ok) = moru(&["map", "pictures", &map, "--out", &at("pictures")]);
+    assert!(ok, "{listed}");
+    let id = listed[0]["id"].as_str().unwrap();
+    let words = json!({"text": "Way out", "box": [100, 100, 900, 300], "face": "brush", "color": "#000000"});
+    fs::create_dir_all(root.join("data/pictures")).unwrap();
+    fs::write(
+        root.join(format!("data/pictures/{id}.json")),
+        json!({"by": 1, "pieces": [words]}).to_string(),
+    )
+    .unwrap();
+    fs::write(at("echo.json"), r#"{"then": "echo"}"#).unwrap();
+    let (done, _) = moru(
+        &[
+            &[
+                "translate",
+                &map,
+                "--target",
+                "ko_kr",
+                "--model",
+                "test/echo",
+            ][..],
+            &["--data-dir", &data, "--out", &copy, "--offline", "--mock"],
+            &[&at("echo.json")],
+        ]
+        .concat(),
+    );
+    assert_eq!(done["state"], "completed", "{done}");
+    let made = &done["map"];
+    assert_eq!(
+        (&made["translated"], &made["pictures"]),
+        (&json!(1), &json!(0))
+    );
+    let [left] = &made["withheld"]["rows"].as_array().unwrap()[..] else {
+        panic!("{made}");
+    };
+    assert_eq!(left["id"]["key"], format!("{id}.0_text"));
+    assert_eq!(
+        left["reasons"],
+        json!(["the font East Sea Dokdo could not be fetched: offline mode (--offline)"])
+    );
+    let copy = Path::new(&copy);
+    assert_eq!(
+        fs::read_to_string(copy.join(function)).unwrap(),
+        commands.replace("Open the gate", "ko_kr: Open the gate")
+    );
+    assert_eq!(
+        fs::read(copy.join("data/map_0.dat")).unwrap(),
+        fs::read(picture).unwrap()
+    );
 }

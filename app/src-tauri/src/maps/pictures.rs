@@ -2,7 +2,7 @@
 //! map, and with the words the review has now.
 
 use std::fs;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -15,9 +15,28 @@ use serde::Serialize;
 
 use crate::{Workbench, blocking, detail, lock};
 
-/// The pictures that were looked at last, by their job and when they were
-/// read: fonts and a map are slow to open for every row that changes.
-pub(crate) type Kept = std::sync::Mutex<Option<(String, Option<SystemTime>, Gallery)>>;
+/// How long pictures go without a font that could not be fetched before it
+/// is asked for again: some networks take a while to say no.
+const AGAIN: Duration = Duration::from_secs(60);
+
+/// The pictures that were looked at last: fonts and a map are slow to open
+/// for every row that changes.
+pub(crate) type Kept = std::sync::Mutex<Option<Open>>;
+
+pub(crate) struct Open {
+    job: String,
+    /// When the job read them.
+    read: Option<SystemTime>,
+    gallery: Gallery,
+    at: Instant,
+}
+
+impl Open {
+    fn is_current(&self, job: &str, read: Option<SystemTime>) -> bool {
+        let settled = self.gallery.has_fonts() || self.at.elapsed() < AGAIN;
+        self.job == job && self.read == read && settled
+    }
+}
 
 /// One picture of a job's map.
 #[derive(Debug, Serialize)]
@@ -56,11 +75,16 @@ impl Workbench {
                 files.find_map(|text| text.map(String::as_str))
             };
             let mut kept = lock(&this.0.gallery);
-            if !matches!(&*kept, Some((of, when, _)) if *of == id && *when == read) {
+            if !kept.as_ref().is_some_and(|open| open.is_current(&id, read)) {
                 this.check_job_source(&job)?;
-                *kept = Some((id, read, Gallery::open(&job, readings, this.fonts())?));
+                *kept = Some(Open {
+                    gallery: Gallery::open(&job, readings, this.fonts())?,
+                    job: id,
+                    read,
+                    at: Instant::now(),
+                });
             }
-            let (_, _, gallery) = kept.as_mut().expect("opened just now");
+            let Open { gallery, .. } = kept.as_mut().expect("opened just now");
             let before = gallery
                 .before(&picture)
                 .ok_or("picture-gone: The map has no such picture any more.")?;

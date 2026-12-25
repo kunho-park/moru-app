@@ -3069,6 +3069,7 @@ dependencies = [
 name = "moru-runtime"
 version = "2.1.1"
 dependencies = [
+ "futures-util",
  "indexmap 2.14.2",
  "moru-core",
  "moru-llm",
@@ -3079,6 +3080,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1_smol",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "zip",

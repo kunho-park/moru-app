@@ -23,7 +23,8 @@ use crate::parsers::Entries;
 /// The format this moru reads and writes.
 pub const LOCKFILE_VERSION: u64 = 1;
 /// The lock's file name: with the job, beside an export's archives, and on
-/// moru.gg. Installable packs never carry one.
+/// moru.gg. The only packs that carry one are those of single mods shared
+/// there: see [`Lock::of_resource_pack`].
 pub const FILE_NAME: &str = "moru.lock";
 const MORU_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -255,6 +256,21 @@ impl Lock {
 
     pub fn entry_count(&self) -> usize {
         self.files.values().map(|file| file.entries.len()).sum()
+    }
+
+    /// What goes along in a resource pack: which text each of its lines was
+    /// made from, so the line fits other versions of the mod, too. It says
+    /// neither for which modpack nor by which model that was.
+    pub fn of_resource_pack(mut self) -> Lock {
+        self.modpack = None;
+        self.glossary = None;
+        self.files.retain(|id, _| id.starts_with("resourcepack/"));
+        for file in self.files.values_mut() {
+            for entry in file.entries.values_mut() {
+                entry.model = None;
+            }
+        }
+        self
     }
 
     /// The moru version that wrote the lock this one was parsed from. A lock

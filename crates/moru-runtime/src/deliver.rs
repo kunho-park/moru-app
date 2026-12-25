@@ -958,24 +958,30 @@ fn jar_counts(
     Ok(counts)
 }
 
-/// `rows` as an installable resource pack zipped at `zip`; `None` when they
-/// hold nothing a resource pack carries.
+/// The installable resource pack in `trees`, zipped at `zip` with its rows of
+/// the lock, if there is one; `None` when it holds nothing.
 fn resource_zip(
     config: &OutputConfig,
-    rows: &[FileOutput],
+    trees: GenerationResult,
     zip: &Path,
 ) -> Result<Option<PathBuf>, String> {
-    let result = output::generate_trees(config, rows).map_err(err)?;
-    if result.resourcepack_files.is_empty() {
+    if trees.resourcepack_files.is_empty() {
         return Ok(None);
     }
-    output::create_zip_from_directory(Path::new(&config.resourcepack_dir()), zip).map_err(err)?;
+    let folder = PathBuf::from(config.resourcepack_dir());
+    if let Some(lock) = trees.lock {
+        let lock = lock.of_resource_pack().to_string();
+        fs::write(folder.join(lock::FILE_NAME), lock).map_err(err)?;
+    }
+    output::create_zip_from_directory(&folder, zip).map_err(err)?;
     Ok(Some(zip.to_owned()))
 }
 
 /// One resource pack per identified mod jar, plain and bilingual, from the
-/// rows the whole pack was made of. Returns the uploads, then the jars
-/// skipped and the jars whose pack could not be made.
+/// rows the whole pack was made of. The plain one says what each line was
+/// made from: the whole pack's lock isn't there for whoever has one mod.
+/// Returns the uploads, then the jars skipped and the jars whose pack could
+/// not be made.
 #[allow(clippy::too_many_arguments)]
 fn mod_packs(
     job: &JobDir,
@@ -1028,7 +1034,10 @@ fn mod_packs(
         // A mod's pack names no modpack release.
         jar_config.modpack = None;
         jar_config.description = None;
-        let plain = match resource_zip(&jar_config, &jar_rows, &dir.join("resource_pack.zip")) {
+        let plain = output::generate(&jar_config, &jar_rows)
+            .map_err(err)
+            .and_then(|trees| resource_zip(&jar_config, trees, &dir.join("resource_pack.zip")));
+        let plain = match plain {
             Ok(Some(plain)) => plain,
             Ok(None) => {
                 skipped += 1;
@@ -1041,11 +1050,11 @@ fn mod_packs(
         };
         annotate_bilingual(&mut jar_rows, lanes);
         jar_config.description = Some(bilingual_description(&jar_config, names));
-        let bilingual = resource_zip(
-            &jar_config,
-            &jar_rows,
-            &dir.join("resource_pack_bilingual.zip"),
-        );
+        let bilingual = output::generate_trees(&jar_config, &jar_rows)
+            .map_err(err)
+            .and_then(|trees| {
+                resource_zip(&jar_config, trees, &dir.join("resource_pack_bilingual.zip"))
+            });
         let _ = fs::remove_dir_all(jar_config.resourcepack_dir());
         let _ = fs::remove_dir_all(jar_config.overrides_dir());
         let Ok(bilingual) = bilingual else {
@@ -2921,12 +2930,51 @@ mod tests {
         assert!(members.contains(&"pack.mcmeta".to_owned()));
         assert!(!members.iter().any(|name| name.contains("pack/lang")));
         let bilingual = pack.files.resource_pack_bilingual.as_deref().unwrap();
-        let text = Archive::open(bilingual)
-            .unwrap()
+        let mut bilingual = Archive::open(bilingual).unwrap();
+        let text = bilingual
             .read("assets/alpha/lang/ko_kr.json")
             .unwrap()
             .unwrap();
         assert!(String::from_utf8(text).unwrap().contains("Read the book"));
+
+        // Which text its lines are from goes along, and nothing about the
+        // modpack or the model.
+        let text = Archive::open(plain).unwrap().read(lock::FILE_NAME).unwrap();
+        let text = String::from_utf8(text.unwrap()).unwrap();
+        for told in ["Fixture", "test/model", "modpack", "mods/", "pack/lang"] {
+            assert!(!text.contains(told), "{told}: {text}");
+        }
+        let lock = lock::Lock::parse(&text).unwrap();
+        assert_eq!(
+            (lock.source.as_str(), lock.target.as_str()),
+            ("en_us", "ko_kr")
+        );
+        let rows = lock.files().iter().flat_map(|(file, rows)| {
+            let rows = rows.entries().iter();
+            rows.map(move |(key, row)| (file.as_str(), key.as_str(), row))
+        });
+        let rows: Vec<_> = rows
+            .map(|(file, key, row)| (file, key, row.source_hash(), row.translation()))
+            .collect();
+        let source = lock::hash(b"Read the book");
+        assert_eq!(
+            rows,
+            [
+                (
+                    "resourcepack/assets/alpha/lang/ko_kr.json",
+                    "item.alpha.one",
+                    source,
+                    "책 읽기"
+                ),
+                (
+                    "resourcepack/assets/beta/lang/ko_kr.json",
+                    "item.beta.two",
+                    source,
+                    "책 읽기"
+                ),
+            ]
+        );
+        assert!(!bilingual.names().contains(&lock::FILE_NAME.to_owned()));
 
         // A jar nobody identified is counted, not built.
         let elsewhere = temp.path().join("unnamed");
@@ -3046,13 +3094,23 @@ mod tests {
     }
 
     /// Everything a publication sends, as one text: the metadata, the lock and
-    /// every member of the archives.
+    /// every member of the archives, those of its mod among them.
     fn published(temp: &TempDir, job: &JobDir) -> (serde_json::Value, String) {
         let mut metadata = PackMetadata {
             modpack_name: "Fixture".into(),
             ..Default::default()
         };
-        let share = ModShare::default();
+        let identity = ModIdentity {
+            project_id: 1,
+            file_id: 2,
+            game_versions: vec!["1.20.1".into()],
+            file_name: None,
+            source: crate::mods::IdentitySource::Fingerprint,
+        };
+        let share = ModShare {
+            identities: BTreeMap::from([("mods/both.jar".to_owned(), identity)]),
+            loader: None,
+        };
         let prepared = prepare(
             job,
             temp.path(),
@@ -3067,11 +3125,17 @@ mod tests {
         let mut text = metadata.to_string();
         let files = prepared.files;
         text.push_str(&fs::read_to_string(files.moru_lock.unwrap()).unwrap());
+        let [module] = &prepared.mod_packs[..] else {
+            panic!("one jar, one pack: {}", prepared.mod_packs.len());
+        };
+        text.push_str(&serde_json::to_string(module).unwrap());
         for path in [
             files.resource_pack,
             files.overrides,
             files.resource_pack_bilingual,
             files.overrides_bilingual,
+            module.files.resource_pack.clone(),
+            module.files.resource_pack_bilingual.clone(),
         ]
         .into_iter()
         .flatten()

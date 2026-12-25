@@ -163,18 +163,17 @@ pub(super) fn order(trail: &[Step]) -> Option<&Order> {
 /// What a selector asks for: with `type`, the `villager` of
 /// `@e[type=villager,name=!Bob]`.
 pub(super) fn option<'s>(selector: &'s str, key: &str) -> Option<&'s str> {
-    let (_, options) = selector.split_once('[')?;
-    let value = options
-        .split([',', ']'])
-        .find_map(|option| {
-            option
-                .trim()
-                .strip_prefix(key)?
-                .trim_start()
-                .strip_prefix('=')
-        })?
-        .trim();
-    (!value.starts_with('!')).then(|| value.trim_matches(['"', '\'']))
+    options(selector, key).next()?
+}
+
+/// Each time a selector asks for `key`, with `None` for what it doesn't want.
+pub(super) fn options<'s>(selector: &'s str, key: &str) -> impl Iterator<Item = Option<&'s str>> {
+    let (_, options) = selector.split_once('[').unwrap_or_default();
+    options.split([',', ']']).filter_map(move |option| {
+        let value = option.trim().strip_prefix(key)?.trim_start();
+        let value = value.strip_prefix('=')?.trim();
+        Some((!value.starts_with('!')).then(|| value.trim_matches(['"', '\''])))
+    })
 }
 
 /// What a command, a file or a block starts.

@@ -15,8 +15,10 @@ use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
 use super::patch::mark;
-use super::pictures::is_map_item;
-use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
+use super::pictures::{Framed, Framing, is_frame, is_map_item};
+use super::place::{
+    self, Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option,
+};
 use super::plan::{Reason, prose};
 use super::resources::is_games;
 use super::scores::{Does, Score, is_account, on_a_list};
@@ -188,6 +190,8 @@ pub(super) struct Found {
     /// Map items that are here or that something here makes, by number;
     /// `None` for one that is picked while the map is played.
     pub maps: Vec<Option<i32>>,
+    /// What its commands do about frames with map items.
+    pub frames: Vec<Framing>,
 }
 
 /// Gives the pieces of a text new ones. It hears what the text is to its
@@ -229,6 +233,7 @@ impl Found {
         self.faces.extend(other.faces);
         self.sidebar.extend(other.sidebar);
         self.maps.extend(other.maps);
+        self.frames.extend(other.frames);
     }
 }
 
@@ -1437,11 +1442,18 @@ impl<'a> Visitor<'a> {
             return self.members(node, around, id);
         }
         let (at, selector) = self.standing.take().unwrap_or_default();
+        let order = place::order(&self.trail);
+        if let Some(at) = at.filter(|_| order.is_some() && id.is_some_and(is_frame))
+            && self.role != Role::Follows
+        {
+            let framed = Framed::new(node, at.map(i64::from), self.version)?;
+            self.found.frames.push(Framing::Up(framed));
+        }
         let thing = Thing {
             id: id.map_or(selector, str::to_owned),
             block: around == Around::Block,
             at,
-            dimension: super::place::order(&self.trail).and_then(|order| order.dimension.clone()),
+            dimension: order.and_then(|order| order.dimension.clone()),
             number: self.next_thing(),
         };
         self.step(Step::Thing(thing), |visitor| {
@@ -1794,9 +1806,31 @@ impl<'a> Visitor<'a> {
 
     /// [`Self::map_item`], with `None` for any.
     pub(super) fn numbered_map(&mut self, number: Option<i64>) {
-        if self.role != Role::Follows {
-            let number = number.and_then(|number| i32::try_from(number).ok());
-            self.found.maps.push(number);
+        if self.role == Role::Follows {
+            return;
+        }
+        let number = number.and_then(|number| i32::try_from(number).ok());
+        self.found.maps.push(number);
+        let holder = self.trail.iter().rev().find_map(|step| match step {
+            Step::Thing(thing) => Some(thing.id.clone()),
+            _ => None,
+        });
+        if let (Some(number), Some(holder)) = (number, holder) {
+            self.put_into(holder, number);
+        }
+    }
+
+    /// A command puts the map item `map` into what `selector` finds, which
+    /// may be a frame.
+    pub(super) fn put_into(&mut self, selector: String, map: i32) {
+        let Some(order) = place::order(&self.trail) else {
+            return;
+        };
+        let selector = order.runs_as(selector);
+        let tags = place::options(&selector, "tag").flatten();
+        let tags: Vec<String> = tags.map(str::to_owned).collect();
+        if !tags.is_empty() {
+            self.found.frames.push(Framing::Into(tags, map));
         }
     }
 

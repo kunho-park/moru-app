@@ -1,261 +1,333 @@
 //! Boxes put right. Who reads a picture well may still say a little wrongly
 //! where a piece is; its letters are where they are.
 
-use crate::colour::{Lab, main_colour};
-use crate::find::line_height;
+use crate::colour::Lab;
+use crate::find::{find, line_height};
 use crate::frame::Frame;
-use crate::mask::Mask;
+use crate::near::{Ground, Near};
 use crate::{Image, Piece, Reading};
 
 /// Draw each box round the letters it means, and leave out the pieces whose
-/// colour is nowhere near: there is nothing of them to set anew.
+/// letters are nowhere near: there is nothing of them to set anew.
 pub(crate) fn settle(image: &Image, reading: &mut Reading) {
+    let frame = |piece: &Piece| Frame::of(piece, image.width, image.height);
+    let mut pieces: Vec<(Frame, Piece)> = std::mem::take(&mut reading.pieces)
+        .into_iter()
+        .map(|piece| (frame(&piece), piece))
+        .collect();
     // Once more with the others where they belong.
-    once(image, reading);
-    once(image, reading);
-}
-
-fn once(image: &Image, reading: &mut Reading) {
-    let frames: Vec<Frame> = reading
-        .pieces
-        .iter()
-        .map(|piece| Frame::of(piece, image.width, image.height))
-        .collect();
-    let mut at = 0;
-    reading.pieces.retain_mut(|piece| {
-        let own = at;
-        at += 1;
-        // Another piece's letters are its own.
-        let taken = |x: u32, y: u32| {
-            !frames[own].holds(x, y, 0.0) && frames.iter().any(|frame| frame.holds(x, y, 0.0))
-        };
-        match letters(image, piece, &frames[own], taken) {
-            Some(Letters::Here(to)) => {
-                bound(piece, &frames[own], to, image);
-                true
+    for _ in 0..2 {
+        let frames: Vec<Frame> = pieces.iter().map(|(_, piece)| frame(piece)).collect();
+        let mut at = 0;
+        pieces.retain_mut(|(read, piece)| {
+            let own = at;
+            at += 1;
+            let others = [&frames[..own], &frames[own + 1..]].concat();
+            match letters(image, piece, &frames[own], &others) {
+                Letters::Here(ends) if is_likely(ends, read) => {
+                    bound(piece, &frames[own], ends, image);
+                    true
+                }
+                Letters::Here(_) | Letters::Unclear => true,
+                Letters::Nowhere => false,
             }
-            Some(Letters::Unclear) => true,
-            None => false,
-        }
-    });
-}
-
-enum Letters {
-    /// From left to right and top to bottom, from the middle of the box.
-    Here([f32; 4]),
-    /// The colour is there, but not as letters that stand by themselves.
-    Unclear,
-}
-
-/// A connected part of the letters' colour, by its ends in the upright box.
-struct Part {
-    ends: [f32; 4],
-    /// How far down each of its pixels is.
-    rows: Vec<f32>,
-    size: usize,
-    /// How much of it the box holds.
-    inside: usize,
-    /// It goes on where nobody looked.
-    cut: bool,
-}
-
-fn letters(
-    image: &Image,
-    piece: &Piece,
-    frame: &Frame,
-    taken: impl Fn(u32, u32) -> bool,
-) -> Option<Letters> {
-    let line = line_height(piece, frame);
-    let margin = (line * 0.9).max(3.0);
-    let near = Mask::of(frame.bounds(margin, image.width, image.height), |x, y| {
-        frame.holds(x, y, margin) && image.at(x, y)[3] >= 128 && !taken(x, y)
-    });
-    let wanted = Lab::of(piece.color.0);
-    let labs: Vec<Lab> = (0..near.on.len())
-        .map(|at| {
-            let [r, g, b, _] = image.at(
-                near.left + (at % near.width) as u32,
-                near.top + (at / near.width) as u32,
-            );
-            Lab::of([r, g, b])
-        })
-        .collect();
-    let rgb = |at: usize| {
-        let [r, g, b, _] = image.at(
-            near.left + (at % near.width) as u32,
-            near.top + (at / near.width) as u32,
-        );
-        [r, g, b]
-    };
-    let close = |reach: f32| -> Vec<usize> {
-        (0..near.on.len())
-            .filter(|at| near.on[*at] && labs[*at].distance(wanted) < reach)
-            .collect()
-    };
-    let least = (frame.width * frame.height / 40.0).max(4.0) as usize;
-    let some = [0.08, 0.14, 0.2, 0.3]
-        .into_iter()
-        .map(close)
-        .find(|close| close.len() >= least)?;
-    let letter = Lab::of(main_colour(some.iter().map(|at| rgb(*at)))?.0);
-    // Where most of the rest is one colour, a letter ends halfway to it.
-    let rest = (0..near.on.len()).filter(|at| near.on[*at] && labs[*at].distance(letter) > 0.05);
-    let reach = match main_colour(rest.map(rgb)) {
-        Some((colour, share)) if share > 0.3 => {
-            (Lab::of(colour).distance(letter) * 0.5).clamp(0.04, 0.2)
-        }
-        _ => 0.1,
-    };
-    let like = near.with(
-        (0..near.on.len())
-            .map(|at| near.on[at] && labs[at].distance(letter) < reach)
-            .collect(),
-    );
-    let mut parts = Vec::new();
-    like.each(|pixels| {
-        let mut part = Part {
-            ends: [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
-            rows: Vec::with_capacity(pixels.len()),
-            size: pixels.len(),
-            inside: 0,
-            cut: false,
-        };
-        for at in pixels {
-            let (x, y) = (
-                near.left + (at % near.width) as u32,
-                near.top + (at / near.width) as u32,
-            );
-            let (u, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
-            part.rows.push(v);
-            let [left, top, right, bottom] = part.ends;
-            part.ends = [
-                left.min(u - 0.5),
-                top.min(v - 0.5),
-                right.max(u + 0.5),
-                bottom.max(v + 0.5),
-            ];
-            part.inside += usize::from(frame.holds(x, y, 0.0));
-            part.cut |= !frame.holds(x, y, margin - 1.5);
-        }
-        parts.push(part);
-    });
-    let letter = |part: &Part| {
-        let [left, top, right, bottom] = part.ends;
-        let (width, height) = (right - left, bottom - top);
-        // A line drawn under words is as wide as they are and no letter.
-        !part.cut && height <= line * 1.7 && (width <= line * 5.0 || height >= line * 0.5)
-    };
-    let (mut kept, mut rest): (Vec<Part>, Vec<Part>) = parts
-        .into_iter()
-        .filter(letter)
-        .partition(|part| part.inside * 2 >= part.size);
-    let count: usize = kept.iter().map(|part| part.size).sum();
-    if count < least / 2 {
-        return Some(Letters::Unclear);
-    }
-    let around = |parts: &[Part]| {
-        parts.iter().fold(
-            [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
-            |[l, t, r, b], part| {
-                let [left, top, right, bottom] = part.ends;
-                [l.min(left), t.min(top), r.max(right), b.max(bottom)]
-            },
-        )
-    };
-    // A letter next to the ones in the box belongs to the word.
-    loop {
-        let [left, top, right, bottom] = around(&kept);
-        let next = rest.iter().position(|part| {
-            let [l, t, r, b] = part.ends;
-            let over = (b.min(bottom) - t.max(top)) / (b - t).max(1.0);
-            let beside = l - right < line * 0.45 && left - r < line * 0.45 && over > 0.6;
-            let along = (r.min(right) - l.max(left)) / (r - l).max(1.0);
-            // The upper or lower half of a line the box cuts through.
-            let across = t - bottom < line * 0.1 && top - b < line * 0.1 && along > 0.6;
-            (beside || across && bottom - top < frame.height * 0.8) && part.size >= 2
         });
-        match next {
-            Some(next) => kept.push(rest.swap_remove(next)),
-            None => break,
+    }
+    for (_, piece) in pieces {
+        // Read twice, it still is there once.
+        let twin = |other: &Piece| other.text == piece.text && over(other.bounds, piece.bounds);
+        if !reading.pieces.iter().any(twin) {
+            reading.pieces.push(piece);
         }
     }
-    let [left, top, right, bottom] = around(&kept);
-    let rows = kept.iter().flat_map(|part| &part.rows).copied();
-    let (top, bottom) = filled(rows, top, bottom);
-    let ends = [left, top, right, bottom];
-    let (width, height) = (right - left, bottom - top);
-    let likely = (0.45..1.7).contains(&(width / frame.width))
-        && (0.45..1.7).contains(&(height / frame.height));
-    Some(match likely {
-        true => Letters::Here(ends),
-        false => Letters::Unclear,
+}
+
+/// Whether the letters are about as large as somebody saw them.
+fn is_likely([left, top, right, bottom]: Ends, read: &Frame) -> bool {
+    let sizes = [(right - left, read.width), (bottom - top, read.height)];
+    let near = |(new, old): (f32, f32)| (0.45..1.75).contains(&(new / old));
+    sizes.into_iter().all(near)
+}
+
+/// Whether two boxes share most of the smaller one.
+fn over(a: [f32; 4], b: [f32; 4]) -> bool {
+    let area = |[left, top, right, bottom]: [f32; 4]| {
+        let (width, height) = (right - left, bottom - top);
+        width.max(0.0) * height.max(0.0)
+    };
+    let shared = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    area(shared) > area(a).min(area(b)) * 0.5
+}
+
+/// Left, top, right and bottom, counted from the middle of the upright box.
+type Ends = [f32; 4];
+
+fn around(parts: impl Iterator<Item = Ends>) -> Ends {
+    let none = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    parts.fold(none, |[l, t, r, b], [left, top, right, bottom]| {
+        [l.min(left), t.min(top), r.max(right), b.max(bottom)]
     })
 }
 
-/// The first and the last row with about as much in it as a row of letters
-/// has; what sticks out of them is a part of something else.
-fn filled(rows: impl Iterator<Item = f32>, top: f32, bottom: f32) -> (f32, f32) {
-    let mut counts = vec![0usize; (bottom - top).ceil().max(1.0) as usize];
-    let last = counts.len() - 1;
-    let mut all = 0;
-    for row in rows {
-        counts[((row - top) as usize).min(last)] += 1;
-        all += 1;
-    }
-    let enough = |count: &usize| count * counts.len() * 10 >= all;
-    let first = counts.iter().position(enough).unwrap_or(0);
-    let last = counts.iter().rposition(enough).unwrap_or(last);
-    (top + first as f32, top + last as f32 + 1.0)
+enum Letters {
+    Here(Ends),
+    /// Their colour is there, but not as letters that stand by themselves.
+    Unclear,
+    Nowhere,
 }
 
-/// Whether the picture is one colour, or nothing, between `ends`.
-fn empty(image: &Image, frame: &Frame, [left, top, right, bottom]: [f32; 4]) -> bool {
-    let strip = frame.moved((left + right) / 2.0, (top + bottom) / 2.0);
-    let strip = strip.sized(right - left, bottom - top);
-    let place = strip.bounds(0.0, image.width, image.height);
-    let mask = Mask::of(place, |x, y| strip.holds(x, y, 0.0));
-    let colour = |(x, y)| {
-        let [r, g, b, a] = image.at(x, y);
-        (a >= 128).then_some([r, g, b])
-    };
-    let solid = mask.pixels().filter_map(colour);
-    let count = solid.clone().count();
-    count * 20 <= mask.count() || main_colour(solid).is_some_and(|(_, share)| share > 0.93)
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A letter with all that is drawn on it.
+    Whole,
+    /// One that is joined to something else, as far as it has the letters'
+    /// colour.
+    Core,
+    /// Of another colour, which words of a piece may have too.
+    Other,
 }
 
-/// Give `piece` the box between `to`, counted from the middle of `frame`.
-/// What was right stays: a box may have its outline and shadow in it.
-fn bound(piece: &mut Piece, frame: &Frame, to: [f32; 4], image: &Image) {
+struct Part {
+    ends: Ends,
+    kind: Kind,
+}
+
+fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letters {
     let line = line_height(piece, frame);
-    let old = [
-        -frame.width / 2.0,
-        -frame.height / 2.0,
-        frame.width / 2.0,
-        frame.height / 2.0,
-    ];
-    let more: [f32; 4] = std::array::from_fn(|side| match side < 2 {
-        true => old[side] - to[side],
-        false => to[side] - old[side],
-    });
-    // Outwards at once, inwards only where nothing is, as letters may be of
-    // several colours. A box that misses some of them lies wrong as a whole;
-    // else one with a little room to spare is as good.
-    let slack = match more.iter().any(|more| *more > line * 0.1) {
-        true => 0.5,
-        false => (line * 0.3).max(3.0),
+    let margin = (line * 0.9).max(3.0);
+    let near = Near::of(image, frame, margin);
+    let taken = near.held_by(others);
+    let mine = |at: usize| near.beyond[at] <= margin && (near.beyond[at] <= 0.0 || !taken[at]);
+    let ground = near.ground(piece, frame, line, mine);
+    let is_ground = near.is(ground);
+    let drawn = near.those(|at| near.beyond[at] <= margin && near.solid(at) && !is_ground(at));
+
+    let least = (frame.width * frame.height / 40.0).max(4.0) as usize;
+    let some = drawn.indices().filter(|at| mine(*at));
+    let Some(letter) = near.real(piece.color, least, some) else {
+        return Letters::Nowhere;
     };
-    let [left, top, right, bottom] = std::array::from_fn(|side| {
-        let (old_end, new, more) = (old[side], to[side], more[side]);
-        let mut between = old;
-        between[side ^ 2] = new;
-        match more > 0.5 || more < -slack && empty(image, frame, between) {
-            true => new,
-            false => old_end,
+    let letter = Lab::of(letter);
+    // A letter ends halfway to what is behind it.
+    let reach = match ground.colour() {
+        Some(behind) => (behind.distance(letter) * 0.5).min(0.2),
+        None => 0.12,
+    };
+    let like = near.those(|at| drawn.on[at] && near.labs[at].distance(letter) < reach);
+    // On a picture only their colour tells letters from it, and what is like
+    // nothing around the box may be more of them.
+    let picture = near.shades(|at| drawn.on[at] && near.beyond[at] > line * 0.2 && !like.on[at]);
+    let (whole, strange) = match ground {
+        Ground::Picture => {
+            let strange = near.those(|at| drawn.on[at] && !picture.have(near.labs[at]));
+            (near.those(|_| false), strange)
         }
+        _ => (drawn, near.those(|_| false)),
+    };
+
+    let ends = |part: &[usize]| {
+        around(part.iter().map(|at| {
+            let (x, y) = near.place(*at);
+            let (u, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
+            [u - 0.5, v - 0.5, u + 0.5, v + 0.5]
+        }))
+    };
+    let mut parts: Vec<Part> = Vec::new();
+    // What has the letters' colour and is no letter yet.
+    let mut rest = like.clone();
+    for (mask, kind) in [(&whole, Kind::Whole), (&like, Kind::Core)] {
+        mask.each(|part| {
+            if kind == Kind::Core && !rest.on[part[0]] {
+                return;
+            }
+            let theirs = |at: &&usize| taken[**at] && near.beyond[**at] > 0.0;
+            let theirs = part.iter().filter(theirs).count() * 2 > part.len();
+            let [left, top, right, bottom] = ends(part);
+            let (width, height) = (right - left, bottom - top);
+            // It goes on where nobody looked.
+            let cut = part.iter().any(|at| near.beyond[*at] > margin - 1.5);
+            // A line drawn under words is as wide as they are and no letter.
+            let flat = width > line * 5.0 && height < line * 0.5;
+            let high = height > (line * 1.7).max(frame.height * 1.3);
+            if !theirs && (cut || flat || high) {
+                return;
+            }
+            if !theirs {
+                let like = part.iter().any(|at| like.on[*at]);
+                let kind = if like { kind } else { Kind::Other };
+                let ends = [left, top, right, bottom];
+                parts.push(Part { ends, kind });
+            }
+            part.iter().for_each(|at| rest.on[*at] = false);
+        });
+    }
+
+    let held = |Part { ends, kind }: &Part, reach: f32| {
+        let [left, top, right, bottom] = ends;
+        let (u, v) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        let reach = if *kind == Kind::Other {
+            -line * 0.1
+        } else {
+            reach
+        };
+        u.abs() <= frame.width / 2.0 + reach && v.abs() <= frame.height / 2.0 + reach
+    };
+    let is_own = |part: &Part| part.kind != Kind::Other;
+    let mut kept: Vec<Part> = Vec::new();
+    for reach in [line * 0.1, line * 0.5] {
+        if !kept.iter().any(is_own) {
+            kept.extend(parts.extract_if(.., |part| held(part, reach)));
+        }
+    }
+    if !kept.iter().any(is_own) {
+        return match like.indices().any(|at| near.beyond[at] <= 0.0) {
+            true => Letters::Unclear,
+            false => Letters::Nowhere,
+        };
+    }
+    let (w, h) = (frame.width / 2.0, frame.height / 2.0);
+    let old = [-w, -h, w, h];
+    // The letters are as high as they are, whatever the box said.
+    let high = |part: &Part| part.ends[3] - part.ends[1];
+    let line = kept.iter().map(high).fold(0.0, f32::max).min(line);
+    let lines = piece.text.lines().count().max(1);
+    let mut ends = nearest(rows(&kept, line), lines, old);
+    let beyond = |part: &mut Part| part.ends[3] <= ends[1] || part.ends[1] >= ends[3];
+    parts.extend(kept.extract_if(.., beyond));
+    loop {
+        let [left, top, right, bottom] = ends;
+        // Where the letters reach the end of the box, only a part of the
+        // same word is more of them. Else the box may lie wrong by some.
+        let gap = |side: usize| match (ends[side] - old[side]).abs() < line * 0.15 {
+            true => line * 0.25,
+            false => line * 0.6,
+        };
+        let more = |part: &mut Part| {
+            let [l, t, r, b] = part.ends;
+            let rows = (b.min(bottom) - t.max(top)) / (b - t);
+            let columns = (r.min(right) - l.max(left)) / (r - l);
+            let beside = l - right < gap(2) && left - r < gap(0);
+            // A dot, an accent, a comma.
+            let small = b - t < line * 0.5 && t - bottom < line * 0.25 && top - b < line * 0.25;
+            is_own(part) && (beside && rows > 0.6 || small && columns > 0.6)
+        };
+        let count = kept.len();
+        kept.extend(parts.extract_if(.., more));
+        if kept.len() == count {
+            break;
+        }
+        ends = around(kept.iter().map(|part| part.ends));
+    }
+
+    let core = kept.iter().filter(|part| part.kind == Kind::Core);
+    if core.clone().next().is_some() {
+        let core = around(core.map(|part| part.ends));
+        let rest = kept.iter().filter(|part| part.kind != Kind::Core);
+        let rest = rest.map(|part| part.ends);
+        ends = around(rest.chain([with_sides(image, piece, frame, core, others)]));
+    }
+    let lost = rest.or(&strange);
+    let out: Ends = std::array::from_fn(|side| match side < 2 {
+        true => old[side] - ends[side],
+        false => ends[side] - old[side],
     });
-    if [left, top, right, bottom] == old {
+    Letters::Here(std::array::from_fn(|side| {
+        // A letter that touches something, or is hard to tell from the
+        // picture, is not among the parts.
+        let empty = || {
+            let past = |at: &usize| {
+                let (x, y) = near.place(*at);
+                let (u, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
+                let past = match side {
+                    0 => u < ends[0],
+                    1 => v < ends[1],
+                    2 => u > ends[2],
+                    _ => v > ends[3],
+                };
+                // Where all of a letter is known, others may be above it.
+                let beside = side % 2 == 1 || (ends[1]..ends[3]).contains(&v);
+                near.beyond[*at] <= 0.0 && past && (beside || ground == Ground::Picture)
+            };
+            lost.indices().filter(past).count() < 3
+        };
+        // A box that ends too early on one side ends too late on the other.
+        let moved = out[side ^ 2] >= 1.0 && out[side ^ 2] + line * 0.3 >= -out[side];
+        match out[side] >= 1.0 || out[side] <= -1.0 && (moved || empty()) {
+            true => ends[side],
+            false => old[side],
+        }
+    }))
+}
+
+/// The ends of letters with what is drawn on their sides.
+fn with_sides(
+    image: &Image,
+    piece: &Piece,
+    frame: &Frame,
+    [left, top, right, bottom]: Ends,
+    others: &[Frame],
+) -> Ends {
+    let tight = frame.moved((left + right) / 2.0, (top + bottom) / 2.0);
+    let tight = tight.sized(right - left, bottom - top);
+    let look = find(image, piece, &tight, others, &[]).map(|old| old.look);
+    let line = look.as_ref().and_then(|look| look.outline);
+    let line = line.map_or(0.0, |(_, width)| width);
+    let depth = look.and_then(|look| look.depth);
+    let (dx, dy) = depth.map_or((0.0, 0.0), |(_, by)| by);
+    [
+        left - line + dx.min(0.0),
+        top - line + dy.min(0.0),
+        right + line + dx.max(0.0),
+        bottom + line + dy.max(0.0),
+    ]
+}
+
+/// The rows of letters, from top to bottom.
+fn rows(parts: &[Part], line: f32) -> Vec<Ends> {
+    let mut parts: Vec<Ends> = parts.iter().map(|part| part.ends).collect();
+    parts.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    let mut rows: Vec<Ends> = Vec::new();
+    for part in parts {
+        let height = part[3] - part[1];
+        // Letters of a row are side by side; only a small part of one is
+        // above or below the rest of it.
+        let most = if height < line * 0.5 {
+            line * 0.15
+        } else {
+            height * -0.25
+        };
+        match rows.last_mut() {
+            Some(row) if part[1] < row[3] + most => *row = around([*row, part].into_iter()),
+            _ => rows.push(part),
+        }
+    }
+    rows
+}
+
+/// The ends of as many `rows` as the text has lines, those that lie best in
+/// the box.
+fn nearest(rows: Vec<Ends>, lines: usize, [_, top, _, bottom]: Ends) -> Ends {
+    let off = |rows: &&[Ends]| {
+        let [_, t, _, b] = around(rows.iter().copied());
+        (t - top).abs() + (b - bottom).abs()
+    };
+    let some = rows.windows(lines.min(rows.len()));
+    let best = some.min_by(|a, b| off(a).total_cmp(&off(b)));
+    around(best.unwrap_or_default().iter().copied())
+}
+
+/// Give `piece` the box between `ends`, counted from the middle of `frame`.
+fn bound(piece: &mut Piece, frame: &Frame, ends: Ends, image: &Image) {
+    let (w, h) = (frame.width / 2.0, frame.height / 2.0);
+    if ends == [-w, -h, w, h] {
         return;
     }
+    let [left, top, right, bottom] = ends;
     let (x, y) = frame.outwards((left + right) / 2.0, (top + bottom) / 2.0);
     let (w, h) = (image.width as f32 / 1000.0, image.height as f32 / 1000.0);
     let (width, height) = ((right - left) / 2.0, (bottom - top) / 2.0);

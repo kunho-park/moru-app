@@ -1,5 +1,6 @@
 //! Colours, and how far apart they look.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -56,14 +57,48 @@ impl Lab {
         ])
     }
 
-    /// Further from every colour than any two are apart.
-    pub const fn far() -> Self {
-        Lab([9.0; 3])
-    }
-
     pub fn distance(self, other: Lab) -> f32 {
         let squares = self.0.iter().zip(other.0).map(|(a, b)| (a - b) * (a - b));
         squares.sum::<f32>().sqrt()
+    }
+
+    /// Whether it is one of `colours`, or part one and part another, as a
+    /// pixel is where one of them ends on the other.
+    pub fn is_mixed(self, colours: &[Lab]) -> bool {
+        let pairs = (0..colours.len()).flat_map(|at| (0..=at).map(move |other| (at, other)));
+        pairs
+            .map(|(one, other)| (colours[one].0, colours[other].0))
+            .any(|(one, other)| {
+                let way: [f32; 3] = std::array::from_fn(|i| other[i] - one[i]);
+                let along: f32 = (0..3).map(|i| (self.0[i] - one[i]) * way[i]).sum();
+                let length: f32 = way.iter().map(|step| step * step).sum();
+                let share = (along / length.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+                let nearest = Lab(std::array::from_fn(|i| one[i] + way[i] * share));
+                self.distance(nearest) < 0.06
+            })
+    }
+}
+
+/// About which colours a part of a picture has.
+pub(crate) struct Shades(HashSet<[i8; 3]>);
+
+impl Shades {
+    fn cell(colour: Lab) -> [i8; 3] {
+        colour.0.map(|c| (c * 20.0).floor() as i8)
+    }
+
+    pub fn of(colours: impl Iterator<Item = Lab>) -> Self {
+        let cells: HashSet<[i8; 3]> = colours.map(Self::cell).collect();
+        let around = |[l, a, b]: [i8; 3]| {
+            let steps = (0..27).map(|at| [at / 9 - 1, at / 3 % 3 - 1, at % 3 - 1]);
+            steps.map(move |step| [l + step[0], a + step[1], b + step[2]])
+        };
+        Shades(cells.into_iter().flat_map(around).collect())
+    }
+
+    /// Whether there is one like `colour`.
+    pub fn have(&self, colour: Lab) -> bool {
+        self.0.contains(&Self::cell(colour))
     }
 }
 

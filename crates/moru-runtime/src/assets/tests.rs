@@ -1,10 +1,5 @@
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::fs;
+use std::io::Write;
 
 use moru_core::glossary::TermOrigin;
 use serde_json::{Map, Value, json};
@@ -12,6 +7,7 @@ use sha1_smol::Sha1;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::*;
+use crate::fetch::server::{self, Response, Routes};
 use moru_core::glossary::GlossaryStore;
 
 const OLD: &str = "1.20.1";
@@ -24,100 +20,43 @@ const FR: &[u8] =
 const EN: &[u8] = br#"{"block.minecraft.stone":"Stone"}"#;
 const TOK: &[u8] = br#"{"block.minecraft.stone":"kiwen"}"#;
 
-struct Response {
-    status: u16,
-    body: Vec<u8>,
-}
-
-type Routes = HashMap<String, Response>;
-
 struct Server {
-    addr: SocketAddr,
+    web: server::Server,
     manifest: String,
     resources: String,
-    seen: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl Server {
     fn fixture(change: impl FnOnce(&mut Routes)) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let mut routes = Routes::new();
-        let old = release(
-            &base,
-            &mut routes,
-            OLD,
-            &[("de_de", DE), ("fr_fr", FR), ("en_us", EN)],
-            false,
-        );
-        let latest = release(&base, &mut routes, LATEST, &[("tok", TOK)], true);
-        ok(
-            &mut routes,
-            MANIFEST,
-            bytes(json!({
-                "latest": {"release": LATEST, "snapshot": "1.22-pre1"},
-                "versions": [
-                    {"id": "1.22-pre1", "type": "snapshot", "url": format!("{base}/unexpected.json"), "sha1": hash(b"")},
-                    old,
-                    latest,
-                ],
-            })),
-        );
-        change(&mut routes);
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let log = Arc::clone(&seen);
-        let stopped = Arc::clone(&stop);
-        let worker = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stopped.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut stream = stream.unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 {
-                    continue;
-                }
-                let path = line.split_whitespace().nth(1).unwrap().to_owned();
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                let (status, body) = routes
-                    .get(&path)
-                    .map_or((404, &[][..]), |res| (res.status, res.body.as_slice()));
-                log.lock().unwrap().push(path);
-                // The client may close before reading a rejected body.
-                if write!(
-                    stream,
-                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len(),
-                )
-                .is_ok()
-                {
-                    let _ = stream.write_all(body);
-                }
-            }
+        let web = server::Server::start(|base| {
+            let mut routes = Routes::new();
+            let old = release(
+                base,
+                &mut routes,
+                OLD,
+                &[("de_de", DE), ("fr_fr", FR), ("en_us", EN)],
+                false,
+            );
+            let latest = release(base, &mut routes, LATEST, &[("tok", TOK)], true);
+            ok(
+                &mut routes,
+                MANIFEST,
+                bytes(json!({
+                    "latest": {"release": LATEST, "snapshot": "1.22-pre1"},
+                    "versions": [
+                        {"id": "1.22-pre1", "type": "snapshot", "url": format!("{base}/unexpected.json"), "sha1": hash(b"")},
+                        old,
+                        latest,
+                    ],
+                })),
+            );
+            change(&mut routes);
+            routes
         });
         Self {
-            addr,
-            manifest: format!("{base}{MANIFEST}"),
-            resources: format!("{base}/resources/"),
-            seen,
-            stop,
-            worker: Some(worker),
+            manifest: web.at(MANIFEST),
+            resources: web.at("/resources/"),
+            web,
         }
     }
 
@@ -133,15 +72,7 @@ impl Server {
     }
 
     fn requests(&self) -> Vec<String> {
-        std::mem::take(&mut *self.seen.lock().unwrap())
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.addr);
-        let _ = self.worker.take().unwrap().join();
+        self.web.requests()
     }
 }
 
@@ -166,7 +97,7 @@ fn version_path(version: &str) -> String {
 }
 
 fn ok(routes: &mut Routes, path: impl Into<String>, body: Vec<u8>) {
-    routes.insert(path.into(), Response { status: 200, body });
+    routes.insert(path.into(), Response::ok(body));
 }
 
 fn release(
@@ -501,7 +432,7 @@ fn resolved_vanilla_and_stored_origins_keep_precedence() {
 fn cancellation_does_not_fall_back_or_commit_a_version_cache() {
     let data = tempfile::tempdir().unwrap();
     let server = Server::fixture(|_| {});
-    let stop = || !server.seen.lock().unwrap().is_empty();
+    let stop = || !server.web.seen.lock().unwrap().is_empty();
     let mut remote = Mojang::fixture(&server.manifest, &server.resources);
     remote.stop = &stop;
     let result = resolve_with(

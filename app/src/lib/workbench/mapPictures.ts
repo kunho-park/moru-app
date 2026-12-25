@@ -1,0 +1,157 @@
+import type { Locale, MapPicture, ReviewRow, RowId } from './ipc';
+import { mapCause } from './mapCopy';
+import { MAP_PICTURES_FILE } from './scope';
+
+export { MAP_PICTURES_FILE };
+
+const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
+type Words = readonly [string, string, string, string];
+
+const leftReasons: Record<string, Words> = {
+  'the letters of this text were not found in its picture': [
+    '그림에서 원래 글자 자리를 찾지 못했어요',
+    'Could not find the original text in the picture',
+    '画像内で元の文字の位置を見つけられませんでした',
+    '未在图片中找到原文位置',
+  ],
+  'no font has the letters of this translation': [
+    '이 번역의 글자를 그릴 글꼴이 없어요',
+    'No font has the characters in this translation',
+    'この訳文の文字を描けるフォントがありません',
+    '没有可绘制此译文字符的字体',
+  ],
+};
+
+/** As moru-runtime's `lettering.rs` says it; why comes behind it. */
+const missingFont = /^the font (.+) could not be fetched: /;
+
+const words = {
+  fontMissing: ['{font} 글꼴을 받지 못했어요', 'Could not download the font {font}', 'フォント {font} を取得できませんでした', '未能下载字体 {font}'],
+  notDrawnFallback: ['그림에 그려 넣지 못했어요', 'Could not draw into the picture', '画像に描き込めませんでした', '未能绘制到图片中'],
+  pictureGone: ['맵에서 이 그림을 찾을 수 없어요', 'This picture is no longer in the map', 'マップにこの画像が見つかりません', '地图中已找不到这张图片'],
+  pictureBusy: ['다른 작업이 끝난 뒤 다시 불러와요', 'Busy with another task', '他の処理が終わってから再読み込みします', '正在等待其他操作完成'],
+  pictureError: ['그림을 불러오지 못했어요', 'Could not load the picture', '画像を読み込めませんでした', '无法加载图片'],
+} satisfies Record<string, Words>;
+
+export type PictureGroup = {
+  picture: string;
+  rows: ReviewRow[];
+  /** Changes whenever any row of this picture changes, so previews redraw. */
+  revision: string;
+  translated: number;
+  issues: number;
+  edited: number;
+};
+
+/** The picture id behind a `level.dat!/pictures` row (`<picture id>.<number>_text`), else null. */
+export function pictureIdOf(id: Pick<RowId, 'file' | 'key'>): string | null {
+  if (id.file !== MAP_PICTURES_FILE) return null;
+  const match = /^(.+)\.\d+_text$/.exec(id.key);
+  return match?.[1] ?? null;
+}
+
+export function isPictureRow(row: Pick<ReviewRow, 'id'>): boolean {
+  return pictureIdOf(row.id) !== null;
+}
+
+/** Fingerprint of a picture's lines so any edit, commit, undo or retranslation asks for a fresh image. */
+export function pictureRevision(rows: readonly ReviewRow[]): string {
+  return rows.map(row => `${row.id.key}\0${row.revision}\0${row.status}\0${row.translated_text ?? ''}`).join('\n');
+}
+
+/** Group `level.dat!/pictures` rows by picture id, keeping picture and reading order intact. */
+export function groupPictureRows(rows: readonly ReviewRow[]): PictureGroup[] {
+  const byPicture = new Map<string, ReviewRow[]>();
+  for (const row of rows) {
+    const picture = pictureIdOf(row.id);
+    if (!picture) continue;
+    const list = byPicture.get(picture);
+    if (list) list.push(row);
+    else byPicture.set(picture, [row]);
+  }
+  const groups: PictureGroup[] = [];
+  for (const [picture, list] of byPicture) {
+    let translated = 0;
+    let issues = 0;
+    let edited = 0;
+    for (const row of list) {
+      if (row.translated_text !== null && row.status !== 'failed') translated++;
+      if (row.status === 'failed' || row.status === 'warning') issues++;
+      if (row.changed) edited++;
+    }
+    groups.push({ picture, rows: list, revision: pictureRevision(list), translated, issues, edited });
+  }
+  return groups;
+}
+
+/** Distinct picture ids that have at least one translated row, in reading order. */
+export function translatedPictureIds(rows: readonly ReviewRow[]): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const picture = pictureIdOf(row.id);
+    if (!picture || seen.has(picture)) continue;
+    if (row.translated_text === null || row.status === 'failed') continue;
+    seen.add(picture);
+    ids.push(picture);
+  }
+  return ids;
+}
+
+/** Display size in CSS pixels: enlarged by whole integer steps when small, or scaled proportionally to fit. */
+export function pixelDisplaySize(
+  width: number,
+  height: number,
+  maxWidth: number,
+  maxHeight: number,
+  maxZoom = 4,
+): { width: number; height: number; zoom: number } {
+  if (width <= 0 || height <= 0 || maxWidth <= 0 || maxHeight <= 0) {
+    return { width: Math.max(0, width), height: Math.max(0, height), zoom: 1 };
+  }
+  const fit = Math.min(maxWidth / width, maxHeight / height);
+  if (fit >= 1) {
+    const zoom = Math.max(1, Math.min(maxZoom, Math.floor(fit)));
+    return { width: width * zoom, height: height * zoom, zoom };
+  }
+  return {
+    width: Math.max(1, Math.round(width * fit)),
+    height: Math.max(1, Math.round(height * fit)),
+    zoom: fit,
+  };
+}
+
+/** Plain-language explanation for a `MapPicture['left']` reason string. */
+export function pictureLeftReason(raw: string, locale: Locale): string {
+  const col = index[locale];
+  const parts = raw.split('; ').map(part => part.trim()).filter(Boolean);
+  const translated = new Set<string>();
+  for (const part of parts) {
+    const font = missingFont.exec(part)?.[1];
+    const known = Object.hasOwn(leftReasons, part) ? leftReasons[part]![col] : words.notDrawnFallback[col];
+    translated.add(font ? words.fontMissing[col].replace('{font}', font) : known);
+  }
+  return translated.size ? [...translated].join(' · ') : words.notDrawnFallback[col];
+}
+
+/** Index `left` entries by row key for fast lookup next to each row editor. */
+export function leftByKey(picture: Pick<MapPicture, 'left'> | null | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!picture) return map;
+  for (const [key, reason] of picture.left) map.set(key, reason);
+  return map;
+}
+
+export function pictureErrorKind(detail: string): 'gone' | 'busy' | 'error' {
+  if (/^picture-gone:/i.test(detail)) return 'gone';
+  if (/^busy:/i.test(detail) || /Another operation is still using this job/i.test(detail)) return 'busy';
+  return 'error';
+}
+
+export function pictureErrorText(detail: string, locale: Locale): string {
+  const col = index[locale];
+  const kind = pictureErrorKind(detail);
+  if (kind === 'gone') return words.pictureGone[col];
+  if (kind === 'busy') return words.pictureBusy[col];
+  return mapCause(detail, locale) ?? words.pictureError[col];
+}

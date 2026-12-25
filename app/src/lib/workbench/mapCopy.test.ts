@@ -16,6 +16,8 @@ test('a list of rows is named by what holds it and where', () => {
   // A pack called like its namespace is said once.
   expect(mapList('level.dat!/functions/quest/quest', 'ja')).toBe('関数 · quest');
   expect(mapList('level.dat!/functions/extra/quest', 'zh-CN')).toBe('函数 · extra · quest');
+  expect(mapList('level.dat!/pictures', 'ko')).toBe('그림');
+  expect(mapList('level.dat!/pictures', 'en')).toBe('Pictures');
   expect(mapList('resources.zip!/assets/quest/lang/en_us.json', 'ko')).toBeNull();
   expect(mapList('mods/quest.jar!/assets/quest/lang/en_us.json', 'ko')).toBeNull();
 });

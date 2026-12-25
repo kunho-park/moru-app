@@ -51,6 +51,7 @@
     if (recovery.kind !== 'none') return recovery.title;
     if (work.job.status === 'queued') return t.workQueuedTitle;
     if (work.job.status === 'finishing') return work.at === 'share' ? t.workShareTitle : work.at === 'place' ? t.workPlaceTitle : t.workFinishingTitle;
+    if (work.at === 'pictures') return t.workPicturesTitle;
     if (work.at === 'brief') return t.workBriefTitle;
     if (work.at === 'terms') return t.workTermsTitle;
     if (work.at === 'review') return t.workReviewingTitle;
@@ -89,6 +90,7 @@
     return list.slice(0, 4);
   });
 
+  let picturesStage = $derived(work?.stages.find((stage) => stage.id === 'pictures') ?? null);
   let termsStage = $derived(work?.stages.find((stage) => stage.id === 'terms') ?? null);
   let switchedModels = $derived(work ? Object.values(work.switched).filter(Boolean) : []);
   let progressFacts = $derived.by(() => {
@@ -108,11 +110,13 @@
     if (stage.state === 'todo') return '';
     if (stage.state === 'done') {
       const count = stage.done || stage.total;
+      if (stage.id === 'pictures' && count > 0) return fmt(t.stageUnitPictures, { n: num.format(count) });
       if (count <= 1) return '';
       if (stage.id === 'terms') return fmt(t.stageUnitTerms, { n: num.format(count) });
       if (stage.id === 'review') return fmt(t.stageUnitScenes, { n: num.format(count) });
       return fmt(t.stageUnitLines, { n: num.format(count) });
     }
+    if (stage.id === 'pictures' && stage.total > 0) return `${num.format(stage.done)} / ${num.format(stage.total)}`;
     if (stage.total > 1) return `${num.format(stage.done)} / ${num.format(stage.total)}`;
     return '';
   }
@@ -320,11 +324,12 @@
         <div class="workshop-panel">
           <div class="workshop-head">
             <div class="crew-strip">
+              {#if (work.crew.pictures ?? 0) > 0}<span class="crew-badge"><i class="crew-dot t5"></i>{fmt(t.crewPictures, { n: work.crew.pictures ?? 0 })}</span>{/if}
               {#if work.crew.translate > 0}<span class="crew-badge"><i class="crew-dot t1"></i>{fmt(t.crewActive, { n: work.crew.translate })}</span>{/if}
               {#if work.crew.review > 0}<span class="crew-badge"><i class="crew-dot t2"></i>{fmt(t.crewReview, { n: work.crew.review })}</span>{/if}
               {#if work.crew.terms > 0}<span class="crew-badge"><i class="crew-dot t3"></i>{fmt(t.crewTerms, { n: work.crew.terms })}</span>{/if}
               {#if work.crew.redo > 0}<span class="crew-badge"><i class="crew-dot t4"></i>{fmt(t.crewRedo, { n: work.crew.redo })}</span>{/if}
-              {#if work.crew.translate + work.crew.review + work.crew.terms + work.crew.redo === 0}
+              {#if (work.crew.pictures ?? 0) + work.crew.translate + work.crew.review + work.crew.terms + work.crew.redo === 0}
                 <span class="crew-badge">
                   {#if work.starting || work.job.status === 'running' || work.job.status === 'finishing'}
                     <LoaderCircle size={13} class="spin" aria-hidden="true" />
@@ -452,6 +457,29 @@
                 {#each shownLines as line (line.id)}
                   {@render streamItem(line)}
                 {/each}
+
+              <!-- Pictures reading stage -->
+              {:else if work.at === 'pictures'}
+                <div class="stage-sheet pictures-sheet">
+                  <div class="pictures-sheet-head">
+                    <span class="stage-pulse">
+                      <LoaderCircle size={16} class="spin" aria-hidden="true" />
+                      <span>
+                        {picturesStage && picturesStage.total > 0
+                          ? fmt(t.picturesReadingLabel, { done: num.format(picturesStage.done), total: num.format(picturesStage.total) })
+                          : work.job.pack.name}
+                      </span>
+                    </span>
+                    {#if picturesStage && picturesStage.total > 0}
+                      <span class="fact-line">{Math.round((picturesStage.done / picturesStage.total) * 100)}%</span>
+                    {/if}
+                  </div>
+                  {#if picturesStage && picturesStage.total > 0}
+                    <div class="progress-track pic-stage-track">
+                      <div class="progress-fill" style:width={`${Math.min(100, Math.round((picturesStage.done / picturesStage.total) * 100))}%`}></div>
+                    </div>
+                  {/if}
+                </div>
 
               <!-- Terms stage before first translated line -->
               {:else if work.at === 'terms'}
@@ -635,6 +663,7 @@
   .crew-dot.t2 { background: var(--tone-2); }
   .crew-dot.t3 { background: var(--tone-3); }
   .crew-dot.t4 { background: var(--tone-4); }
+  .crew-dot.t5 { background: var(--tone-5); }
 
   .seg-tabs { display: inline-flex; background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 2px; gap: 2px; }
   .seg-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 11px; border-radius: 4px; font-size: var(--fs-xs); font-weight: 600; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
@@ -667,6 +696,10 @@
   .stage-sheet:last-child { border-bottom: none; }
   .stage-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .stage-pulse { display: inline-flex; align-items: center; gap: 10px; font-size: var(--fs-sm); color: var(--fg-2); padding: 8px 0; }
+  .pictures-sheet { padding: 20px 18px; gap: 12px; }
+  .pictures-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .pictures-sheet .stage-pulse { padding: 0; font-weight: 560; color: var(--fg); }
+  .pic-stage-track { height: 6px; }
 
   .brief-block { display: flex; flex-direction: column; gap: 12px; }
   .brief-about { margin: 0; font-size: var(--fs-base); color: var(--fg); line-height: var(--leading-body); }

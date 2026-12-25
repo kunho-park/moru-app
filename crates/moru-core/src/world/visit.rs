@@ -15,7 +15,10 @@ use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
 use super::patch::mark;
-use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
+use super::pictures::{Framed, Framing, is_frame, is_map_item};
+use super::place::{
+    self, Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option,
+};
 use super::plan::{Reason, prose};
 use super::resources::{Resources, is_games};
 use super::scores::{Does, Score, is_account, on_a_list};
@@ -184,6 +187,11 @@ pub(super) struct Found {
     pub faces: Vec<([i32; 3], Option<Side>)>,
     /// Objectives the sidebar shows, now or later.
     pub sidebar: Vec<String>,
+    /// Map items that are here or that something here makes, by number;
+    /// `None` for one that is picked while the map is played.
+    pub maps: Vec<Option<i32>>,
+    /// What its commands do about frames with map items.
+    pub frames: Vec<Framing>,
 }
 
 /// Gives the pieces of a text new ones. It hears what the text is to its
@@ -224,6 +232,8 @@ impl Found {
         self.wired.extend(other.wired);
         self.faces.extend(other.faces);
         self.sidebar.extend(other.sidebar);
+        self.maps.extend(other.maps);
+        self.frames.extend(other.frames);
     }
 }
 
@@ -1485,7 +1495,11 @@ impl<'a> Visitor<'a> {
     /// Anything the game or a mod keeps: names, signs, books and commands are
     /// told by their keys, and what nests in it is looked through.
     fn compound<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
-        let [own] = node.fields(["id"])?;
+        let [own, damage] = node.fields(["id", "Damage"])?;
+        // Which map item it is, before Java 1.13.
+        if let Some(number) = damage.filter(|_| own.is_some_and(is_map_item)) {
+            self.map_item(number);
+        }
         let own = id_of(&own)?;
         let id = own
             .as_deref()
@@ -1499,11 +1513,18 @@ impl<'a> Visitor<'a> {
             return self.members(node, around, id);
         }
         let (at, selector) = self.standing.take().unwrap_or_default();
+        let order = place::order(&self.trail);
+        if let Some(at) = at.filter(|_| order.is_some() && id.is_some_and(is_frame))
+            && self.role != Role::Follows
+        {
+            let framed = Framed::new(node, at.map(i64::from), self.version)?;
+            self.found.frames.push(Framing::Up(framed));
+        }
         let thing = Thing {
             id: id.map_or(selector, str::to_owned),
             block: around == Around::Block,
             at,
-            dimension: super::place::order(&self.trail).and_then(|order| order.dimension.clone()),
+            dimension: order.and_then(|order| order.dimension.clone()),
             number: self.next_thing(),
         };
         self.step(Step::Thing(thing), |visitor| {
@@ -1790,6 +1811,10 @@ impl<'a> Visitor<'a> {
             }
             "SkullOwner" if label.is_none() => self.head(value),
             "SkullOwner" | "AttributeModifiers" => Ok(()),
+            "map" if value.kind() == Kind::Other => {
+                self.map_item(value);
+                Ok(())
+            }
             "BlockEntityTag" => self.tree(value, Around::Block, id),
             "EntityTag" => self.tree(value, Around::Entity, None),
             _ => self.own_data(value, Slot::Own(vec![key.to_owned()])),
@@ -1842,6 +1867,7 @@ impl<'a> Visitor<'a> {
                 "block_entity_data" => self.tree(*value, Around::Block, id)?,
                 "lock" => self.comparing(|visitor| visitor.predicate(*value))?,
                 "custom_data" => self.own_data(*value, Slot::Own(Vec::new()))?,
+                "map_id" => self.map_item(*value),
                 "sign_text_front" => self.sign_side(*value, id, "front")?,
                 "sign_text_back" => self.sign_side(*value, id, "back")?,
                 "attribute_modifiers" => self.tooltip(*value, "value", label)?,
@@ -1873,6 +1899,42 @@ impl<'a> Visitor<'a> {
                 })
             }),
             _ => Ok(()),
+        }
+    }
+
+    /// The map item with this number is here, or gets here. A macro's
+    /// argument in its place could be any.
+    pub(super) fn map_item<N: Node>(&mut self, number: N) {
+        self.numbered_map(number.number());
+    }
+
+    /// [`Self::map_item`], with `None` for any.
+    pub(super) fn numbered_map(&mut self, number: Option<i64>) {
+        if self.role == Role::Follows {
+            return;
+        }
+        let number = number.and_then(|number| i32::try_from(number).ok());
+        self.found.maps.push(number);
+        let holder = self.trail.iter().rev().find_map(|step| match step {
+            Step::Thing(thing) => Some(thing.id.clone()),
+            _ => None,
+        });
+        if let (Some(number), Some(holder)) = (number, holder) {
+            self.put_into(holder, number);
+        }
+    }
+
+    /// A command puts the map item `map` into what `selector` finds, which
+    /// may be a frame.
+    pub(super) fn put_into(&mut self, selector: String, map: i32) {
+        let Some(order) = place::order(&self.trail) else {
+            return;
+        };
+        let selector = order.runs_as(selector);
+        let tags = place::options(&selector, "tag").flatten();
+        let tags: Vec<String> = tags.map(str::to_owned).collect();
+        if !tags.is_empty() {
+            self.found.frames.push(Framing::Into(tags, map));
         }
     }
 
@@ -2619,8 +2681,15 @@ impl<'a> Visitor<'a> {
 
     /// `false` for one without text or names in it.
     fn loot_function<N: Located>(&mut self, node: N, function: &str) -> Parse<bool> {
-        let [name, lore, pages, title, components, tag] =
-            node.fields(["name", "lore", "pages", "title", "components", "tag"])?;
+        let [name, lore, pages, title, components, tag, data] = node.fields([
+            "name",
+            "lore",
+            "pages",
+            "title",
+            "components",
+            "tag",
+            "data",
+        ])?;
         match (
             function.strip_prefix("minecraft:").unwrap_or(function),
             name,
@@ -2666,6 +2735,17 @@ impl<'a> Visitor<'a> {
                 tag.map_or(Ok(()), |tag| self.snbt_data(tag, Slot::Own(Vec::new())))
             }
             ("copy_nbt" | "copy_custom_data", ..) => self.copied(node),
+            // Which map item it is, before Java 1.13.
+            ("set_data", ..) => {
+                let item = self.trail.iter().rev().find_map(|step| match step {
+                    Step::Item(item) => Some(item.id.as_str()),
+                    _ => None,
+                });
+                if let Some(data) = data.filter(|_| item == Some("filled_map")) {
+                    self.map_item(data);
+                }
+                Ok(())
+            }
             ("set_nbt", ..) => match tag {
                 Some(tag) if tag.kind() == Kind::String => {
                     let label = self.key.clone();

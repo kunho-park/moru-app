@@ -6,14 +6,16 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
+use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, bytes};
 use serde::Serialize;
 
 use super::document::{Edits, Text};
 use super::graph::{Graph, line};
 use super::nbt::Tag;
 use super::patch::mark;
+use super::pictures::Framings;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Slot, Unread};
@@ -609,6 +611,9 @@ struct Read {
     found: Vec<FoundIn>,
     /// Of the text play doesn't change: see [`Scanned::marks`].
     marks: BTreeSet<u128>,
+    /// See [`Found::maps`] and [`Found::frames`].
+    maps: BTreeSet<Option<i32>>,
+    framings: Vec<Framings>,
     touched: Vec<Touched>,
     unreadable: Unreadable,
     regions: usize,
@@ -620,6 +625,8 @@ impl Read {
     fn add(&mut self, other: Read) {
         self.found.extend(other.found);
         self.marks.extend(other.marks);
+        self.maps.extend(other.maps);
+        self.framings.extend(other.framings);
         self.touched.extend(other.touched);
         self.unreadable.add(other.unreadable);
         self.regions += other.regions;
@@ -627,7 +634,14 @@ impl Read {
         self.documents += other.documents;
     }
 
-    fn keep(&mut self, document: &Document, path: &str, found: Found, chunks: Vec<usize>) {
+    fn keep(&mut self, document: &Document, path: &str, mut found: Found, chunks: Vec<usize>) {
+        self.maps.extend(&found.maps);
+        if !found.frames.is_empty() {
+            self.framings.push(Framings {
+                all: std::mem::take(&mut found.frames),
+                in_order: document.kind == Kind::Function,
+            });
+        }
         if matches!(document.kind, Kind::Region { .. }) {
             let commands = found.commands.iter();
             let commands = commands.filter(|command| !command.says.is_empty());
@@ -786,19 +800,7 @@ pub(super) fn scan<O: Observer>(
         .map_init(
             || save.reader(),
             |reader, listed| {
-                observer.check()?;
-                let read = match &listed.kind {
-                    Some((kind, area)) => {
-                        let document = Document {
-                            file: listed.file,
-                            member: None,
-                            kind: *kind,
-                            area: area.clone(),
-                        };
-                        file((save, &resources), reader, document, observer)?
-                    }
-                    None => pack((save, &resources), reader, listed.file, observer)?,
-                };
+                let read = listed.read((save, &resources), reader, observer)?;
                 observer.advance();
                 tally.add(size(listed));
                 Ok::<_, ControlledScanError>(read)
@@ -819,7 +821,7 @@ pub(super) fn scan<O: Observer>(
                 area: "resources".to_owned(),
             };
             let around = (save, &resources);
-            if !one(&mut all, &document, path, around, &member.bytes) {
+            if !one(&mut all, &document, path, around, &member.bytes, observer) {
                 let full = crate::archive::member_path(path, &member.name);
                 all.unreadable.files.push(full);
             }
@@ -851,6 +853,81 @@ pub(super) fn scan<O: Observer>(
 /// A save and the resource pack in it.
 pub(super) type World<'s> = (&'s Save, &'s Resources);
 
+/// Looks only at what mentions a map item.
+struct MapItems;
+
+impl Observer for MapItems {
+    const PAIR_ONLY: bool = false;
+
+    fn wants(&self, bytes: &[u8]) -> bool {
+        // By its ID, which was the number 358 before Java 1.8, or by the
+        // number it has among map items, where an item is there already.
+        static MENTION: LazyLock<bytes::Regex> = LazyLock::new(|| {
+            let mention = r#"(?-u)filled_map|map_id|\bmap\\*["']?\s*:|\.map\b|\x02\x00\x02id\x01\x66|\b358\b"#;
+            bytes::Regex::new(mention).expect("a valid regex")
+        });
+        MENTION.is_match(bytes)
+    }
+}
+
+/// The map items a player can come by in a save: what lies in it, and what
+/// its commands and data packs show or give out.
+#[derive(Default)]
+pub(super) struct Met {
+    /// Their numbers. `None` stands for any, picked while the map is played.
+    pub maps: BTreeSet<Option<i32>>,
+    /// What the commands of each document do about frames.
+    pub framings: Vec<Framings>,
+}
+
+pub(super) fn map_items(save: &Save) -> Result<Met, String> {
+    let mut documents = documents(save);
+    documents.retain(|listed| match listed.kind {
+        // Players may have made what they have on them.
+        Some((Kind::Level | Kind::Player | Kind::Map, _)) => false,
+        _ => !listed.off,
+    });
+    // What a text says is nothing to this.
+    let resources = Resources::default();
+    let reads: Vec<Read> = documents
+        .par_iter()
+        .map_init(
+            || save.reader(),
+            |reader, listed| listed.read((save, &resources), reader, &MapItems),
+        )
+        .collect::<Result<_, _>>()
+        .map_err(|error: ControlledScanError| error.to_string())?;
+    let mut met = Met::default();
+    for read in reads {
+        met.maps.extend(read.maps);
+        met.framings.extend(read.framings);
+    }
+    Ok(met)
+}
+
+impl Listed {
+    fn read<O: Observer>(
+        &self,
+        world: World<'_>,
+        reader: &mut Reader<'_>,
+        observer: &O,
+    ) -> Result<Read, ControlledScanError> {
+        observer.check()?;
+        match &self.kind {
+            Some((kind, area)) => {
+                let document = Document {
+                    file: self.file,
+                    member: None,
+                    kind: *kind,
+                    area: area.clone(),
+                };
+                file(world, reader, document, observer)
+            }
+            None => pack(world, reader, self.file, observer),
+        }
+    }
+}
+
 fn file<O: Observer>(
     (save, resources): World<'_>,
     reader: &mut Reader<'_>,
@@ -869,7 +946,14 @@ fn file<O: Observer>(
         return region_file((save, resources), reader, document, at, &bytes, observer);
     }
     read.documents = 1;
-    if !one(&mut read, &document, path, (save, resources), &bytes) {
+    if !one(
+        &mut read,
+        &document,
+        path,
+        (save, resources),
+        &bytes,
+        observer,
+    ) {
         read.unreadable.files.push(path.clone());
     }
     Ok(read)
@@ -882,6 +966,7 @@ fn one(
     path: &str,
     (save, resources): World<'_>,
     bytes: &[u8],
+    observer: &impl Observer,
 ) -> bool {
     let own = document.member.as_ref().map(|(_, member)| member.as_str());
     let piece = Piece {
@@ -894,13 +979,17 @@ fn one(
     if document.kind == Kind::Function {
         read.marks.insert(mark(b"func", bytes));
     }
+    let visit = |bytes: &[u8]| match observer.wants(bytes) {
+        true => piece.visit(bytes, None).map(|(found, _)| found),
+        false => Ok(Found::default()),
+    };
     let visited = if is_nbt(document.kind) {
-        unpack(bytes).and_then(|(_, nbt)| piece.visit(&nbt, None))
+        unpack(bytes).and_then(|(_, nbt)| visit(&nbt))
     } else {
-        piece.visit(bytes, None)
+        visit(bytes)
     };
     match visited {
-        Ok((found, _)) => {
+        Ok(found) => {
             read.keep(document, path, found, Vec::new());
             true
         }
@@ -930,9 +1019,14 @@ fn region_file<O: Observer>(
             },
             resources,
         };
-        Ok::<_, ControlledScanError>(nbt.and_then(|nbt| match piece.visit(nbt, None) {
-            Ok((found, _)) => Ok((chunk, found)),
-            Err(_) => Err(Unread::Damaged),
+        Ok::<_, ControlledScanError>(nbt.and_then(|nbt| {
+            if !observer.wants(nbt) {
+                return Ok((chunk, Found::default()));
+            }
+            match piece.visit(nbt, None) {
+                Ok((found, _)) => Ok((chunk, found)),
+                Err(_) => Err(Unread::Damaged),
+            }
         }))
     })?;
     let mut read = Read {
@@ -1056,10 +1150,10 @@ fn pack<O: Observer>(
                     ..Read::default()
                 };
                 let full = crate::archive::member_path(path, name);
-                let bytes = read_member(archive, *member);
-                let mut read_in =
-                    |bytes: Vec<u8>| one(&mut read, document, path, (save, resources), &bytes);
-                if !bytes.is_ok_and(&mut read_in) {
+                let world = (save, resources);
+                let read_one =
+                    |bytes: Vec<u8>| one(&mut read, document, path, world, &bytes, observer);
+                if !read_member(archive, *member).is_ok_and(read_one) {
                     read.unreadable.files.push(full);
                 }
                 Ok::<_, ControlledScanError>(read)

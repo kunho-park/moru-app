@@ -1,5 +1,7 @@
 //! Sets of pixels in a part of a picture.
 
+use crate::frame::Frame;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Mask {
     /// Where its first pixel is in the picture.
@@ -33,25 +35,45 @@ impl Mask {
         self.on.iter().filter(|on| **on).count()
     }
 
+    /// Where the pixel at an index is in the picture.
+    pub fn place(&self, at: usize) -> (u32, u32) {
+        let (x, y) = (at % self.width, at / self.width);
+        (self.left + x as u32, self.top + y as u32)
+    }
+
+    /// Its pixels, by their index.
+    pub fn indices(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        (0..self.on.len()).filter(|at| self.on[*at])
+    }
+
     /// Its pixels, by their place in the picture.
     pub fn pixels(&self) -> impl Iterator<Item = (u32, u32)> + Clone + '_ {
-        self.on
-            .iter()
-            .enumerate()
-            .filter(|(_, on)| **on)
-            .map(|(at, _)| {
-                (
-                    self.left + (at % self.width) as u32,
-                    self.top + (at / self.width) as u32,
-                )
-            })
+        self.indices().map(|at| self.place(at))
+    }
+
+    /// Put in the pixels that are in a box.
+    pub fn add(&mut self, frame: &Frame) {
+        let (right, bottom) = (self.left + self.width as u32, self.top + self.height as u32);
+        let [left, top, right, bottom] = frame.bounds(0.0, right, bottom);
+        for y in top.max(self.top)..bottom {
+            for x in left.max(self.left)..right {
+                if frame.beyond(x, y) <= 0.0 {
+                    let (x, y) = ((x - self.left) as usize, (y - self.top) as usize);
+                    self.on[y * self.width + x] = true;
+                }
+            }
+        }
+    }
+
+    /// The index of a place in the picture, if it is in this part.
+    pub fn index(&self, x: i64, y: i64) -> Option<usize> {
+        let (x, y) = (x - i64::from(self.left), y - i64::from(self.top));
+        let within = (0..self.width as i64).contains(&x) && (0..self.height as i64).contains(&y);
+        within.then(|| y as usize * self.width + x as usize)
     }
 
     pub fn has(&self, x: i64, y: i64) -> bool {
-        let (x, y) = (x - i64::from(self.left), y - i64::from(self.top));
-        (0..self.width as i64).contains(&x)
-            && (0..self.height as i64).contains(&y)
-            && self.on[y as usize * self.width + x as usize]
+        self.index(x, y).is_some_and(|at| self.on[at])
     }
 
     fn around(&self, at: usize) -> impl Iterator<Item = usize> + use<> {
@@ -125,8 +147,13 @@ impl Mask {
     /// How wide the lines are it is made of: a long line of any width has
     /// two pixels of rim for each of its length.
     pub fn stroke(&self) -> f32 {
+        self.stroke_of(self.indices())
+    }
+
+    /// The same for one of its connected parts.
+    pub fn stroke_of(&self, part: impl Iterator<Item = usize>) -> f32 {
         let (mut area, mut rim) = (0usize, 0usize);
-        for (x, y) in self.pixels() {
+        for (x, y) in part.map(|at| self.place(at)) {
             let (x, y) = (i64::from(x), i64::from(y));
             area += 1;
             rim += [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]
@@ -156,6 +183,11 @@ impl Mask {
 
     pub fn and(&self, other: &[bool]) -> Self {
         self.with(self.on.iter().zip(other).map(|(a, b)| *a && *b).collect())
+    }
+
+    pub fn less(&self, other: &Mask) -> Self {
+        let both = self.on.iter().zip(&other.on);
+        self.with(both.map(|(a, b)| *a && !*b).collect())
     }
 
     pub fn or(&self, other: &Mask) -> Self {

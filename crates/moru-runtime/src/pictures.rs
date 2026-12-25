@@ -1,18 +1,60 @@
 //! The pictures of a job's map: as a run reads them, and as a copy of the
 //! map has them, with the job's translation drawn in.
 
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use moru_core::output::RefusedRow;
 use moru_core::scene::Shown;
 use moru_core::world::PICTURES;
+use moru_core::world::patch::Patch;
 use moru_core::world::pictures::{
     MapPicture, MapPixels, MapTile, map_color, nearest_map_color, pictures,
 };
-use moru_picture::{Canvas, Face, Fonts, Image, Outcome, Weight, redraw};
+use moru_picture::{Canvas, Fonts, Image, Outcome, Piece, redraw};
 use moru_translate::JobDir;
 use moru_translate::pictures::{Drawn, Read, Readings};
+
+use crate::lettering::{Lettering, Look};
+
+/// In the folder of a job that started from somebody's translation of its
+/// map: that translation.
+pub const SHARED_PATCH: &str = "shared.moru-map";
+
+/// The translation `job` started from, if it did.
+pub fn shared_patch(job: &JobDir) -> Result<Option<Patch>, String> {
+    match fs::read(job.dir.join(SHARED_PATCH)) {
+        Ok(bytes) => Patch::read(&bytes).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The pictures of the job's map, by their ids, that the translation it
+/// started from has painted already.
+pub fn painted(job: &JobDir) -> Result<HashSet<String>, String> {
+    let Some(patch) = shared_patch(job)?.filter(|patch| !patch.pictures.is_empty()) else {
+        return Ok(HashSet::new());
+    };
+    let map = Path::new(&job.record.modpack);
+    let (tiles, _) = patch.tiles(map)?;
+    let new: HashSet<i32> = tiles.iter().map(|tile| tile.map).collect();
+    let pictures = pictures(map)?.into_iter().map(|(picture, _)| picture);
+    Ok(pictures
+        .filter(|picture| maps_of(picture).any(|map| new.contains(&map)))
+        .map(|picture| picture.id)
+        .collect())
+}
+
+/// The numbers of the map items a picture is on.
+fn maps_of(picture: &MapPicture) -> impl Iterator<Item = i32> + '_ {
+    let copies = picture.copies.iter().flatten();
+    let tiles = picture.tiles.iter().chain(copies);
+    tiles.filter_map(|tile| tile.map(|(map, _)| map))
+}
 
 /// Where what was read in pictures is kept for the person's next jobs.
 pub fn readings_dir(data: &Path) -> PathBuf {
@@ -81,39 +123,14 @@ impl<'a> FontShelf<'a> {
             offline: false,
         }
     }
-
-    /// Fonts for words of these looks in the language `target`.
-    pub fn fonts(self, _target: &str, looks: impl IntoIterator<Item = (Face, Weight)>) -> Fonts {
-        let _ = looks.into_iter().count();
-        let mut fonts = Fonts::new(self.offline);
-        let mut files: Vec<_> = std::fs::read_dir(self.data.join("fonts"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
-        files.sort_by_key(|file| file.file_name());
-        for file in files {
-            let name = file.file_name().into_string().unwrap_or_default();
-            let kind = name.split(' ').next().unwrap_or_default().to_owned();
-            let (face, pixel) = match kind.split_once('-') {
-                Some((face, size)) => (face.to_owned(), size.parse().ok()),
-                None => (kind, None),
-            };
-            let Ok(face) = serde_json::from_value::<Face>(face.into()) else {
-                continue;
-            };
-            if let Ok(bytes) = std::fs::read(file.path()) {
-                let _ = fonts.add(bytes, face, pixel);
-            }
-        }
-        fonts
-    }
 }
 
-/// The looks of the words in `readings`: fonts are needed for these.
-pub fn looks(readings: &Readings) -> impl Iterator<Item = (Face, Weight)> + '_ {
-    let words = readings.read.values().flat_map(Read::words);
-    words.map(|(_, piece)| (piece.face, piece.weight))
+fn look(read: &Read, piece: &Piece) -> Look {
+    Look {
+        face: piece.face,
+        weight: piece.weight,
+        coarse: read.coarse,
+    }
 }
 
 /// The pictures of a job's map with what was read in them, open to be drawn
@@ -121,19 +138,33 @@ pub fn looks(readings: &Readings) -> impl Iterator<Item = (Face, Weight)> + '_ {
 pub struct Gallery {
     pictures: Vec<(MapPicture, MapPixels)>,
     readings: Readings,
-    fonts: Fonts,
+    lettering: Lettering,
 }
 
 impl Gallery {
+    /// Blocking: fonts that aren't on the shelf yet are fetched. One that
+    /// can't be had fails nothing: words that need it stay as they are.
     pub fn open(job: &JobDir, readings: Readings, fonts: FontShelf<'_>) -> Result<Self, String> {
         let record = &job.record;
         let mut pictures = pictures(Path::new(&record.modpack))?;
         pictures.retain(|(picture, _)| readings.read.contains_key(&picture.id));
+        let looks = readings
+            .read
+            .values()
+            .flat_map(|read| read.words().map(|(_, piece)| look(read, piece)));
+        let FontShelf { data, offline } = fonts;
+        let lettering = Lettering::prepare(data, &record.target, looks, offline, &|| false)
+            .expect("nothing stops it");
         Ok(Gallery {
             pictures,
-            fonts: fonts.fonts(&record.target, looks(&readings)),
             readings,
+            lettering,
         })
+    }
+
+    /// Whether all its fonts are here. Opened again, it may get the others.
+    pub fn has_fonts(&self) -> bool {
+        self.lettering.is_whole()
     }
 
     /// How the picture `id` looks in the map.
@@ -172,26 +203,36 @@ impl Gallery {
     ) -> Option<Redrawn> {
         let (picture, before) = &self.pictures[at];
         let read = &self.readings.read[&picture.id];
-        let texts = read.texts(text);
+        let mut texts = read.texts(text);
         if texts.iter().all(Option::is_none) {
             return None;
         }
-        let (after, outcomes) = letter(before, read, &texts, &mut self.fonts);
-        let left = outcomes.iter().enumerate().filter_map(|(at, outcome)| {
+        let row = |at: usize, why: String| RefusedRow {
+            source_path: read.file.clone(),
+            key: read.row(at),
+            reasons: vec![why],
+        };
+        let mut left = Vec::new();
+        for (at, piece) in read.words() {
+            if texts[at].is_some()
+                && let Some(why) = self.lettering.lacks(look(read, piece))
+            {
+                texts[at] = None;
+                left.push(row(at, why));
+            }
+        }
+        let (after, outcomes) = letter(before, read, &texts, &mut self.lettering.fonts);
+        left.extend(outcomes.iter().enumerate().filter_map(|(at, outcome)| {
             let why = match outcome {
                 Outcome::NotFound => NOT_FOUND,
                 Outcome::NoFont => NO_FONT,
                 Outcome::Kept | Outcome::Set { .. } => return None,
             };
-            Some(RefusedRow {
-                source_path: read.file.clone(),
-                key: read.row(at),
-                reasons: vec![why.to_owned()],
-            })
-        });
+            Some(row(at, why.to_owned()))
+        }));
         Some(Redrawn {
             tiles: picture.tiles_of(&after, before),
-            left: left.collect(),
+            left,
             pixels: after,
         })
     }

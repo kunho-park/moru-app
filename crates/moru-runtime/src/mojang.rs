@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::Url;
 use serde::Deserialize;
-use sha1_smol::{Digest, Sha1};
-use tokio::runtime::Runtime;
 use zip::ZipArchive;
+
+use super::fetch::{Fetcher, Hash, Remote};
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net/";
+const PATIENCE: Duration = Duration::from_secs(30);
 const MANIFEST_LIMIT: usize = 2 * 1024 * 1024;
 const RELEASE_LIMIT: usize = 2 * 1024 * 1024;
 const INDEX_LIMIT: usize = 8 * 1024 * 1024;
@@ -129,7 +130,7 @@ impl ReleaseAssets {
 pub(super) struct Mojang<'a> {
     manifest: &'a str,
     resources: &'a str,
-    http: Option<(Client, Runtime)>,
+    fetcher: Option<Fetcher<'a>>,
     pub(super) stop: &'a dyn Fn() -> bool,
     #[cfg(test)]
     fixture_origin: Option<reqwest::Url>,
@@ -140,7 +141,7 @@ impl<'a> Mojang<'a> {
         Self {
             manifest: MANIFEST_URL,
             resources: RESOURCES_URL,
-            http: None,
+            fetcher: None,
             stop,
             #[cfg(test)]
             fixture_origin: None,
@@ -236,93 +237,24 @@ impl<'a> Mojang<'a> {
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>, String> {
         let error = |message: &str| format!("{label}: {message}");
-        if (self.stop)() {
-            return Err(error("glossary preparation stopped"));
-        }
-        let digest = sha1.map(parse_digest).transpose().map_err(error)?;
-        if expected_size.is_some_and(|size| size > cap as u64) {
-            return Err(error(
-                "size in Mojang's metadata exceeds the download limit",
-            ));
-        }
         let url = Url::parse(url).map_err(|err| error(&err.to_string()))?;
         if !self.allowed_url(&url) {
             return Err(error("refusing a URL outside Mojang's asset servers"));
         }
-        if self.http.is_none() {
-            let builder = Client::builder()
-                .user_agent(concat!("moru/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(30))
-                .redirect(Policy::none());
-            #[cfg(test)]
-            let builder = builder.no_proxy();
-            let client = builder.build().map_err(|err| error(&err.to_string()))?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| error(&err.to_string()))?;
-            self.http = Some((client, runtime));
-        }
-        let (client, runtime) = self.http.as_ref().expect("HTTP is initialized");
-        let fetch = async {
-            let mut response = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|err| error(&err.to_string()))?;
-            if response.status() != StatusCode::OK {
-                return Err(error(&format!("HTTP {}", response.status())));
-            }
-            let limit = expected_size.unwrap_or(cap as u64);
-            let length = response.content_length();
-            if length.is_some_and(|length| length > cap as u64) {
-                return Err(error("response exceeds the download limit"));
-            }
-            if let (Some(length), Some(expected)) = (length, expected_size)
-                && length != expected
-            {
-                return Err(error("response length does not match Mojang's metadata"));
-            }
-            let mut bytes = Vec::with_capacity(length.or(expected_size).unwrap_or(0) as usize);
-            let mut hasher = digest.map(|_| Sha1::new());
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|err| error(&err.to_string()))?
-            {
-                if chunk.len() > limit as usize - bytes.len() {
-                    return Err(error("response exceeds the expected download size"));
-                }
-                if let Some(hasher) = &mut hasher {
-                    hasher.update(&chunk);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if expected_size.is_some_and(|size| size != bytes.len() as u64) {
-                return Err(error("download size does not match Mojang's metadata"));
-            }
-            if let Some((expected, hasher)) = digest.zip(hasher)
-                && hasher.digest() != expected
-            {
-                return Err(error("SHA-1 does not match Mojang's metadata"));
-            }
-            Ok(bytes)
+        let fetcher = match &mut self.fetcher {
+            Some(fetcher) => fetcher,
+            none => none.insert(Fetcher::new(PATIENCE, self.stop).map_err(|err| error(&err))?),
         };
-        runtime.block_on(async {
-            // Drop the HTTP future (and its connection) even if DNS/TLS or
-            // response headers stall. No detached downloader or later writes.
-            let interrupted = async {
-                while !(self.stop)() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            tokio::select! {
-                biased;
-                () = interrupted => Err(error("glossary preparation stopped")),
-                result = fetch => result,
-            }
-        })
+        let file = Remote {
+            addresses: vec![url.into()],
+            limit: cap,
+            size: expected_size,
+            hash: sha1.map(Hash::Sha1),
+        };
+        fetcher
+            .run(async |client| file.get(client).await)
+            .unwrap_or_else(|| Err("glossary preparation stopped".to_owned()))
+            .map_err(|err| error(&err))
     }
 
     fn allowed_url(&self, url: &Url) -> bool {
@@ -358,7 +290,7 @@ impl<'a> Mojang<'a> {
         Self {
             manifest,
             resources,
-            http: None,
+            fetcher: None,
             stop: &|| false,
             fixture_origin: Some(Url::parse(manifest).unwrap()),
         }
@@ -367,14 +299,6 @@ impl<'a> Mojang<'a> {
 
 fn decode<T: serde::de::DeserializeOwned>(label: &str, bytes: &[u8]) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|err| format!("{label}: invalid JSON: {err}"))
-}
-
-fn parse_digest(hash: &str) -> Result<Digest, &'static str> {
-    // Digest's parser slices a 40-byte input at ASCII boundaries.
-    if !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("invalid SHA-1 in metadata");
-    }
-    hash.parse().map_err(|_| "invalid SHA-1 in metadata")
 }
 
 fn client_english(bytes: Vec<u8>) -> Result<Vec<u8>, String> {

@@ -72,8 +72,15 @@ const BASES: [[u8; 3]; 62] = [
     [127, 167, 150],
 ];
 
+/// Whose shades are for the depth of it.
+pub(super) const WATER: u8 = 12;
+
 /// How bright each base colour's four shades are, of 255.
 const SHADES: [u16; 4] = [180, 220, 255, 135];
+/// The shade of a block as high as the one north of it. A lower one is
+/// darker, and a higher one brighter.
+pub(super) const LEVEL: u8 = 1;
+pub(super) const DARKEST: u8 = 3;
 
 /// Cells with a number from here on show nothing.
 pub(in crate::world) const COLORS: usize = 4 * BASES.len();

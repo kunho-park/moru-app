@@ -261,9 +261,9 @@ impl Visitor<'_> {
             }
             "replaceitem" => {
                 self.order().name = "item";
-                self.carrier(&mut args)?;
+                let whom = self.carrier(&mut args)?;
                 args.skip(1)?;
-                self.stack(&mut args)
+                self.stack_for(whom, &mut args)
             }
             "item" => {
                 self.order().name = "item";
@@ -512,11 +512,15 @@ impl Visitor<'_> {
         }
     }
 
-    /// `block <x> <y> <z>` or `entity <selector>`.
-    fn carrier(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
+    /// `block <x> <y> <z>` or `entity <selector>`: the selector, if any.
+    fn carrier<'t>(&mut self, args: &mut Arguments<'t>) -> Parse<&'t str> {
         match args.word()? {
-            "block" => args.skip(3),
-            "entity" => self.target(args),
+            "block" => args.skip(3).map(|()| ""),
+            "entity" => {
+                let whom = args.peek()?;
+                self.target(args)?;
+                Ok(whom)
+            }
             _ => Err("neither a block nor an entity"),
         }
     }
@@ -644,10 +648,15 @@ impl Visitor<'_> {
                 "store" => {
                     self.stores_success |= args.word()? == "success";
                     match args.word()? {
-                        "block" => args.skip(6)?,
-                        "entity" => {
-                            self.target(&mut args)?;
-                            args.skip(3)?;
+                        kind @ ("block" | "entity") => {
+                            match kind {
+                                "block" => args.skip(3)?,
+                                _ => self.target(&mut args)?,
+                            }
+                            if picks_map(args.word()?) {
+                                self.numbered_map(None);
+                            }
+                            args.skip(2)?;
                         }
                         "storage" => args.skip(4)?,
                         "score" => self.score(&mut args, Does::Gives)?,
@@ -749,11 +758,30 @@ impl Visitor<'_> {
             return Ok(());
         };
         let id = self.item_argument(item)?;
+        let (mut numbers, mut data) = (0, "0");
         while let Some(argument) = args.next()? {
             if argument.text.starts_with('{') {
                 let value = value::parse_command(argument.text, argument.at)?;
                 self.tag(argument.value(value), Some(&id))?;
+                continue;
             }
+            numbers += 1;
+            if numbers == 2 {
+                data = argument.text;
+            }
+        }
+        if self.version() < NEW_COMMANDS && matches!(bare(&id), "filled_map" | "358") {
+            self.numbered_map(data.parse().ok());
+        }
+        Ok(())
+    }
+
+    /// [`Self::stack`], for a slot of what `selector` finds.
+    fn stack_for(&mut self, selector: &str, args: &mut Arguments<'_>) -> Parse<()> {
+        let before = self.found.maps.len();
+        self.stack(args)?;
+        if let [Some(map)] = self.found.maps[before..] {
+            self.put_into(selector.to_owned(), map);
         }
         Ok(())
     }
@@ -821,11 +849,11 @@ impl Visitor<'_> {
             "replace" | "override" | "fill" => false,
             _ => return Err("an unknown item argument"),
         };
-        self.carrier(&mut args)?;
+        let whom = self.carrier(&mut args)?;
         self.slots(&mut args)?;
         if !modify {
             match args.word()? {
-                "with" => return self.stack(&mut args),
+                "with" => return self.stack_for(whom, &mut args),
                 "from" => {
                     self.carrier(&mut args)?;
                     self.slots(&mut args)?;
@@ -987,6 +1015,9 @@ impl Visitor<'_> {
                     from @ ("from" | "string") => {
                         if puts == Some(Puts::First) {
                             self.begins(&to);
+                        }
+                        if picks_map(path.text) {
+                            self.numbered_map(None);
                         }
                         let source = self.data_target(&mut args)?;
                         let taken = args.peek()?;
@@ -1167,6 +1198,10 @@ impl Visitor<'_> {
             "pages" => self.component(value, Class::Page, encoded, Lane::Books, "book.page.1"),
             "tag" => self.tag(value, None),
             "components" => self.item_components(value, None),
+            _ if value.kind() == Kind::Other && picks_map(path) => {
+                self.map_item(value);
+                Ok(())
+            }
             "" => self.tree(value, around, None),
             _ if component => self.item_component_list(&[(last.to_owned(), value)], None),
             _ if value.kind() == Kind::String => self.strays(value),
@@ -1252,6 +1287,15 @@ impl Visitor<'_> {
             }
             _ => self.others(args),
         }
+    }
+}
+
+/// Whether `path` leads to the number of a map item.
+fn picks_map(path: &str) -> bool {
+    match path_names(path).as_slice() {
+        [.., tag, map] if tag == "tag" => map == "map",
+        [.., last] => bare(last) == "map_id",
+        [] => false,
     }
 }
 

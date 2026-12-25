@@ -2,8 +2,8 @@
 
 use crate::Piece;
 
-/// In pixels: a middle, a size, and the turn as the cosine and sine of its
-/// angle, clockwise on a picture whose rows count downwards.
+/// In pixels: a middle, a size, and the turn as an angle with its cosine and
+/// sine, clockwise on a picture whose rows count downwards.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frame {
     pub x: f32,
@@ -17,28 +17,38 @@ pub(crate) struct Frame {
 
 impl Frame {
     pub fn of(piece: &Piece, width: u32, height: u32) -> Self {
-        let [left, top, right, bottom] = piece.bounds;
+        // A reader may say any number, and the right side before the left.
+        let near = |at: f32| match at.is_nan() {
+            true => 0.0,
+            false => at.clamp(-1000.0, 2000.0),
+        };
+        let [left, top, right, bottom] = piece.bounds.map(near);
+        let turn = -piece.angle % 360.0;
+        let turn = turn - 360.0 * (turn / 360.0).round();
+        let angle = if turn.is_finite() { turn } else { 0.0 };
+        let (sin, cos) = angle.to_radians().sin_cos();
         let (w, h) = (width as f32 / 1000.0, height as f32 / 1000.0);
         Frame {
             x: (left + right) / 2.0 * w,
             y: (top + bottom) / 2.0 * h,
-            width: ((right - left) * w).max(1.0),
-            height: ((bottom - top) * h).max(1.0),
-            angle: 0.0,
-            cos: 1.0,
-            sin: 0.0,
+            width: ((right - left).abs() * w).max(1.0),
+            height: ((bottom - top).abs() * h).max(1.0),
+            angle,
+            cos,
+            sin,
         }
-        .turned(-piece.angle)
     }
 
-    fn turned(self, angle: f32) -> Self {
-        let (sin, cos) = angle.to_radians().sin_cos();
-        Frame {
-            angle,
-            sin,
-            cos,
-            ..self
-        }
+    /// Whether its lines are level, as far as pixels show.
+    pub fn is_level(&self) -> bool {
+        self.angle.abs() < 1.0
+    }
+
+    /// Whether another box can be less than `reach` away.
+    pub fn is_near(&self, other: &Frame, reach: f32) -> bool {
+        let radius = |frame: &Frame| frame.width.hypot(frame.height) / 2.0;
+        let apart = (self.x - other.x).hypot(self.y - other.y);
+        apart < radius(self) + radius(other) + reach
     }
 
     /// The same middle and turn with another size.
@@ -64,16 +74,34 @@ impl Frame {
 
     /// The other way: where a place in the upright box is in the picture.
     pub fn outwards(&self, u: f32, v: f32) -> (f32, f32) {
-        (
-            self.x + u * self.cos - v * self.sin,
-            self.y + v * self.cos + u * self.sin,
-        )
+        let (x, y) = self.turned(u, v);
+        (self.x + x, self.y + y)
+    }
+
+    /// A step in the upright box as one in the picture.
+    pub fn turned(&self, u: f32, v: f32) -> (f32, f32) {
+        (u * self.cos - v * self.sin, v * self.cos + u * self.sin)
+    }
+
+    /// How far the middle of a pixel is beyond the box's sides, less than
+    /// nothing inside.
+    pub fn beyond(&self, x: u32, y: u32) -> f32 {
+        let (u, v) = self.upright(x as f32 + 0.5, y as f32 + 0.5);
+        (u.abs() - self.width / 2.0).max(v.abs() - self.height / 2.0)
     }
 
     /// Whether the middle of a pixel is in the box or `margin` around it.
     pub fn holds(&self, x: u32, y: u32, margin: f32) -> bool {
-        let (x, y) = self.upright(x as f32 + 0.5, y as f32 + 0.5);
-        x.abs() <= self.width / 2.0 + margin && y.abs() <= self.height / 2.0 + margin
+        self.beyond(x, y) <= margin
+    }
+
+    /// To which side of the box's middle a pixel is: left, right, up or down.
+    pub fn side(&self, x: u32, y: u32) -> usize {
+        let (u, v) = self.upright(x as f32 + 0.5, y as f32 + 0.5);
+        match u.abs() - self.width / 2.0 > v.abs() - self.height / 2.0 {
+            true => usize::from(u > 0.0),
+            false => 2 + usize::from(v > 0.0),
+        }
     }
 
     /// The pixels the box and `margin` around it can touch: left, top, right

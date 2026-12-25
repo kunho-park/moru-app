@@ -31,6 +31,7 @@ export type Notice = { title: Key; cause?: string; detail?: string };
 const leased: Record<string, true> = {
   review_rows: true, review_replace: true, review_edit: true, review_retranslate: true, review_commit: true,
   review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, retranslate_quote: true,
+  map_picture: true,
 };
 function jobArg(args: unknown): string | null {
   const id = (args as { id?: unknown } | null)?.id;

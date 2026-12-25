@@ -106,6 +106,10 @@ describe('Step 3 start screen facts, CTA and cap', () => {
 
     const noAi = startActionInfo(flowSamples['3-no-ai'].start!, 'ko', ko);
     expect(noAi.ctaKind).toBe('connect-ai');
+
+    const mapPicOnly = startActionInfo({ ...flowSamples['3-start-map'].start!, lines: 0, pictures: 4 }, 'ko', ko);
+    expect(mapPicOnly.headline).toContain('4');
+    expect(mapPicOnly.ctaKind).toBe('begin');
   });
 
   test('never invents a price for an unpriced preset and states exact USD cap for priced presets', () => {

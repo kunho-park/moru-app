@@ -294,7 +294,7 @@ export const flowSamples = {
   '3-start-zip': started({ pack: { ...packs[0]!, launcher: null, zip: { missingMods: 212 } }, apply: null, share: null }),
   '3-start-unreadable': started({ unreadable: ['mods/broken-lib-1.2.jar', 'kubejs/client_scripts/hud.js'] }),
   '3-start-map': started({
-    pack: ruins, lines: 664, existing: 0, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
     offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)]),
     map: {
       name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
@@ -311,6 +311,12 @@ export const flowSamples = {
   '3-behind': started({ behind: card() }),
 
   '4-starting': working({ ...idle, files: [], starting: true, stages: stages(0), at: 'brief', live: [], fixes: 0, terms: [], job: card({ progress: null, lines: null, minutesLeft: null }) }),
+  '4-pictures': working({
+    ...idle, files: [], starting: false,
+    stages: [{ id: 'pictures', state: 'doing', done: 4, total: 11 }, ...stages(0).map(s => ({ ...s, state: 'todo' as const, done: 0 }))],
+    at: 'pictures', crew: { pictures: 3, terms: 0, translate: 0, review: 0, redo: 0 }, live: [], fixes: 0, brief: null, terms: [], reading: [],
+    job: card({ id: 'job-ruins', pack: ruins, progress: 0.015, lines: null, minutesLeft: [2, 4] }),
+  }),
   '4-terms': working({
     ...idle, files: [], starting: false,
     stages: stages(1).map((s) => s.id === 'terms' ? { ...s, done: 214, total: 428 } : s),
@@ -354,7 +360,7 @@ export const flowSamples = {
     review: { rest: true, cost: paid(0.03, 0.05), problem: null } }),
   '5-done-map': ended({
     job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
-    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, pictures: 8 },
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
     samples: [

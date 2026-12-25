@@ -1,15 +1,18 @@
 <script lang="ts">
-  import { Check, ChevronDown, ChevronRight, CircleX, MapPin, Pencil, RefreshCw, TriangleAlert } from '@lucide/svelte';
+  import { Check, ChevronDown, ChevronRight, CircleAlert, CircleX, Image as ImageIcon, MapPin, Pencil, RefreshCw, TriangleAlert } from '@lucide/svelte';
   import { SvelteSet } from 'svelte/reactivity';
-  import { flowCopy } from './flowCopy';
+  import { flowCopy, fmt } from './flowCopy';
   import { rowKey, type Job, type ReviewRow } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { mapList, sceneName } from './mapCopy';
+  import { leftByKey, pictureIdOf, pictureLeftReason } from './mapPictures';
   import type { ReviewDesk } from './ReviewDesk.svelte';
   import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
+  import ReviewLook from './ReviewLook.svelte';
   import { reviewCopy } from './reviewCopy';
-  import { placeholderParts, shownText } from './reviewText';
+  import { rowLook } from './reviewLook';
+  import { issueLines, placeholderParts, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
 
   let {
@@ -36,13 +39,28 @@
   let f = $derived(flowCopy(wb.locale));
   let closed = new SvelteSet<string>();
   let anchor = $state('');
+  let inlineErrors = $state<string[]>([]);
 
-  /** A map's rows go by the scene they show in. */
+  /** A map's rows go by the picture or scene they show in. */
   function groupOf(row: ReviewRow): string {
+    const picture = pictureIdOf(row.id);
+    if (picture) return `picture ${picture}`;
     const scene = mapMode ? d.sceneAt(row) : undefined;
     return scene === undefined ? row.id.file : `scene ${scene}`;
   }
   let editing = $derived(d.editing ? d.byKey.get(d.editing) : undefined);
+  let editingLook = $derived(rowLook(editing ?? null, d, wb.locale));
+
+  $effect(() => {
+    void d.editing;
+    inlineErrors = [];
+  });
+
+  $effect(() => {
+    if (editingLook?.kind === 'picture') {
+      void d.pictures.ensure(editingLook.picture, editingLook.revision);
+    }
+  });
   const shut = (group: string) => closed.has(group) && !(editing && groupOf(editing) === group);
 
   let groups = $derived.by(() => {
@@ -85,10 +103,12 @@
   function neighbours(row: ReviewRow): { prev: ReviewRow | null; next: ReviewRow | null } {
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
+    const pic = pictureIdOf(row.id);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
     const k = rowKey(row.id);
-    const idx = list.findIndex((item) => rowKey(item.id) === k);
+    const idx = scope.findIndex((item) => rowKey(item.id) === k);
     if (idx < 0) return { prev: null, next: null };
-    return { prev: list[idx - 1] ?? null, next: list[idx + 1] ?? null };
+    return { prev: scope[idx - 1] ?? null, next: scope[idx + 1] ?? null };
   }
 
   function select(row: ReviewRow, checked: boolean, range: boolean) {
@@ -116,6 +136,15 @@
       d.editing = null;
     });
   }
+
+  /** Commit a picture row in place so the picture beside it redraws right away. */
+  async function applyInline(r: ReviewRow) {
+    inlineErrors = [];
+    const issues = await d.commitEdits([{ id: r.id, text: d.editText }]);
+    if (issues.length > 0) {
+      inlineErrors = issues.map(msg => issueLines([msg], t, r.source_text, msg)[0] ?? msg);
+    }
+  }
 </script>
 
 <div class="review-list">
@@ -137,18 +166,26 @@
 
   {#each groups as [group, items] (group)}
     {@const file = items[0]!.row.id.file}
-    {@const scene = group === file ? undefined : d.scenes[d.sceneAt(items[0]!.row)!]}
-    {@const info = scene ? undefined : fileStats.get(file)}
+    {@const picId = group.startsWith('picture ') ? group.slice('picture '.length) : null}
+    {@const picNum = picId ? d.pictureGroups.findIndex(item => item.picture === picId) + 1 : 0}
+    {@const scene = !picId && group !== file ? d.scenes[d.sceneAt(items[0]!.row)!] : undefined}
+    {@const info = scene || picId ? undefined : fileStats.get(file)}
     {@const mapScene = (scene && sceneName(scene, wb.locale)) ?? mapList(file, wb.locale)}
-    {@const title = mapScene ?? d.places.get(file)?.name ?? laneName(file, wb.locale)}
+    {@const title = picId && picNum > 0
+      ? fmt(t.pictureTitle, { n: wb.number(picNum) })
+      : mapScene ?? d.places.get(file)?.name ?? laneName(file, wb.locale)}
     <div class="file-group">
       <button type="button" class="review-group-head" aria-expanded={!shut(group)}
         onclick={() => shut(group) ? closed.delete(group) : closed.add(group)}>
         <span class="group-left">
           {#if shut(group)}<ChevronRight size={15} aria-hidden="true" />{:else}<ChevronDown size={15} aria-hidden="true" />{/if}
-          {#if mapMode || mapScene}<MapPin size={14} class="cream-ic" aria-hidden="true" />{/if}
+          {#if picId}<ImageIcon size={14} class="cream-ic" aria-hidden="true" />{:else if mapMode || mapScene}<MapPin size={14} class="cream-ic" aria-hidden="true" />{/if}
           <strong>{title}</strong>
-          <code class="group-path" title={file}>{file}</code>
+          {#if picId}
+            <span class="group-meta">{fmt(t.rows, { n: wb.number(items.length) })}</span>
+          {:else}
+            <code class="group-path" title={file}>{file}</code>
+          {/if}
         </span>
         <span class="group-stats">
           {#if info?.failed}<span class="danger-text">{wb.text.failed} {wb.number(info.failed)}</span>{/if}
@@ -220,6 +257,8 @@
             </button>
 
             {#if isOpen}
+              {@const look = editingLook}
+              {@const undrawn = look?.kind === 'picture' ? leftByKey(look.entry?.data).get(r.id.key) ?? null : null}
               <div class="review-open-editor">
                 {#if adj?.prev}
                   <div class="neighbour-line">
@@ -229,35 +268,70 @@
                   </div>
                 {/if}
 
-                <textarea
-                  class="text-input edit-area"
-                  {@attach reveal}
-                  aria-label={`${wb.text.edit} · ${r.id.key}`}
-                  bind:value={d.editText}
-                  disabled={!!d.busy}
-                  rows="3"
-                  lang={job.target.replaceAll('_', '-')}
-                  onkeydown={(e) => {
-                    if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); d.editing = null; }
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); prepare(r); }
-                  }}
-                ></textarea>
+                <div class={['editor-body', { 'has-look': Boolean(look) }]}>
+                  {#if look}
+                    <div class="editor-look">
+                      <ReviewLook {look} locale={wb.locale} maxHeight={260} compact deskBusy={!!d.busy} showLeftSummary={false} />
+                    </div>
+                  {/if}
 
-                <div class="editor-actions">
-                  <button type="button" class="btn btn-sm btn-primary" disabled={!!d.busy} onclick={() => prepare(r)}>
-                    {wb.text.preview}
-                  </button>
-                  <button type="button" class="btn btn-sm btn-secondary" disabled={!!d.busy || job.is_mock}
-                    onclick={() => void d.retranslate([r])}>
-                    <RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}
-                  </button>
-                  {#if !job.is_mock}<RetranslatePrice {wb} {d} rows={[r]} />{/if}
-                  <button type="button" class="btn btn-sm btn-ghost" disabled={!!d.busy} onclick={() => void d.keepSource([r])}>
-                    {t.keepSource}
-                  </button>
-                  <button type="button" class="btn btn-sm btn-ghost end" disabled={!!d.busy} onclick={() => (d.editing = null)}>
-                    {wb.text.cancel}
-                  </button>
+                  <div class="editor-fields">
+                    {#if undrawn}
+                      <div class="editor-warn" role="status">
+                        <TriangleAlert size={14} class="warning-text" aria-hidden="true" />
+                        <span>{t.pictureNotDrawn} · {pictureLeftReason(undrawn, wb.locale)}</span>
+                      </div>
+                    {/if}
+
+                    <textarea
+                      class="text-input edit-area"
+                      {@attach reveal}
+                      aria-label={`${wb.text.edit} · ${r.id.key}`}
+                      bind:value={d.editText}
+                      disabled={!!d.busy}
+                      rows="3"
+                      lang={job.target.replaceAll('_', '-')}
+                      onkeydown={(e) => {
+                        if (e.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Escape') { e.preventDefault(); d.editing = null; }
+                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                          e.preventDefault();
+                          if (look?.kind === 'picture') void applyInline(r);
+                          else prepare(r);
+                        }
+                      }}
+                    ></textarea>
+
+                    {#if inlineErrors.length > 0}
+                      <div class="editor-err" role="alert">
+                        <CircleAlert size={14} class="danger-text" aria-hidden="true" />
+                        <span>{inlineErrors.join(' · ')}</span>
+                      </div>
+                    {/if}
+
+                    <div class="editor-actions">
+                      {#if look?.kind === 'picture'}
+                        <button type="button" class="btn btn-sm btn-primary" disabled={!!d.busy} onclick={() => void applyInline(r)}>
+                          <Check size={14} aria-hidden="true" />{t.pictureApply}
+                        </button>
+                      {:else}
+                        <button type="button" class="btn btn-sm btn-primary" disabled={!!d.busy} onclick={() => prepare(r)}>
+                          {wb.text.preview}
+                        </button>
+                      {/if}
+                      <button type="button" class="btn btn-sm btn-secondary" disabled={!!d.busy || job.is_mock}
+                        onclick={() => void d.retranslate([r])}>
+                        <RefreshCw size={14} aria-hidden="true" />{wb.text.retranslate}
+                      </button>
+                      {#if !job.is_mock}<RetranslatePrice {wb} {d} rows={[r]} />{/if}
+                      <button type="button" class="btn btn-sm btn-ghost" disabled={!!d.busy} onclick={() => void d.keepSource([r])}>
+                        {t.keepSource}
+                      </button>
+                      <button type="button" class="btn btn-sm btn-ghost end" disabled={!!d.busy} onclick={() => (d.editing = null)}>
+                        {wb.text.cancel}
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 {#if adj?.next}
@@ -310,6 +384,7 @@
   .group-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
   .group-left strong { color: var(--fg); font-size: var(--fs-sm); font-weight: 650; flex: none; }
   .group-path { font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .group-meta { font-size: var(--fs-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   .group-stats { display: inline-flex; gap: 8px; flex: none; font-variant-numeric: tabular-nums; }
   .group-left :global(.cream-ic) { color: var(--cream); flex: none; }
 
@@ -358,7 +433,16 @@
     gap: 10px;
   }
   .edit-area { min-height: 82px; resize: vertical; background: var(--bg-deep); }
-  .editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .editor-body { display: flex; flex-direction: column; gap: 10px; }
+  .editor-body.has-look { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(280px, 1.08fr); gap: 14px; align-items: start; }
+  .editor-look, .editor-fields { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .editor-warn, .editor-err { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: var(--radius-control); font-size: var(--fs-xs); color: var(--fg-2); }
+  .editor-warn { background: var(--warn-soft); }
+  .editor-err { background: var(--danger-soft); color: var(--danger); }
+  .editor-warn :global(svg), .editor-err :global(svg) { flex: none; margin-top: 2px; }
+  .editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .editor-actions :global(.btn-sm) { padding: 0 11px; }
+  .editor-actions :global(.btn-ghost.btn-sm) { padding: 0 8px; }
   .editor-actions .end { margin-inline-start: auto; }
 
   .neighbour-line {
@@ -376,6 +460,7 @@
   @media (max-width: 780px) {
     .list-head { display: none; }
     .row-content-btn { grid-template-columns: minmax(0, 1fr); }
+    .editor-body.has-look { grid-template-columns: minmax(0, 1fr); }
     .neighbour-line { grid-template-columns: 52px minmax(0, 1fr); }
     .nb-dst { grid-column: 2; }
   }

@@ -29,12 +29,19 @@ pub struct RunArgs {
     /// `{"turns": [...], "then": "echo"}`).
     #[arg(long)]
     pub mock: Option<PathBuf>,
-    /// Do not fetch vanilla terms. Model calls are unaffected.
+    /// Do not fetch vanilla terms or the fonts for words in pictures. Model
+    /// calls are unaffected.
     #[arg(long)]
     pub offline: bool,
     /// Progress as JSON lines on stdout instead of text on stderr.
     #[arg(long)]
     pub json: bool,
+}
+
+impl RunArgs {
+    pub fn fetches_nothing(&self) -> bool {
+        self.offline || self.mock.is_some()
+    }
 }
 
 pub fn model_id(id: &str, option: &str) -> Result<String, String> {
@@ -210,7 +217,7 @@ pub fn run(job: &mut JobDir, inputs: &Inputs<'_>, args: &RunArgs) -> Result<Lane
     let glossary = moru_runtime::prepare_job_glossary_controlled(
         inputs.data,
         job,
-        args.offline || args.mock.is_some(),
+        args.fetches_nothing(),
         inputs.files,
         || false,
     )?

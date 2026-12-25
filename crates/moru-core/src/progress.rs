@@ -70,6 +70,11 @@ pub(crate) trait Observer: Sync {
         Ok(())
     }
     fn begin(&self, _phase: ScanPhase, _total: Option<usize>) {}
+    /// Whether a document of a map, or a chunk, is looked through for what is
+    /// in these bytes of it.
+    fn wants(&self, _bytes: &[u8]) -> bool {
+        true
+    }
     #[cfg(feature = "native")]
     fn found(&self, _read: &[crate::scanner::TranslationFile]) {}
     fn advance(&self) {}

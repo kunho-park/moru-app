@@ -354,7 +354,8 @@ async fn what_is_put_in_by_hand_is_told_as_in_the_game() {
 async fn a_window_that_reads_the_rows_stands_in_the_way_of_nothing() {
     let done = Finished::new().await;
     let path = done.wb.open_job(&done.id).unwrap().dir.join("review.lock");
-    let options = || File::options().create(true).append(true).open(&path);
+    // Windows locks a file only through a handle that may read it.
+    let options = || File::options().read(true).write(true).open(&path);
     let reading = options().unwrap();
     reading.lock_shared().unwrap();
     done.wb.finish_due(now_ms()).await;

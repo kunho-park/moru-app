@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use moru_core::archive::split_member;
-use moru_core::jar::HardcodedMod;
 use moru_runtime::mods::{self, Identities};
 use moru_runtime::{ModShare, PendingMods};
 use moru_translate::review::{Review, ReviewFilter};
@@ -21,7 +20,7 @@ use uuid::Uuid;
 
 use super::Publication;
 use crate::jobs::hardcoded_short as short;
-use crate::jobs::hardcoded_utf16_prefix as utf16_prefix;
+use crate::jobs::{Hardcoded, REPORTED_SAMPLES, hardcoded_utf16_prefix as utf16_prefix};
 use crate::updater::Busy;
 use crate::{Lease, VERSION, Workbench, blocking, detail, lock, write_json};
 
@@ -39,7 +38,6 @@ impl ModShares {
 /// The site takes 20 reports an hour from an installation; leave room for
 /// the error reports of the same run.
 const MAX_HARDCODED_REPORTS: usize = 15;
-const MAX_SAMPLES: usize = 10;
 const SAMPLE_CHARS: usize = 300;
 
 /// The jar `path` names a member of, as the scan names jars.
@@ -153,11 +151,16 @@ impl Workbench {
     pub(crate) async fn hardcoded_reports(
         &self,
         job: &JobDir,
-        hardcoded: &[HardcodedMod],
+        hardcoded: &[Hardcoded],
         web: &WebClient,
         installation: Uuid,
     ) -> Vec<AppReport> {
-        let jars: Vec<String> = hardcoded.iter().map(|found| found.jar.clone()).collect();
+        // A jar inside another is no file of the instance, and its project is
+        // not the outer one's.
+        let files = hardcoded
+            .iter()
+            .filter(|found| split_member(&found.jar).is_none());
+        let jars: Vec<String> = files.map(|found| found.jar.clone()).collect();
         let identities = self
             .identify_jars(Path::new(&job.record.modpack), &jars, web)
             .await;
@@ -173,7 +176,7 @@ impl Workbench {
 
 /// Stable per mod id and version, so the site counts a mod version once
 /// however many packs and runs report it.
-pub(crate) fn hardcoded_fingerprint(found: &HardcodedMod) -> String {
+pub(crate) fn hardcoded_fingerprint(found: &Hardcoded) -> String {
     let version = found
         .version
         .as_deref()
@@ -195,80 +198,72 @@ pub(crate) fn hardcoded_fingerprint(found: &HardcodedMod) -> String {
 /// One report per mod, the mods with the most such text first. Samples are
 /// the mod's own strings, short; nothing local is attached.
 pub(crate) fn hardcoded_reports(
-    hardcoded: &[HardcodedMod],
+    hardcoded: &[Hardcoded],
     identities: &Identities,
     installation: Uuid,
     source: &str,
     target: &str,
 ) -> Vec<AppReport> {
-    let mut mods: Vec<&HardcodedMod> = hardcoded.iter().filter(|found| found.count > 0).collect();
-    mods.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.mod_id.cmp(&b.mod_id)));
-    mods.into_iter()
-        .take(MAX_HARDCODED_REPORTS)
-        .map(|found| {
-            let mut report = AppReport::new(
-                ReportKind::Untranslatable,
-                hardcoded_fingerprint(found),
-                installation,
-                VERSION.to_owned(),
-                format!(
-                    "{} display strings are compiled into the mod's classes",
-                    found.count
-                ),
-            );
-            report.phase = Some("scan".into());
-            report.file = Some(utf16_prefix(&found.jar, 500));
-            report.source_lang = Some(source.to_owned());
-            report.target_lang = Some(target.to_owned());
-            report.r#mod = Some(ReportMod {
-                id: Some(utf16_prefix(&found.mod_id, 100)),
-                version: found
-                    .version
-                    .as_deref()
-                    .map(|version| utf16_prefix(version, 100)),
-                curseforge_id: identities
-                    .found
-                    .get(&found.jar)
-                    .map(|identity| identity.project_id),
-            });
-            report.untranslatable = Some(Untranslatable {
-                hardcoded: Some(found.count as u64),
-                samples: found
-                    .strings
-                    .iter()
-                    .take(MAX_SAMPLES)
-                    .map(|string| short(&string.text, SAMPLE_CHARS))
-                    .filter(|sample| !sample.is_empty())
-                    .collect(),
-                ..Untranslatable::default()
-            });
-            report
-        })
-        .collect()
+    let mods = hardcoded.iter().take(MAX_HARDCODED_REPORTS);
+    mods.map(|found| {
+        let mut report = AppReport::new(
+            ReportKind::Untranslatable,
+            hardcoded_fingerprint(found),
+            installation,
+            VERSION.to_owned(),
+            format!(
+                "{} display strings are compiled into the mod's classes",
+                found.count
+            ),
+        );
+        report.phase = Some("scan".into());
+        report.file = Some(utf16_prefix(&found.jar, 500));
+        report.source_lang = Some(source.to_owned());
+        report.target_lang = Some(target.to_owned());
+        report.r#mod = Some(ReportMod {
+            id: Some(utf16_prefix(&found.mod_id, 100)),
+            version: found
+                .version
+                .as_deref()
+                .map(|version| utf16_prefix(version, 100)),
+            curseforge_id: identities
+                .found
+                .get(&found.jar)
+                .map(|identity| identity.project_id),
+        });
+        report.untranslatable = Some(Untranslatable {
+            hardcoded: Some(found.count as u64),
+            samples: found
+                .samples
+                .iter()
+                .take(REPORTED_SAMPLES)
+                .map(|text| short(text, SAMPLE_CHARS))
+                .filter(|sample| !sample.is_empty())
+                .collect(),
+            ..Untranslatable::default()
+        });
+        report
+    })
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use moru_core::jar::{HardcodedKind, HardcodedString};
     use moru_runtime::mods::{IdentitySource, ModIdentity};
 
     use super::*;
 
-    fn found(mod_id: &str, version: Option<&str>, texts: usize) -> HardcodedMod {
-        HardcodedMod {
+    fn found(mod_id: &str, version: Option<&str>, texts: usize) -> Hardcoded {
+        Hardcoded {
             mod_id: mod_id.to_owned(),
             jar: format!("mods/{mod_id}-2.0.jar"),
             version: version.map(str::to_owned),
-            strings: (0..texts)
-                .map(|i| HardcodedString {
-                    text: format!("Logbook page {i}\n{}", "and more words ".repeat(30)),
-                    class_name: "com/example/Books.class".to_owned(),
-                    kind: HardcodedKind::Component,
-                })
-                .collect(),
             count: texts,
+            samples: (0..texts)
+                .map(|i| format!("Logbook page {i}\n{}", "and more words ".repeat(30)))
+                .collect(),
         }
     }
 
@@ -289,7 +284,7 @@ mod tests {
         };
         let installation = Uuid::new_v4();
         let reports = hardcoded_reports(
-            &[found("tiny", None, 1), found("books", Some("2.0"), 14)],
+            &[found("books", Some("2.0"), 14), found("tiny", None, 1)],
             &identities,
             installation,
             "en_us",
@@ -330,7 +325,7 @@ mod tests {
         // Without a declared version the jar's name stands in.
         assert_ne!(
             hardcoded_fingerprint(&found("books", None, 1)),
-            hardcoded_fingerprint(&HardcodedMod {
+            hardcoded_fingerprint(&Hardcoded {
                 jar: "mods/books-3.0.jar".into(),
                 ..found("books", None, 1)
             })
@@ -339,7 +334,8 @@ mod tests {
 
     #[test]
     fn the_report_cap_keeps_the_biggest_mods() {
-        let many: Vec<HardcodedMod> = (1..=20)
+        let many: Vec<Hardcoded> = (1..=20)
+            .rev()
             .map(|i| found(&format!("mod{i}"), Some("1"), i))
             .collect();
         let reports = hardcoded_reports(

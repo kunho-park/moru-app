@@ -53,7 +53,8 @@ pub use after::FinishStep;
 pub(crate) use after::{AfterView, Finishing};
 pub use facts::{JobFacts, Sample};
 pub(crate) use hardcoded::{
-    HardcodedView, short as hardcoded_short, utf16_prefix as hardcoded_utf16_prefix,
+    Hardcoded, HardcodedView, REPORTED_SAMPLES, short as hardcoded_short,
+    utf16_prefix as hardcoded_utf16_prefix,
 };
 pub use keeper::JobsEvent;
 pub(crate) use keeper::{Keeper, Now};
@@ -179,7 +180,7 @@ pub(crate) struct Scan {
     left_unsupported: Vec<String>,
     pub(crate) manual_review: Vec<String>,
     pub(crate) version: Option<String>,
-    pub(crate) hardcoded: Vec<moru_core::jar::HardcodedMod>,
+    pub(crate) hardcoded: Vec<Hardcoded>,
     /// The whole pack by mod and kind, and what a scope names its mods by.
     units: Vec<Unit>,
     mods: Vec<ModJar>,
@@ -238,7 +239,7 @@ impl Scan {
             unsupported,
             manual_review,
             version,
-            hardcoded: scan.hardcoded,
+            hardcoded: hardcoded::hardcoded(&scan.code),
             units,
             mods: scan.mods,
             target: scan.target_locale,
@@ -359,7 +360,7 @@ impl Workbench {
         // source; a translation from another language reads it as it is.
         let originals = self.originals_of(folder, &pair.source)?;
         let scanner = Scanner::new(&pair.source, &pair.target, &[])
-            .with_hardcoded_text(true)
+            .with_code_text(true)
             .with_pictures(true);
         let scan = match scanner.scan_controlled_over(
             folder,

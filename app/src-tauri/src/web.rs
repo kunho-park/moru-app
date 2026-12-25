@@ -10,7 +10,6 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use moru_core::jar::HardcodedMod;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
 use moru_runtime::{JobPublication, ModShare, ModShareOutcome, PublishError};
 use moru_translate::review::Withheld;
@@ -23,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::jobs::{check_source, moved_on, stamp};
+use crate::jobs::{Hardcoded, check_source, moved_on, stamp};
 use crate::locations::identity::pack_identity;
 use crate::locations::label;
 use crate::prompts::Lang;
@@ -920,7 +919,7 @@ impl Workbench {
         job: &JobDir,
         failed: usize,
         unsupported: usize,
-        hardcoded: &[HardcodedMod],
+        hardcoded: &[Hardcoded],
     ) -> Result<(), String> {
         if self.web_origin().is_none() || self.is_example(job) || self.is_mock(job) {
             return Ok(());

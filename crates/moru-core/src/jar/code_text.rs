@@ -1,0 +1,488 @@
+//! Text a mod has written in its code, where its own language files don't
+//! reach: `Component.literal("Only Minecarts can be coupled")`.
+//!
+//! A jar holds thousands of strings and nearly all of them are for programs.
+//! So the code is followed ([`flow`]): a text counts when a way leads from it
+//! to a call that puts it on the screen. The game mod shows a translation
+//! only where such a text is drawn, so one found too many is a line nobody
+//! sees, and what is found is taken broadly.
+
+mod flow;
+mod opcodes;
+mod shape;
+mod uses;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::class_file::{self, ClassFile};
+use crate::archive::Archive;
+
+const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
+/// What Forge and NeoForge call a mod by; the last is up to 1.7.
+const MOD: [&str; 3] = [
+    "Lnet/minecraftforge/fml/common/Mod;",
+    "Lnet/neoforged/fml/common/Mod;",
+    "Lcpw/mods/fml/common/Mod;",
+];
+
+/// Real class files are far smaller; a larger member is not worth reading.
+const CLASS_LIMIT: u64 = 16 * 1024 * 1024;
+/// The classes of one jar; the largest mods have a third of it.
+const CLASSES_LIMIT: usize = 256 * 1024 * 1024;
+const LANG_LIMIT: u64 = 32 * 1024 * 1024;
+const METADATA_LIMIT: u64 = 1024 * 1024;
+/// Jars within a jar: how large, how many, and how deep.
+const NESTED_LIMIT: u64 = 128 * 1024 * 1024;
+const NESTED_COUNT: usize = 256;
+const NESTED_DEPTH: usize = 3;
+/// The texts and their bytes kept for one mod. The largest found has 1,100.
+const MAX_TEXTS: usize = 20_000;
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// So many single words in one method are a table: syllables that names are
+/// made of, chemical elements, keys of a keyboard.
+const TABLE: usize = 40;
+/// A mod with so many texts that its own language file has too writes that
+/// file with its code, and shows what is in the file.
+const MADE_BY_CODE: usize = 50;
+
+/// Who reads a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextUse {
+    /// Everybody who plays.
+    Shown,
+    /// Whoever looks for a bug: F3, commands for testing.
+    Debug,
+    /// Whoever edits a setting's file, where it stands as a comment.
+    Setting,
+}
+
+/// One English text in the code of a mod.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeText {
+    /// With `%s` for each value of a joined one: `Speed: %s` for
+    /// `"Speed: " + speed`. A text the code formats stays as it is written.
+    pub text: String,
+    #[serde(rename = "use")]
+    pub used: TextUse,
+    /// Where it is written first: `com/simibubi/create/Create`, `onLoad`.
+    pub class: String,
+    pub method: String,
+    /// What it is a part of where the code puts several together, with `%s`
+    /// for the values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<String>,
+}
+
+/// A mod with text in its code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeMod {
+    /// The first ID the jar declares, which the loader goes by too.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The jar it is in: from [`find`] below the jar that was looked through,
+    /// empty for that jar itself; from a scan below the modpack.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jar: String,
+    /// By where they are written.
+    pub texts: Vec<CodeText>,
+}
+
+/// The key a text in code has in the language files of its mod.
+pub fn key(mod_id: &str, text: &str) -> String {
+    format!(
+        "moru.{mod_id}.{:016x}",
+        xxhash_rust::xxh3::xxh3_64(text.as_bytes())
+    )
+}
+
+/// Libraries that many jars bring along. What they do is known by their
+/// names, and they show nothing by themselves.
+static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:kotlinx?|scala|javax|jakarta|imgui|oshi|joptsimple|org/(?:apache|slf4j|objectweb|antlr|joml|checkerframework|jetbrains|intellij|spongepowered|reactivestreams|jline|graalvm|w3c|xml|json|yaml|sqlite|tukaani|lwjgl)|com/(?:google|mojang|electronwill|fasterxml|typesafe|sun|ibm|oracle|llamalad7)|io/netty|it/unimi)/",
+    )
+    .expect("library pattern compiles")
+});
+
+/// Classes nobody meets in play.
+static FOR_DEVELOPERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|/)(?:gametests?|tests?|testplots|datagen|debug)/|(?:Test|Tests|TestPlots?|GameTest\w*|Debug\w*Command)$")
+        .expect("developer pattern compiles")
+});
+
+/// The texts in the code of the jar's mod and of the mods in jars inside it,
+/// each mod by itself. `None` once `interrupted` says so. What can't be read
+/// is left out: this is never a reason for a scan to fail.
+pub fn find<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    source_locale: &str,
+    interrupted: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<CodeMod>> {
+    let mut found = Vec::new();
+    find_in(
+        zip,
+        source_locale,
+        interrupted,
+        String::new(),
+        NESTED_DEPTH,
+        &mut found,
+    )?;
+    Some(found)
+}
+
+fn find_in<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    source_locale: &str,
+    interrupted: &(dyn Fn() -> bool + Sync),
+    inside: String,
+    deeper: usize,
+    found: &mut Vec<CodeMod>,
+) -> Option<()> {
+    let names: Vec<(usize, String)> = (0..zip.member_count())
+        .filter_map(|index| Some((index, zip.member_name(index)?.into_owned())))
+        .collect();
+    let mut classes = Vec::new();
+    let mut room = CLASSES_LIMIT;
+    let is_class = |name: &str| {
+        name.ends_with(".class") && !name.starts_with("META-INF/") && !LIBRARY.is_match(name)
+    };
+    for (index, _) in names.iter().filter(|(_, name)| is_class(name)) {
+        if interrupted() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if zip
+            .read_index_into(*index, &mut bytes, CLASS_LIMIT.min(room as u64))
+            .is_ok()
+        {
+            room -= bytes.len();
+            classes.push(bytes);
+        }
+    }
+    if !classes.is_empty() {
+        let texts = texts_of(zip, &names, &classes, source_locale, interrupted)?;
+        if let Some((id, version, texts)) = texts {
+            found.push(CodeMod {
+                id,
+                version,
+                jar: inside.clone(),
+                texts,
+            });
+        }
+    }
+    drop(classes);
+    let Some(deeper) = deeper.checked_sub(1) else {
+        return Some(());
+    };
+    let is_nested = |name: &str| {
+        name.ends_with(".jar")
+            && (name.starts_with("META-INF/jarjar/") || name.starts_with("META-INF/jars/"))
+    };
+    for (index, name) in names
+        .iter()
+        .filter(|(_, name)| is_nested(name))
+        .take(NESTED_COUNT)
+    {
+        if interrupted() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if zip
+            .read_index_into(*index, &mut bytes, NESTED_LIMIT)
+            .is_err()
+        {
+            continue;
+        }
+        if let Ok(mut nested) = Archive::from_bytes(bytes) {
+            let inside = if inside.is_empty() {
+                name.clone()
+            } else {
+                crate::archive::member_path(&inside, name)
+            };
+            find_in(
+                &mut nested,
+                source_locale,
+                interrupted,
+                inside,
+                deeper,
+                found,
+            )?;
+        }
+    }
+    Some(())
+}
+
+type OfOneMod = (String, Option<String>, Vec<CodeText>);
+
+fn texts_of<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    names: &[(usize, String)],
+    classes: &[Vec<u8>],
+    source_locale: &str,
+    interrupted: &(dyn Fn() -> bool + Sync),
+) -> Option<Option<OfOneMod>> {
+    let classes: Vec<ClassFile> = classes
+        .iter()
+        .filter_map(|bytes| ClassFile::read(bytes, |desc| desc == MIXIN || MOD.contains(&desc)))
+        .collect();
+    let declared = declared_mod(zip).or_else(|| Some((annotated_mod(&classes)?, None)));
+    // A plain library: no loader knows it as a mod, so nobody asks for its rows.
+    let Some((id, version)) = declared else {
+        return Some(None);
+    };
+    let lang = Lang::read(zip, names, source_locale);
+    let mut texts: Vec<(TextUse, flow::Text)> = flow::texts(&classes, interrupted)?
+        .into_iter()
+        .filter_map(|text| Some((used(&text, &lang)?, text)))
+        .collect();
+    let mut words: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut known = 0;
+    for (_, text) in &texts {
+        *words.entry((text.class, text.method)).or_default() +=
+            usize::from(shape::is_single(&text.text));
+        known += usize::from(lang.texts.contains(text.text.as_ref()));
+    }
+    texts.retain(|(_, text)| {
+        !(shape::is_single(&text.text) && words[&(text.class, text.method)] >= TABLE
+            || known >= MADE_BY_CODE && lang.texts.contains(text.text.as_ref()))
+    });
+    let mut rows: Vec<CodeText> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    let mut room = MAX_TEXT_BYTES;
+    for (used, text) in texts {
+        for row in row_texts(&text) {
+            if let Some(&at) = known.get(&row) {
+                let row = &mut rows[at];
+                row.used = row.used.min(used);
+                continue;
+            }
+            if rows.len() == MAX_TEXTS || row.len() > room {
+                return Some(Some((id, version, rows)));
+            }
+            room -= row.len();
+            known.insert(row.clone(), rows.len());
+            rows.push(CodeText {
+                text: row,
+                used,
+                class: text.class.to_owned(),
+                method: text.method.to_owned(),
+                whole: text.whole.as_deref().map(framed),
+            });
+        }
+    }
+    Some((!rows.is_empty()).then_some((id, version, rows)))
+}
+
+/// Who reads a text, `None` for one that no way leads from to the screen or
+/// that has nothing to translate.
+fn used(text: &flow::Text, lang: &Lang) -> Option<TextUse> {
+    let is = |uses| text.uses & uses != 0;
+    // Told apart from others somewhere on its way.
+    let is_told = is(uses::KEY | uses::READ | uses::COMPARED | uses::FORMAT);
+    let used = if is(uses::SETTING) && (is_told || !is(uses::SHOWN)) {
+        TextUse::Setting
+    } else if is(uses::SHOWN) {
+        TextUse::Shown
+    } else if is(uses::KEY) && text.text.contains(' ') && !lang.keys.contains(text.text.as_ref()) {
+        // Shown as it is, for want of a line with this key.
+        TextUse::Shown
+    } else if is(uses::DEBUG) {
+        TextUse::Debug
+    } else {
+        return None;
+    };
+    if is(uses::KEY) && lang.keys.contains(text.text.as_ref())
+        || !shape::is_translatable(&text.text)
+    {
+        return None;
+    }
+    // The program has such a word as a name, even where it shows it too.
+    if is_told && shape::is_single(&text.text) && !shape::is_word(&text.text) {
+        return None;
+    }
+    let class = text.class.split('$').next().unwrap_or(text.class);
+    Some(
+        if used == TextUse::Shown && FOR_DEVELOPERS.is_match(class) {
+            TextUse::Debug
+        } else {
+            used
+        },
+    )
+}
+
+/// A joined text as a row has it: `%s` for a value and `%%` for a percent
+/// sign. The mod makes the same out of what the class has.
+fn framed(text: &str) -> String {
+    text.replace('%', "%%").replace('\u{1}', "%s")
+}
+
+/// The rows a text makes: one, or the texts in it when it is written as the
+/// JSON of a component, which the game reads and shows one by one.
+fn row_texts(text: &flow::Text) -> Vec<String> {
+    let raw = text.text.as_ref();
+    if raw.trim_start().starts_with(['{', '['])
+        && let Ok(json) = serde_json::from_str::<Value>(raw)
+    {
+        let mut texts = Vec::new();
+        component_texts(&json, &mut texts);
+        texts.retain(|text| shape::is_translatable(text));
+        return texts;
+    }
+    vec![if raw.contains('\u{1}') {
+        framed(raw)
+    } else {
+        raw.to_owned()
+    }]
+}
+
+fn component_texts(json: &Value, texts: &mut Vec<String>) {
+    match json {
+        Value::String(text) => texts.push(text.clone()),
+        Value::Array(items) => items.iter().for_each(|item| component_texts(item, texts)),
+        Value::Object(component) => {
+            for (key, value) in component {
+                match (key.as_str(), value) {
+                    ("text" | "fallback", Value::String(text)) => texts.push(text.clone()),
+                    ("extra" | "with" | "contents", value) => component_texts(value, texts),
+                    ("hoverEvent" | "hover_event", Value::Object(_)) => {
+                        component_texts(value, texts)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The mod's own language file.
+#[derive(Default)]
+struct Lang {
+    keys: HashSet<String>,
+    texts: HashSet<String>,
+}
+
+impl Lang {
+    fn read<R: Read + Seek>(zip: &mut Archive<R>, names: &[(usize, String)], locale: &str) -> Self {
+        let mut lang = Lang::default();
+        let files = names.iter().filter(|(_, name)| {
+            let Some((stem, "json" | "lang")) = name.rsplit_once('.') else {
+                return false;
+            };
+            name.starts_with("assets/")
+                && stem
+                    .rsplit_once("/lang/")
+                    .is_some_and(|(_, file)| file.eq_ignore_ascii_case(locale))
+        });
+        for (index, name) in files {
+            let mut bytes = Vec::new();
+            if zip.read_index_into(*index, &mut bytes, LANG_LIMIT).is_err() {
+                continue;
+            }
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            if name.ends_with(".json") {
+                for (key, text) in
+                    serde_json::from_slice::<BTreeMap<String, Value>>(bytes).unwrap_or_default()
+                {
+                    lang.keys.insert(key);
+                    if let Value::String(text) = text {
+                        lang.texts.insert(text);
+                    }
+                }
+            } else {
+                for (key, text) in String::from_utf8_lossy(bytes)
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                {
+                    lang.keys.insert(key.to_owned());
+                    lang.texts.insert(text.to_owned());
+                }
+            }
+        }
+        lang
+    }
+}
+
+/// The ID in the annotation Forge finds a mod by, for jars that declare none.
+fn annotated_mod(classes: &[ClassFile]) -> Option<String> {
+    let mut annotations = classes.iter().flat_map(|class| &class.annotations);
+    annotations.find_map(|annotation| {
+        let (_, id) = annotation.values.iter().find(|(name, _)| {
+            MOD.contains(&annotation.desc) && matches!(*name, "modid" | "value")
+        })?;
+        match id {
+            class_file::Value::Text(id) if !id.is_empty() => Some(id.clone().into_owned()),
+            _ => None,
+        }
+    })
+}
+
+/// The first mod the loader metadata of a jar declares, with its version. A
+/// Forge `${file.jarVersion}` is the one in the manifest.
+pub fn declared_mod<R: Read + Seek>(zip: &mut Archive<R>) -> Option<(String, Option<String>)> {
+    let mut read = |name: &str| zip.read_capped(name, METADATA_LIMIT).ok().flatten();
+    let json = |bytes: Vec<u8>| -> Option<Value> {
+        serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok()
+    };
+    let version = |version: Option<&str>| {
+        let version = version?.trim();
+        (!version.is_empty() && !version.contains("${")).then(|| version.to_owned())
+    };
+    for entry in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
+        let Some(bytes) = read(entry) else {
+            continue;
+        };
+        let Ok(data) = crate::text::decode(&bytes).parse::<toml::Table>() else {
+            continue;
+        };
+        let mods = data.get("mods").and_then(toml::Value::as_array);
+        let Some(first) = mods
+            .and_then(|mods| mods.first())
+            .and_then(toml::Value::as_table)
+        else {
+            continue;
+        };
+        let field = |name| first.get(name).and_then(toml::Value::as_str);
+        let Some(id) = field("modId") else {
+            continue;
+        };
+        let declared = field("version");
+        if declared.is_some_and(|version| version.trim() == "${file.jarVersion}") {
+            let manifest = read("META-INF/MANIFEST.MF").map(|bytes| crate::text::decode(&bytes));
+            let of_jar = manifest.iter().flat_map(|manifest| manifest.lines());
+            let of_jar = of_jar
+                .filter_map(|line| line.strip_prefix("Implementation-Version:"))
+                .next();
+            return Some((id.to_owned(), version(of_jar)));
+        }
+        return Some((id.to_owned(), version(declared)));
+    }
+    if let Some(fabric) = read("fabric.mod.json").and_then(json)
+        && let Some(id) = fabric["id"].as_str()
+    {
+        return Some((id.to_owned(), version(fabric["version"].as_str())));
+    }
+    if let Some(quilt) = read("quilt.mod.json").and_then(json)
+        && let Some(id) = quilt["quilt_loader"]["id"].as_str()
+    {
+        return Some((
+            id.to_owned(),
+            version(quilt["quilt_loader"]["version"].as_str()),
+        ));
+    }
+    let info = read("mcmod.info").and_then(json)?;
+    let mods = info.as_array().or_else(|| info["modList"].as_array())?;
+    let id = mods.first()?["modid"].as_str()?;
+    Some((id.to_owned(), version(mods[0]["version"].as_str())))
+}
+
+#[cfg(test)]
+mod tests;

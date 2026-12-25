@@ -5,7 +5,8 @@
 //!
 //! What needs files, threads, SQLite or C is in the default feature
 //! `native`. The rest is what a browser can do: put a shared translation
-//! into a map ([`world::patch`]).
+//! into a map ([`world::patch`]). `code-text` adds what the game mod does
+//! too: find the text in the code of mods ([`jar::code_text`]).
 
 // A map takes a part of most modules.
 #![cfg_attr(not(feature = "native"), allow(dead_code))]
@@ -19,7 +20,7 @@ pub mod glossary;
 #[cfg(feature = "native")]
 pub mod golden;
 pub mod handlers;
-#[cfg(feature = "native")]
+#[cfg(feature = "code-text")]
 pub mod jar;
 #[cfg(feature = "native")]
 pub mod languages;

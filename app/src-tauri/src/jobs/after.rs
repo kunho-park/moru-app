@@ -6,7 +6,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Mutex;
 
-use moru_core::jar::HardcodedMod;
 use moru_runtime::PublishError;
 use moru_translate::review::IN_USE;
 use moru_web_client::{RefusalReason, WebError};
@@ -21,9 +20,8 @@ use crate::web::Unshared;
 use crate::{MapCopy, read_json, write_json};
 
 const AFTER_FILE: &str = "after.json";
-/// The mods and texts one report names at most.
+/// The mods that are reported at most.
 const REPORTED_MODS: usize = 15;
-const REPORTED_TEXTS: usize = 10;
 
 /// What follows a translation, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -96,7 +94,7 @@ struct Step {
 struct Found {
     failed: usize,
     unsupported: usize,
-    hardcoded: Vec<HardcodedMod>,
+    hardcoded: Vec<Hardcoded>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -352,11 +350,7 @@ impl Workbench {
         let options = &job.record.options;
         let mine = !self.is_example(job);
         let mut hardcoded = run.hardcoded.clone();
-        hardcoded.sort_by_key(|found| std::cmp::Reverse(found.count));
         hardcoded.truncate(REPORTED_MODS);
-        for found in &mut hardcoded {
-            found.strings.truncate(REPORTED_TEXTS);
-        }
         self.keep_after(
             job,
             &After {

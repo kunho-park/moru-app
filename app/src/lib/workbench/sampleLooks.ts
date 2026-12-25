@@ -63,7 +63,7 @@ function wrapBookLines(text: string, room: number, row: number): { lines: LookLi
   return over.length ? { lines, over } : { lines };
 }
 
-/** Real Parkour Alpine sign from LOOKS.md, dynamically updating `cut` and `refused` when edited. */
+/** A sign whose text runs over: `cut` and `refused` follow what is typed. */
 export function sampleOverflowSignLook(draftText?: string): MapLook {
   const before: Look = {
     kind: 'sign',
@@ -228,12 +228,12 @@ export function sampleMultiPlaceSignLook(draftText?: string): MapLook {
   };
 }
 
-/** Book page from LOOKS.md (fits cleanly) and an overflowing book page with `over` lines. */
+/** A book page that fits, and one that runs over. */
 export function sampleBookOverflowLook(draftText?: string): MapLook {
   const beforeText = "Fabex' Thoughts:\n\n1. Don't take it too seriously!\n\n2. Every jump has a rhythm once you find the ice edge.";
   const afterText = draftText ?? (
     '파벡스의 생각과 회고록:\n\n'
-    + '1. 으으, 너무 딱딱하게 굴지 마세요! 알파인 정상까지 오르는 길은 생각보다 길지만 차근차근 뛰다 보면 금방 익숙해져요.\n\n'
+    + '1. 으으, 너무 딱딱하게 굴지 마세요! 북쪽 정상까지 오르는 길은 생각보다 길지만 차근차근 뛰다 보면 금방 익숙해져요.\n\n'
     + '2. 얼음 모서리에서 점프할 때는 한 박자 늦게 뛰어야 미끄러지지 않고 다음 발판 끝에 정확히 닿아요.\n\n'
     + '3. 마지막 구간에서는 바람 소리를 들으며 타이밍을 맞추고, 절대 뒤돌아보지 말고 곧장 결승선까지 달려가세요!'
   );
@@ -287,7 +287,7 @@ export function sampleBookCoverLook(texts: readonly LookDraft[] = []): MapLook {
   };
 }
 
-/** Showcase of every remaining Look kind from LOOKS.md for DevGallery inspection. */
+/** Every other kind of look. */
 export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
   { id: 'sign-overflow', look: sampleOverflowSignLook() },
   { id: 'sign-hanging', look: sampleHangingSignLook() },
@@ -301,7 +301,7 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
         rows: [{ file: 'level.dat!/items', key: 'ice_pick.name' }],
         before: {
           kind: 'item', id: 'diamond_pickaxe', line_height: 10,
-          name: { spans: [{ text: 'Alpine Ice Pick', color: '#55ffff', italic: true, x: 0, width: 82, row: 0 }], width: 82 },
+          name: { spans: [{ text: 'Summit Ice Pick', color: '#55ffff', italic: true, x: 0, width: 82, row: 0 }], width: 82 },
           lore: [
             { spans: [{ text: 'Holds firm on packed ice.', color: '#aa00aa', italic: true, x: 0, width: 132 }], width: 132 },
             { spans: [{ text: 'Summit Gear · Tier II', color: '#aaaaaa', x: 0, width: 110 }], width: 110 },
@@ -309,7 +309,7 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
         },
         after: {
           kind: 'item', id: 'diamond_pickaxe', line_height: 10,
-          name: { spans: [{ text: '알파인 얼음 곡괭이', color: '#55ffff', italic: true, x: 0, width: 76, row: 0 }], width: 76 },
+          name: { spans: [{ text: '서밋 얼음 곡괭이', color: '#55ffff', italic: true, x: 0, width: 76, row: 0 }], width: 76 },
           lore: [
             { spans: [{ text: '단단한 얼음 위에서 미끄러지지 않아요.', color: '#aa00aa', italic: true, x: 0, width: 152 }], width: 152 },
             { spans: [{ text: '정상 장비 · 2단계', color: '#aaaaaa', x: 0, width: 78 }], width: 78 },
@@ -382,9 +382,9 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     id: 'chat-values-obfuscated',
     look: {
       places: [{
-        file: 'datapacks/alpine/function/level1.mcfunction',
+        file: 'datapacks/summit/function/level1.mcfunction',
         line: 24,
-        rows: [{ file: 'level.dat!/functions/alpine', key: 'level1#24' }],
+        rows: [{ file: 'level.dat!/functions/summit', key: 'level1#24' }],
         before: {
           kind: 'chat', width: 320, line_height: 9,
           lines: [
@@ -468,7 +468,7 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     id: 'action-bar',
     look: {
       places: [{
-        rows: [{ file: 'level.dat!/functions/alpine', key: 'checkpoint.actionbar' }],
+        rows: [{ file: 'level.dat!/functions/summit', key: 'checkpoint.actionbar' }],
         before: { kind: 'action_bar', line: { spans: [{ text: 'Checkpoint saved!', color: '#55ff55', x: 0, width: 92, row: 0 }], width: 92 } },
         after: { kind: 'action_bar', line: { spans: [{ text: '체크포인트가 저장되었어요!', color: '#55ff55', x: 0, width: 108, row: 0 }], width: 108 } },
       }],
@@ -490,10 +490,10 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     id: 'sidebar',
     look: {
       places: [{
-        rows: [{ file: 'level.dat!/level', key: 'sidebar.alpine' }],
+        rows: [{ file: 'level.dat!/level', key: 'sidebar.summit' }],
         before: {
           kind: 'sidebar', width: 78, line_height: 9,
-          title: { spans: [{ text: 'Parkour Alpine', color: '#ffff55', bold: true, x: 0, width: 78, row: 0 }], width: 78 },
+          title: { spans: [{ text: 'Parkour Summit', color: '#ffff55', bold: true, x: 0, width: 78, row: 0 }], width: 78 },
           entries: [
             { name: { spans: [{ text: 'Level', color: '#ffffff', x: 0, width: 28 }], width: 28 }, score: { spans: [{ text: '3', color: '#ff5555', x: 74, width: 6 }], width: 6 } },
             { name: { spans: [{ text: 'Falls', color: '#aaaaaa', x: 0, width: 24 }], width: 24 }, score: { spans: [{ text: '12', color: '#ff5555', x: 68, width: 12 }], width: 12 } },
@@ -501,7 +501,7 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
         },
         after: {
           kind: 'sidebar', width: 66, line_height: 9,
-          title: { spans: [{ text: '파쿠르 알파인', color: '#ffff55', bold: true, x: 4, width: 58, row: 0 }], width: 58 },
+          title: { spans: [{ text: '파쿠르 서밋', color: '#ffff55', bold: true, x: 4, width: 58, row: 0 }], width: 58 },
           entries: [
             { name: { spans: [{ text: '단계', color: '#ffffff', x: 0, width: 18 }], width: 18 }, score: { spans: [{ text: '3', color: '#ff5555', x: 62, width: 6 }], width: 6 } },
             { name: { spans: [{ text: '낙하', color: '#aaaaaa', x: 0, width: 18 }], width: 18 }, score: { spans: [{ text: '12', color: '#ff5555', x: 56, width: 12 }], width: 12 } },
@@ -585,12 +585,12 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
         rows: [{ file: 'level.dat!/advancements', key: 'summit.title' }],
         before: {
           kind: 'advancement', frame: 'challenge', icon: 'nether_star', width: 125, description_width: 178,
-          title: [{ spans: [{ text: 'Alpine Conqueror', color: '#ff55ff', x: 0, width: 92, row: 0 }], width: 92 }],
+          title: [{ spans: [{ text: 'Summit Conqueror', color: '#ff55ff', x: 0, width: 92, row: 0 }], width: 92 }],
           description: [{ spans: [{ text: 'Finish all 10 courses without falling.', color: '#aaaaaa', x: 0, width: 178 }], width: 178 }],
         },
         after: {
           kind: 'advancement', frame: 'challenge', icon: 'nether_star', width: 125, description_width: 184,
-          title: [{ spans: [{ text: '알파인 정복자', color: '#ff55ff', x: 0, width: 58, row: 0 }], width: 58 }],
+          title: [{ spans: [{ text: '서밋 정복자', color: '#ff55ff', x: 0, width: 58, row: 0 }], width: 58 }],
           description: [{ spans: [{ text: '한 번도 떨어지지 않고 10개 코스를 완주하세요.', color: '#aaaaaa', x: 0, width: 184 }], width: 184 }],
         },
       }],
@@ -601,7 +601,7 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     id: 'tooltip-hover',
     look: {
       places: [{
-        rows: [{ file: 'level.dat!/functions/alpine', key: 'hover.hint' }],
+        rows: [{ file: 'level.dat!/functions/summit', key: 'hover.hint' }],
         before: {
           kind: 'tooltip', width: 240, line_height: 10,
           lines: [{ spans: [{ text: 'Click to teleport to Level 1', color: '#ffff55', x: 0, width: 146, row: 0 }], width: 146 }],
@@ -619,8 +619,8 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     look: {
       places: [{
         rows: [{ file: 'level.dat!/level', key: 'level_name' }],
-        before: { kind: 'text', lines: [{ spans: [{ text: 'Parkour Alpine v1.7', color: '#ffffff', x: 0, width: 102, row: 0 }], width: 102 }] },
-        after: { kind: 'text', lines: [{ spans: [{ text: '파쿠르 알파인 v1.7', color: '#ffffff', x: 0, width: 82, row: 0 }], width: 82 }] },
+        before: { kind: 'text', lines: [{ spans: [{ text: 'Parkour Summit v1.7', color: '#ffffff', x: 0, width: 102, row: 0 }], width: 102 }] },
+        after: { kind: 'text', lines: [{ spans: [{ text: '파쿠르 서밋 v1.7', color: '#ffffff', x: 0, width: 82, row: 0 }], width: 82 }] },
       }],
       count: 1,
     },
@@ -652,7 +652,7 @@ export const sampleMapSceneRows: ReviewRow[] = [
   {
     id: { file: 'level.dat!/books', key: 'fabex_thoughts.page.1', source_digest: 'ms3' },
     source_text: "Fabex' Thoughts:\n\n1. Don't take it too seriously!\n\n2. Every jump has a rhythm once you find the ice edge.",
-    translated_text: '파벡스의 생각과 회고록:\n\n1. 으으, 너무 딱딱하게 굴지 마세요! 알파인 정상까지 오르는 길은 생각보다 길지만 차근차근 뛰다 보면 금방 익숙해져요.\n\n2. 얼음 모서리에서 점프할 때는 한 박자 늦게 뛰어야 미끄러지지 않고 다음 발판 끝에 정확히 닿아요.\n\n3. 마지막 구간에서는 바람 소리를 들으며 타이밍을 맞추고, 절대 뒤돌아보지 말고 곧장 결승선까지 달려가세요!',
+    translated_text: '파벡스의 생각과 회고록:\n\n1. 으으, 너무 딱딱하게 굴지 마세요! 북쪽 정상까지 오르는 길은 생각보다 길지만 차근차근 뛰다 보면 금방 익숙해져요.\n\n2. 얼음 모서리에서 점프할 때는 한 박자 늦게 뛰어야 미끄러지지 않고 다음 발판 끝에 정확히 닿아요.\n\n3. 마지막 구간에서는 바람 소리를 들으며 타이밍을 맞추고, 절대 뒤돌아보지 말고 곧장 결승선까지 달려가세요!',
     status: 'warning', errors: ['text is too long for a book page (14 lines of about 19 Latin or 14 Korean characters); shorten it'], revision: 1, reviewed: false, changed: false,
   },
   {
@@ -662,7 +662,7 @@ export const sampleMapSceneRows: ReviewRow[] = [
     status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
   },
   {
-    id: { file: 'level.dat!/functions/alpine', key: 'level1#24', source_digest: 'ms5' },
+    id: { file: 'level.dat!/functions/summit', key: 'level1#24', source_digest: 'ms5' },
     source_text: 'Best time: %1$s h · Secret XYZ',
     translated_text: '최고 기록: %1$s시간 · 비밀 XYZ',
     status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
@@ -714,7 +714,7 @@ export const sampleMapScenes: MapScene[] = [
     kind: 'sign',
     rows: [
       { file: 'level.dat!/signs/overworld', key: 'checkpoint.sign' },
-      { file: 'level.dat!/functions/alpine', key: 'level1#24' },
+      { file: 'level.dat!/functions/summit', key: 'level1#24' },
     ],
     shown: [{ row: 0, holder: 'signs', dimension: 'overworld', at: [40, 64, 12] }],
   },

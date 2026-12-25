@@ -230,8 +230,8 @@
     },
     {
       id: { file: MAP_PICTURES_FILE, key: 'pic-loading.0_text', source_digest: 'sd0' },
-      source_text: 'ALPINE SUMMIT',
-      translated_text: '알파인 정상',
+      source_text: 'NORTH SUMMIT',
+      translated_text: '북쪽 정상',
       status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
     },
     {

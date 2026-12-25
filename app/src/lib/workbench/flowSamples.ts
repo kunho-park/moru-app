@@ -20,13 +20,13 @@ const ruins = facts('The Lost Ruins of Eldoria', {
   version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
   path: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria',
 });
-const permafrost = facts('Permafrost v1.2', {
+const frostspire = facts('Frostspire v1.2', {
   version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
-  path: 'C:\\Users\\player\\Downloads\\permafrost-6156-v1.2.zip',
+  path: 'C:\\Users\\player\\Downloads\\frostspire-v1.2.zip',
 });
-const alpine = facts('Parkour Alpine v1.7', {
+const summit = facts('Parkour Summit v1.7', {
   version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
-  path: 'C:\\Users\\player\\Downloads\\parkour-alpine-51784-v1.7.zip',
+  path: 'C:\\Users\\player\\Downloads\\parkour-summit-v1.7.zip',
 });
 
 const ai = (provider: string, over: Partial<AiConnection> = {}): AiConnection => ({
@@ -210,7 +210,7 @@ type Views = Partial<Pick<Flow, 'connect' | 'packs' | 'check' | 'start' | 'work'
 const connected: ConnectView = { found: [claude], using: 'claude-code', signIn: null, trying: null };
 const past = [card(), card({ id: 'job-sky', pack: packs[1]!, status: 'waiting', waits: 'limit', progress: 0.68, resumesAt: now + 40 * minute }),
   { ...finished, id: 'job-astral', pack: packs[3]!, changedAt: now - day },
-  { ...finished, id: 'job-permafrost', pack: permafrost, way: 'pack' as const, applied: false, changedAt: now - 2 * day },
+  { ...finished, id: 'job-frostspire', pack: frostspire, way: 'pack' as const, applied: false, changedAt: now - 2 * day },
   { ...finished, id: 'job-ruins', pack: ruins, way: 'copy' as const, applied: false, changedAt: now - 3 * day },
   card({ id: 'job-ages', pack: packs[5]!, status: 'paused', progress: 0.24, changedAt: now - 5 * day })];
 
@@ -287,7 +287,7 @@ export const flowSamples = {
   '2-fresh': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: finished, taken: false, problem: null,
     fresh: { lines: 40, cost: paid(0.004, 0.006) } }),
   '2-map-shared': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664, 'copy'), taking: false, problem: null }),
-  '2-map-shared-pack': checked({ pack: permafrost, state: 'shared_map', shared: { ...mapShared(871, 'pack'), name: 'Permafrost', of: 871, exact: true }, taking: false, problem: null }),
+  '2-map-shared-pack': checked({ pack: frostspire, state: 'shared_map', shared: { ...mapShared(871, 'pack'), name: 'Frostspire', of: 871, exact: true }, taking: false, problem: null }),
   '2-map-shared-part': checked({ pack: ruins, state: 'shared_map', shared: mapShared(580), taking: false, problem: null }),
   '2-map-taking': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664, 'copy'), taking: true, problem: null }),
   '2-already-done': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: { ...finished, applied: false }, fresh: null, taken: false, problem: null }),
@@ -339,14 +339,14 @@ export const flowSamples = {
     },
   }),
   '3-start-map-all-covered': started({
-    pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 0, lines: 0 },
+    pack: frostspire, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 0, lines: 0 },
     ways: [
       { way: 'pack', lines: 871, stays: {}, blocked: null },
       { way: 'copy', lines: 871, stays: {}, blocked: null },
     ],
     offers: priced([[1, 2], [2, 3], [4, 6]], [paid(0.007, 0.01), paid(0.02, 0.03), paid(0.06, 0.09)]),
     map: {
-      name: permafrost.name, release: '1.21.4', regions: 6, chunks: 2410,
+      name: frostspire.name, release: '1.21.4', regions: 6, chunks: 2410,
       sources: { resources: 871 },
       unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
       left: [],
@@ -355,14 +355,14 @@ export const flowSamples = {
     },
   }),
   '3-start-map-mixed': started({
-    pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }, { kind: 'world', files: 3, lines: 37 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 3, lines: 37 },
+    pack: frostspire, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }, { kind: 'world', files: 3, lines: 37 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 3, lines: 37 },
     ways: [
       { way: 'pack', lines: 871, stays: { functions: 32, signs: 3, level: 1, resources: 1 }, blocked: null },
       { way: 'copy', lines: 908, stays: {}, blocked: null },
     ],
     offers: priced([[1, 2], [2, 3], [4, 6]], [paid(0.007, 0.01), paid(0.02, 0.03), paid(0.06, 0.09)]),
     map: {
-      name: permafrost.name, release: '1.21.4', regions: 6, chunks: 2410,
+      name: frostspire.name, release: '1.21.4', regions: 6, chunks: 2410,
       sources: { resources: 872, functions: 32, signs: 3, level: 1 },
       unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
       left: [],
@@ -371,19 +371,19 @@ export const flowSamples = {
     },
   }),
   '3-start-map-chosen-pack': started({
-    pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }, { kind: 'world', files: 3, lines: 37 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 3, lines: 37 },
+    pack: frostspire, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }, { kind: 'world', files: 3, lines: 37 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 3, lines: 37 },
     ways: [
       { way: 'pack', lines: 871, stays: { functions: 32, signs: 3, level: 1, resources: 1 }, blocked: null },
       { way: 'copy', lines: 908, stays: {}, blocked: null },
     ],
     offers: priced([[1, 2], [2, 3], [4, 6]], [paid(0.007, 0.01), paid(0.02, 0.03), paid(0.06, 0.09)]),
     map: {
-      name: permafrost.name, release: '1.21.4', regions: 6, chunks: 2410,
+      name: frostspire.name, release: '1.21.4', regions: 6, chunks: 2410,
       sources: { resources: 872, functions: 32, signs: 3, level: 1 },
       unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
       left: [],
       pack_rows: 871,
-      pack: { name: 'Permafrost-RP-1.2.zip', chosen: true, fits: true },
+      pack: { name: 'Frostspire-RP-1.2.zip', chosen: true, fits: true },
     },
   }),
   '3-start-map-pack-mismatch': started({
@@ -403,14 +403,14 @@ export const flowSamples = {
     },
   }),
   '3-start-map-pack-empty': started({
-    pack: alpine, lines: 324, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 7, lines: 324 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    pack: summit, lines: 324, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 7, lines: 324 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
     ways: [
       { way: 'pack', lines: 0, stays: { functions: 233, signs: 55, pictures: 31, names: 17, displays: 16, books: 3, commands: 2, level: 1 }, blocked: 'pack-empty' },
       { way: 'copy', lines: 324, stays: {}, blocked: null },
     ],
     offers: priced([[1, 1], [1, 2], [2, 4]], [paid(0.003, 0.005), paid(0.009, 0.013), paid(0.03, 0.04)]),
     map: {
-      name: alpine.name, release: '1.21.4', regions: 8, chunks: 3200,
+      name: summit.name, release: '1.21.4', regions: 8, chunks: 3200,
       sources: { functions: 233, signs: 55, pictures: 31, entity_names: 17, text_displays: 16, book_pages: 3, command_blocks: 2, level: 1 },
       unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
       left: [{ text: 'checkpoint_2', reason: 'command', count: 4, place: 'level.dat!/functions/level2#12' }],
@@ -455,14 +455,14 @@ export const flowSamples = {
   '4-need-budget': working(needs('budget', 'resume', '', paid(0.12, 0.18))),
   '4-need-folder': working(needs('folder', 'find_folder', 'The pack folder is no longer there.')),
   '4-need-map-pack': working({
-    ...needs('map_pack', 'find_pack', 'map-pack-gone: Permafrost-RP-1.2.zip is no longer there.'),
-    job: card({ id: 'job-permafrost', pack: permafrost, way: 'pack', status: 'needs', need: 'map_pack', progress: 0.42, lines: { done: 366, total: 871 }, minutesLeft: null }),
+    ...needs('map_pack', 'find_pack', 'map-pack-gone: Frostspire-RP-1.2.zip is no longer there.'),
+    job: card({ id: 'job-frostspire', pack: frostspire, way: 'pack', status: 'needs', need: 'map_pack', progress: 0.42, lines: { done: 366, total: 871 }, minutesLeft: null }),
     stages: stages(2).map(s => s.id === 'terms' ? { ...s, done: 38, total: 38 } : s.id === 'translate' ? { ...s, done: 366, total: 871 } : s.id === 'review' ? { ...s, total: 64 } : s),
     fixes: 6,
     live: [
-      { kind: 'fix', id: 2, file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.map.30_attack_speed', category: 'terminology',
+      { kind: 'fix', id: 2, file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'frostspire.i18n.map.30_attack_speed', category: 'terminology',
         source: '+30% Attack Speed', before: '+30% 공격 속도', text: '공격 속도 +30%', reason: '다른 능력치 표기와 맞췄어요' },
-      { kind: 'line', id: 1, file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.mob.blue_ice_creeper',
+      { kind: 'line', id: 1, file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'frostspire.i18n.mob.blue_ice_creeper',
         source: 'Blue Ice Creeper', text: '푸른얼음 크리퍼' },
     ],
     cost: { ...paid(0.02, 0.03), spentUsd: 0.01 },
@@ -524,9 +524,9 @@ export const flowSamples = {
     ],
   }),
   '5-done-map-way-pack': ended({
-    job: { ...finished, id: 'job-permafrost', pack: permafrost, way: 'pack', applied: false }, applied: null, play: null,
-    copy: { directory: 'Permafrost v1.2 (한국어 리소스팩).zip', path: 'C:\\Users\\player\\Downloads\\Permafrost v1.2 (한국어 리소스팩).zip', zip: true, way: 'pack' },
-    share: { ...followed(), url: 'https://moru.gg/ko/map/permafrost', anonymous: true },
+    job: { ...finished, id: 'job-frostspire', pack: frostspire, way: 'pack', applied: false }, applied: null, play: null,
+    copy: { directory: 'Frostspire v1.2 (한국어 리소스팩).zip', path: 'C:\\Users\\player\\Downloads\\Frostspire v1.2 (한국어 리소스팩).zip', zip: true, way: 'pack' },
+    share: { ...followed(), url: 'https://moru.gg/ko/map/frostspire', anonymous: true },
     quality: { lines: 871, reviewed: 871, corrected: 14, terms: 38, left: 0 },
     expandMap: {
       lines: 37,
@@ -535,8 +535,8 @@ export const flowSamples = {
       problem: null,
     },
     samples: [
-      { file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.map.30_attack_speed', kind: 'language', source: '+30% Attack Speed', text: '공격 속도 +30%', corrected: true },
-      { file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.mob.blue_ice_creeper', kind: 'language', source: 'Blue Ice Creeper', text: '푸른얼음 크리퍼', corrected: false },
+      { file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'frostspire.i18n.map.30_attack_speed', kind: 'language', source: '+30% Attack Speed', text: '공격 속도 +30%', corrected: true },
+      { file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'frostspire.i18n.mob.blue_ice_creeper', kind: 'language', source: 'Blue Ice Creeper', text: '푸른얼음 크리퍼', corrected: false },
     ],
   }),
   '5-done-taken': ended({

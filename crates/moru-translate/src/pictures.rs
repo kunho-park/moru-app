@@ -67,7 +67,7 @@ pub struct Drawn {
     pub image: Arc<dyn Fn() -> Image + Send + Sync>,
     /// Single pixels show, as on a map in the game.
     pub coarse: bool,
-    /// Where a player finds it, in English: `on the walls of the map "Alpine"`.
+    /// Where a player finds it, in English: `on the walls of the map "Summit"`.
     pub place: String,
     /// Where a map shows it.
     pub shown: Vec<Shown>,

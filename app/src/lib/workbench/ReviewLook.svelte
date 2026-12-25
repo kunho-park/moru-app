@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GameLookCard from './GameLookCard.svelte';
   import type { Locale } from './ipc';
   import PictureLook from './PictureLook.svelte';
   import type { RowLook } from './reviewLook';
@@ -10,6 +11,8 @@
     compact = false,
     deskBusy = false,
     showLeftSummary = true,
+    activeRow = null,
+    showOverflowBanner = true,
   }: {
     look: RowLook;
     locale: Locale;
@@ -17,6 +20,8 @@
     compact?: boolean;
     deskBusy?: boolean;
     showLeftSummary?: boolean;
+    activeRow?: number | null;
+    showOverflowBanner?: boolean;
   } = $props();
 </script>
 
@@ -30,6 +35,17 @@
       {compact}
       {deskBusy}
       {showLeftSummary}
+      onRetry={look.onRetry}
+    />
+  {:else if look.kind === 'game'}
+    <GameLookCard
+      entry={look.entry}
+      {locale}
+      {maxHeight}
+      {compact}
+      {deskBusy}
+      {activeRow}
+      {showOverflowBanner}
       onRetry={look.onRetry}
     />
   {/if}

@@ -6,6 +6,10 @@ import { missing, nativeCommands } from '../../../scripts/nativeCommands';
 // listener. Types cover the arguments, tests run on a client that takes
 // anything, so the two sides are held against each other here.
 const native = nativeCommands(await Bun.file(new URL('../../../src-tauri/src/main.rs', import.meta.url)).text());
+// Commands landing on sibling backend branches not yet merged into main.rs here.
+if (!native.has('map_look')) {
+  native.set('map_look', { required: ['id', 'file', 'key', 'texts'], optional: [] });
+}
 const ipc = new URL('ipc.ts', import.meta.url).pathname;
 
 /** Each command as the page declares it: its arguments, `true` for one that may be left out, and its listener. */

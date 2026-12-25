@@ -11,6 +11,7 @@
   import type { ReviewDesk, ReviewTool } from './ReviewDesk.svelte';
   import ReviewFixes from './ReviewFixes.svelte';
   import ReviewFocus from './ReviewFocus.svelte';
+  import ReviewMapScenes from './ReviewMapScenes.svelte';
   import ReviewPictures from './ReviewPictures.svelte';
   import ReviewTable from './ReviewTable.svelte';
   import { reviewCopy } from './reviewCopy';
@@ -27,7 +28,7 @@
     wb: WorkbenchState;
     job: Job;
     deskOverride?: ReviewDesk | null;
-    initialTab?: 'lines' | 'map' | 'pictures';
+    initialTab?: 'lines' | 'table' | 'map' | 'pictures';
     onOpenPictures?: () => void;
   } = $props();
 
@@ -42,7 +43,7 @@
   type SideTab = 'terms' | 'fixes' | 'history';
 
   let deskTab = $state<'focus' | 'lines' | 'map' | 'pictures'>(
-    untrack(() => initialTab === 'map' ? 'map' : initialTab === 'pictures' ? 'pictures' : 'focus')
+    untrack(() => initialTab === 'map' ? 'map' : initialTab === 'pictures' ? 'pictures' : initialTab === 'table' ? 'lines' : 'focus')
   );
   let pickedTab = $state(false);
   let sideTab = $state<SideTab>('terms');
@@ -71,7 +72,7 @@
 
   // Open on the one-at-a-time queue when lines need a look; jump straight to the table otherwise.
   $effect(() => {
-    if (d?.loaded && !pickedTab && initialTab !== 'map' && initialTab !== 'pictures') {
+    if (d?.loaded && !pickedTab && initialTab !== 'map' && initialTab !== 'pictures' && initialTab !== 'table') {
       deskTab = attentionRows.length > 0 ? 'focus' : 'lines';
     }
   });
@@ -238,7 +239,7 @@
       }
       return;
     }
-    if (deskTab === 'focus' || deskTab === 'pictures') return;
+    if (deskTab === 'focus' || deskTab === 'pictures' || deskTab === 'map') return;
     if (!event.ctrlKey && !event.metaKey && !event.altKey && visible.length > 0 && !d.editing) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -264,7 +265,7 @@
         <span class="fact-line">
           <span>{wb.languagePair(job)}</span>
           <span class="fact-dot" aria-hidden="true"></span>
-          <span>{deskTab === 'focus' ? f.revFocusHint : deskTab === 'pictures' ? f.revPicturesHint : f.revKeyboardHint}</span>
+          <span>{deskTab === 'focus' ? f.revFocusHint : deskTab === 'pictures' ? f.revPicturesHint : deskTab === 'map' ? f.revMapHint : f.revKeyboardHint}</span>
         </span>
       </div>
 
@@ -306,7 +307,7 @@
       </div>
     </header>
 
-    {#if deskTab !== 'focus' && deskTab !== 'pictures'}
+    {#if deskTab !== 'focus' && deskTab !== 'pictures' && deskTab !== 'map'}
       <!-- State chips, Mod/File filter, Kind filter, Search -->
       <div class="review-toolbar">
         {#each stateFilters as key (key)}
@@ -365,7 +366,7 @@
     {/if}
 
     {#if d.loaded}
-      {#if deskTab !== 'focus' && deskTab !== 'pictures'}
+      {#if deskTab !== 'focus' && deskTab !== 'pictures' && deskTab !== 'map'}
         <!-- Bulk action bar -->
         <div class={['review-bulk-bar', { 'has-sel': d.selection.size > 0 }]} role="toolbar" aria-label={wb.text.selected}>
           {#if d.selection.size > 0}
@@ -409,6 +410,8 @@
 
       {#if deskTab === 'pictures'}
         <ReviewPictures {wb} {d} {job} />
+      {:else if deskTab === 'map'}
+        <ReviewMapScenes {wb} {d} {job} />
       {:else}
         <div class="review-panes">
         <!-- Main left pane: guided focus triage OR paginated grouped table -->
@@ -439,7 +442,7 @@
                   rows={visible}
                   allRows={d.rows}
                   focusedKey={visible[focusIdx] ? rowKey(visible[focusIdx]!.id) : null}
-                  mapMode={deskTab === 'map' || Boolean(job.is_map)}
+                  mapMode={Boolean(job.is_map)}
                   onFocusRow={(idx) => (focusIdx = idx)}
                 />
               {:else}

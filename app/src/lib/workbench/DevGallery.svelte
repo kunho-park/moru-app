@@ -7,12 +7,14 @@
   import type { ChatRun, Flow, JobCard } from './flow';
   import { flowSamples } from './flowSamples';
   import FlowSteps from './FlowSteps.svelte';
+  import GameLookCard from './GameLookCard.svelte';
   import HistoryDrawer from './HistoryDrawer.svelte';
-  import type { DesktopClient, Job, Locale, MapPicture, ReviewBatch, ReviewPreview, ReviewRow, ReviewTerm, RowId, Scope, Settings, SettingsPatch } from './ipc';
+  import type { DesktopClient, Job, Locale, LookDraft, MapPicture, ReviewBatch, ReviewPreview, ReviewRow, ReviewTerm, RowId, Scope, Settings, SettingsPatch } from './ipc';
   import { MAP_PICTURES_FILE } from './scope';
   import ManualExportModal from './ManualExportModal.svelte';
   import Review from './Review.svelte';
   import { ReviewDesk } from './ReviewDesk.svelte';
+  import { resolveSampleLook, sampleAllLookKinds, sampleMapSceneRows, sampleMapScenes } from './sampleLooks';
   import { sampleBannerPicture, samplePlaquePicture } from './samplePictures';
   import SettingsSurface, { type SettingsTab } from './SettingsSurface.svelte';
   import { WorkbenchState } from './state.svelte';
@@ -41,6 +43,9 @@
     'view-settings',
     'view-review',
     'view-review-map',
+    'view-review-focus-sign',
+    'view-review-table-sign',
+    'view-looks-all',
     'view-review-focus-picture',
     'view-review-map-pictures',
     'view-review-map-pictures-states',
@@ -242,6 +247,7 @@
 
   const liveMapRows = sampleMapRows.map(row => ({ ...row }));
   const liveStateRows = samplePictureStateRows.map(row => ({ ...row }));
+  const liveSceneRows = sampleMapSceneRows.map(row => ({ ...row }));
 
   const doneBannerPreview: MapPicture = sampleBannerPicture();
 
@@ -266,18 +272,19 @@
         const id = (args as { id?: string }).id;
         if (id === 'job-map') return liveMapRows.map(r => ({ ...r })) as never;
         if (id === 'job-map-states') return liveStateRows.map(r => ({ ...r })) as never;
+        if (id === 'job-map-scenes') return liveSceneRows.map(r => ({ ...r })) as never;
         return sampleRows as never;
       }
       if (command === 'review_places') {
-        const { files = [] } = args as { files?: string[] };
+        const { id, files = [] } = args as { id?: string; files?: string[] };
         return {
           files: files.map(file => ({ name: null, kind: file.startsWith('level.dat!/') ? 'world' : 'language' })),
-          scenes: [],
+          scenes: id === 'job-map-scenes' ? sampleMapScenes : [],
         } as never;
       }
       if (command === 'review_edit') {
         const { id, edits } = args as { id: string; edits: { id: RowId; text: string }[] };
-        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : sampleRows;
+        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : id === 'job-map-scenes' ? liveSceneRows : sampleRows;
         return {
           job: id,
           changes: edits.map(({ id: rowId, text }) => {
@@ -289,7 +296,7 @@
       }
       if (command === 'review_commit') {
         const { id, preview } = args as { id: string; preview: ReviewPreview };
-        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : sampleRows;
+        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : id === 'job-map-scenes' ? liveSceneRows : sampleRows;
         for (const change of preview.changes) {
           const row = pool.find(r => r.id.file === change.id.file && r.id.key === change.id.key);
           if (row) {
@@ -302,6 +309,11 @@
           }
         }
         return { id: sampleBatches.length + 1, rows: preview.changes.length, undone: false } as never;
+      }
+      if (command === 'map_look') {
+        const { id, file, key, texts = [] } = args as { id: string; file: string; key: string; texts?: LookDraft[] };
+        const pool = id === 'job-map-scenes' ? liveSceneRows : liveMapRows;
+        return resolveSampleLook(file, key, texts, pool) as never;
       }
       if (command === 'map_picture') {
         const { picture } = args as { id: string; picture: string };
@@ -424,10 +436,12 @@
   });
 
   const sampleMapStatesJob: Job = { ...sampleMapJob, id: 'job-map-states' };
+  const sampleMapScenesJob: Job = { ...sampleMapJob, id: 'job-map-scenes' };
 
   const packDesk = new ReviewDesk(mockClient, 'job-hollow');
   const mapDesk = new ReviewDesk(mockClient, 'job-map');
   const mapStatesDesk = new ReviewDesk(mockClient, 'job-map-states');
+  const mapScenesDesk = new ReviewDesk(mockClient, 'job-map-scenes');
   void packDesk.ensureLoaded().then(() => {
     packDesk.filters.clear();
     if (sampleRows[1]) packDesk.edit(sampleRows[1]);
@@ -438,6 +452,10 @@
   });
   void mapStatesDesk.ensureLoaded().then(() => {
     mapStatesDesk.filters.clear();
+  });
+  void mapScenesDesk.ensureLoaded().then(() => {
+    mapScenesDesk.filters.clear();
+    if (liveSceneRows[0]) mapScenesDesk.edit(liveSceneRows[0]);
   });
 
   $effect(() => {
@@ -496,8 +514,8 @@
       base = { ...d, done: d.done ? { ...d.done, play: null } : null };
     } else if (id === 'view-workbench' || id === 'view-log') {
       base = flowSamples['4-working'];
-    } else if (id.startsWith('view-review') || id === 'modal-export' || id === 'modal-export-map') {
-      base = id === 'modal-export-map' || id.startsWith('view-review-map') || id === 'view-review-focus-picture'
+    } else if (id.startsWith('view-review') || id === 'view-looks-all' || id === 'modal-export' || id === 'modal-export-map') {
+      base = id === 'modal-export-map' || id.startsWith('view-review-map') || id.startsWith('view-review-focus-') || id === 'view-review-table-sign' || id === 'view-looks-all'
         ? flowSamples['5-done-map']
         : flowSamples['5-done'];
     } else if (id === 'drawer-history') {
@@ -581,7 +599,7 @@
   let flow = $derived(resolveFlow(selectedId));
   let defaultOverlay = $derived<PageOverlay>(
     selectedId === 'view-settings' ? 'settings'
-      : selectedId.startsWith('view-review') ? 'review'
+      : selectedId.startsWith('view-review') || selectedId === 'view-looks-all' ? 'review'
       : selectedId === 'view-workbench' || selectedId === 'view-log' ? 'detail'
       : 'none'
   );
@@ -724,6 +742,15 @@
             </div>
           </div>
         </section>
+      {:else if selectedId === 'view-looks-all'}
+        <section class="looks-wall stage-enter" aria-label="In-game looks">
+          <h1 class="hero-title-sm">In-game looks</h1>
+          <div class="looks-grid">
+            {#each sampleAllLookKinds as item (item.id)}
+              <GameLookCard look={item.look} {locale} maxHeight={460} />
+            {/each}
+          </div>
+        </section>
       {:else if selectedId === 'view-review-map-pictures' || selectedId === 'view-review-map-pictures-states'}
         {#key selectedId}
           <Review
@@ -742,12 +769,21 @@
             initialTab="lines"
           />
         {/key}
+      {:else if selectedId === 'view-review-focus-sign' || selectedId === 'view-review-table-sign'}
+        {#key selectedId}
+          <Review
+            {wb}
+            job={sampleMapScenesJob}
+            deskOverride={mapScenesDesk}
+            initialTab={selectedId === 'view-review-table-sign' ? 'table' : 'lines'}
+          />
+        {/key}
       {:else}
         {#key selectedId}
           <Review
             {wb}
-            job={selectedId === 'view-review-map' ? sampleMapJob : sampleJob}
-            deskOverride={selectedId === 'view-review-map' ? mapDesk : packDesk}
+            job={selectedId === 'view-review-map' ? sampleMapScenesJob : sampleJob}
+            deskOverride={selectedId === 'view-review-map' ? mapScenesDesk : packDesk}
             initialTab={selectedId === 'view-review-map' ? 'map' : 'lines'}
             onOpenPictures={selectedId === 'view-review-map' ? undefined : () => switchSample('view-review-pictures')}
           />
@@ -808,6 +844,8 @@
   .pic-stage { display: grid; grid-template-columns: 220px minmax(0, 1.2fr) minmax(260px, 0.95fr); gap: 14px; align-items: start; }
   .active-file { background: var(--surface-2); }
   .pic-canvas-box, .region-inputs { display: flex; flex-direction: column; gap: 12px; }
+  .looks-wall { display: flex; flex-direction: column; gap: 16px; width: 100%; }
+  .looks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 14px; align-items: start; }
   .mock-texture {
     position: relative;
     aspect-ratio: 2 / 1;

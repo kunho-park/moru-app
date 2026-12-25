@@ -103,6 +103,14 @@ const words = {
   pictureFilterAll: ['전체', 'All', 'すべて', '全部'],
   pictureFilterIssues: ['확인 필요', 'Needs attention', '要確認', '待核对'],
   picturePlaceholder: ['번역 입력', 'Enter translation', '翻訳を入力', '输入译文'],
+  // In-game look preview (signs, books, tooltips, displays, chat…).
+  lookLoading: ['게임 모습 불러오는 중', 'Loading in-game preview', 'ゲーム内の見た目を読み込み中', '正在加载游戏内预览'],
+  lookPlacesTotal: ['총 {n}곳', '{n} places', '全 {n} か所', '共 {n} 处'],
+  lookPrevPlace: ['이전 위치', 'Previous place', '前の場所', '上一处'],
+  lookNextPlace: ['다음 위치', 'Next place', '次の場所', '下一处'],
+  lookHoldOriginal: ['누르고 있으면 원본', 'Hold for original', '長押しで原文', '按住查看原文'],
+  lookValueTag: ['게임 값', 'Dynamic value', 'ゲーム値', '动态值'],
+  lookSceneEmpty: ['표시할 맵 장면이 없어요', 'No map scenes to show', '表示するマップ場面がありません', '没有可显示的地图场景'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 export type ReviewCopy = Record<keyof typeof words, string>;
 const columns: Record<Locale, number> = {ko: 0, en: 1, ja: 2, 'zh-CN': 3};

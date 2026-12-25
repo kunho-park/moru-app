@@ -298,6 +298,60 @@ export type MapCopy = {
 export type MapPicture = {
   width: number; height: number; about: string; before: string; after: string | null; left: [string, string][];
 };
+/** An unsaved review draft sent to `map_look`. */
+export type LookDraft = { file: string; key: string; text: string };
+/** A runtime value substituted by the game while playing; `text` is only a stand-in. */
+export type LookValue = {
+  kind: 'score' | 'selector' | 'nbt' | 'key' | 'argument' | 'translation' | 'object';
+  name: string;
+};
+export type LookSpan = {
+  text: string; color: string;
+  bold?: true; italic?: true; underlined?: true; strikethrough?: true; obfuscated?: true;
+  font?: string;
+  x: number | null; width: number | null;
+  row?: number;
+  value?: LookValue;
+};
+export type LookLine = { spans: LookSpan[]; width: number | null; cut?: LookSpan[] };
+export type LookDialogButton = { width: number; label: LookLine; tooltip?: LookLine[] };
+export type Look =
+  | {
+    kind: 'sign'; wood: string | null; hanging: boolean; wall: boolean; back: boolean;
+    dye: string; glowing: boolean; outline?: string; width: number; line_height: number; lines: LookLine[];
+  }
+  | {
+    kind: 'book'; signed: boolean; title?: LookLine; author?: LookLine; generation: number;
+    page: number | null; pages: number; width: number; line_height: number; lines: LookLine[]; over?: LookLine[];
+  }
+  | { kind: 'item'; id: string | null; name: LookLine | null; lore: LookLine[]; line_height: number }
+  | {
+    kind: 'display'; width: number; line_height: number; align: 'left' | 'center' | 'right';
+    background: string | null; opacity: number; shadow: boolean; see_through: boolean; lines: LookLine[];
+  }
+  | { kind: 'name'; of: 'entity' | 'container'; id: string | null; line: LookLine }
+  | { kind: 'chat'; width: number; line_height: number; lines: LookLine[] }
+  | { kind: 'title'; title: LookLine | null; subtitle: LookLine | null }
+  | { kind: 'action_bar'; line: LookLine }
+  | { kind: 'boss_bar'; line: LookLine; color: string; overlay: string }
+  | { kind: 'sidebar'; title: LookLine | null; entries: { name: LookLine; score: LookLine | null }[]; line_height: number }
+  | {
+    kind: 'dialog'; title: LookLine | null;
+    body: { item?: string; width: number; lines: LookLine[] }[];
+    inputs: { of: 'text' | 'boolean' | 'single_option' | 'number_range'; width: number; label: LookLine | null; options?: LookLine[] }[];
+    buttons: LookDialogButton[]; columns: number; exit?: LookDialogButton;
+  }
+  | { kind: 'advancement'; frame: 'task' | 'goal' | 'challenge'; icon: string | null; title: LookLine[]; description: LookLine[]; width: number }
+  | { kind: 'tooltip'; line_height: number; lines: LookLine[] }
+  | { kind: 'text'; lines: LookLine[] };
+export type PlaceLook = {
+  dimension?: string; at?: [number, number, number]; file?: string; line?: number;
+  rows: { file: string; key: string }[];
+  before: Look;
+  after: Look | null;
+  refused?: { row: number; why: string }[];
+};
+export type MapLook = { places: PlaceLook[]; count: number };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[]; recommended?:readonly ModelUse[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
@@ -599,6 +653,8 @@ type Commands = {
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
   /** One picture of a job's map, original and with the review's current lines drawn in. */
   map_picture: [JobArg & { picture: string }, MapPicture];
+  /** How a map row looks in the game (sign, book, tooltip, display, chat…), before and with drafts. */
+  map_look: [JobArg & { file: string; key: string; texts: LookDraft[] }, MapLook];
   patch_settings: [{ patch: SettingsPatch }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */

@@ -294,7 +294,7 @@ export const flowSamples = {
   '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null, fresh: null, taken: false, problem: null }),
   '2-failed': checked({ pack: hollow, state: 'failed', problem: { code: 'folder-gone', detail: 'No such file or directory (os error 2)' } }),
 
-  '3-start': started({ pictures: 312 }),
+  '3-start': started({ pictures: 299 }),
   '3-start-sub': started({ offers: priced([[4, 6], [9, 14], [18, 27]], [included(0.03, 0.04), included(0.08, 0.1), included(0.22, 0.28)]) }),
   '3-start-local': started({ offers: priced([[30, 45], [60, 90], [120, 180]], [nothing, nothing, nothing]) }),
   '3-start-unpriced': started({ offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
@@ -306,7 +306,7 @@ export const flowSamples = {
   '3-start-map': started({
     pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
     ways: [
-      { way: 'pack', lines: 480, stays: { commands: 87, functions: 44, signs: 41, books: 12 }, blocked: null },
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
       { way: 'copy', lines: 664, stays: {}, blocked: null },
     ],
     offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)]),
@@ -372,7 +372,7 @@ export const flowSamples = {
   '3-start-map-pack-mismatch': started({
     pack: ruins, lines: 480, existing: 0, pictures: 11, kinds: [{ kind: 'language', files: 1, lines: 480 }, { kind: 'world', files: 4, lines: 184 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 4, lines: 184 },
     ways: [
-      { way: 'pack', lines: 480, stays: { commands: 87, functions: 44, signs: 41, books: 12 }, blocked: null },
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
       { way: 'copy', lines: 664, stays: {}, blocked: null },
     ],
     offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.004, 0.006), paid(0.011, 0.015), paid(0.036, 0.05)]),

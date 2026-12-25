@@ -169,9 +169,9 @@ export function startActionInfo(start: StartView, locale: Locale, t: FlowCopy): 
     return { headline: t.startTitleNothing, ctaLabel: t.startCtaRestoreAll, ctaKind: 'restore-scope', disabled: false, note: null };
   }
   const updated = start.kept > 0 && !start.map;
-  const picturesOnly = Boolean(start.lines === 0 && (start.pictures ?? 0) > 0 && !picturesLeftOut(start.scope));
-  const picNum = new Intl.NumberFormat(locale).format(start.pictures ?? 0);
   const packWay = Boolean(start.map && start.scope.way === 'pack');
+  const picturesOnly = Boolean(start.lines === 0 && (start.pictures ?? 0) > 0 && !picturesLeftOut(start.scope) && !packWay);
+  const picNum = new Intl.NumberFormat(locale).format(start.pictures ?? 0);
   const headline = start.map
     ? packWay
       ? picturesOnly

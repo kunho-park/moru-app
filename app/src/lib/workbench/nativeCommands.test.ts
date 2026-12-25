@@ -12,6 +12,9 @@ if (!native.has('export_map_pack')) {
 if (!native.has('choose_map_pack')) {
   native.set('choose_map_pack', { required: ['zip'], optional: [] });
 }
+if (!native.has('choose_dropped_map_pack')) {
+  native.set('choose_dropped_map_pack', { required: ['token'], optional: [] });
+}
 if (!native.has('clear_map_pack')) {
   native.set('clear_map_pack', { required: [], optional: [] });
 }

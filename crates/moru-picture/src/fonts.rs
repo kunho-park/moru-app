@@ -9,7 +9,7 @@ use parley::{
     PositionedLayoutItem, StyleProperty, WordBreak,
 };
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Path, PathBuilder};
 
@@ -204,8 +204,22 @@ impl Fonts {
             size,
         };
         shaped.layout.break_all_lines(None);
-        shaped.is_whole().then_some(shaped)
+        shaped.is_whole(text).then_some(shaped)
     }
+}
+
+/// Whether a character only says how others are joined, broken, turned or
+/// drawn, and is nothing to see itself.
+fn is_unseen(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{feff}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 pub(crate) struct Shaped {
@@ -214,13 +228,25 @@ pub(crate) struct Shaped {
 }
 
 impl Shaped {
-    fn is_whole(&self) -> bool {
-        self.layout.lines().all(|line| {
-            line.items().all(|item| match item {
-                PositionedLayoutItem::GlyphRun(run) => run.glyphs().all(|glyph| glyph.id != 0),
-                PositionedLayoutItem::InlineBox(_) => true,
-            })
-        })
+    /// Whether all of `text` can be seen. A font may know a letter and have
+    /// no shape for it, and where no font knows one, nothing says so.
+    fn is_whole(&self, text: &str) -> bool {
+        let mut drawn = vec![false; text.len()];
+        for run in self.layout.lines().flat_map(|line| line.runs()) {
+            let Some(hand) = Hand::of(&run) else { continue };
+            let mut shown = false;
+            for letter in run.clusters() {
+                // The first of some joined letters has the shape of all.
+                if !letter.is_ligature_continuation() {
+                    let mut glyphs = letter.glyphs();
+                    shown = glyphs.clone().all(|glyph| glyph.id != 0)
+                        && glyphs.any(|glyph| hand.draw(glyph.id, &mut Pen::default()));
+                }
+                drawn[letter.text_range()].fill(shown);
+            }
+        }
+        let mut letters = text.char_indices();
+        letters.all(|(at, c)| drawn[at] || c.is_whitespace() || is_unseen(c))
     }
 
     /// Break it into at most `count` lines, as even as its words allow. The
@@ -249,39 +275,26 @@ impl Shaped {
 }
 
 fn outline(line: &parley::Line<'_, ()>) -> Line {
-    let mut pen = Pen(PathBuilder::new(), 0.0, 0.0);
+    let mut pen = Pen::default();
     let (mut width, mut fat) = (0.0f32, 0.0);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyphs) = item else {
             continue;
         };
         let run = glyphs.run();
-        let Ok(font) = FontRef::from_index(run.font().data.as_ref(), run.font().index) else {
-            continue;
-        };
-        let place: Vec<NormalizedCoord> = run
-            .normalized_coords()
-            .iter()
-            .map(|coord| NormalizedCoord::from_bits(coord.to_bits()))
-            .collect();
-        let outlines = font.outline_glyphs();
+        let Some(hand) = Hand::of(run) else { continue };
         if run.synthesis().embolden() {
             fat = run.font_size() * 0.035;
         }
         let mut at = glyphs.offset();
         for glyph in glyphs.glyphs() {
-            (pen.1, pen.2) = (at + glyph.x, glyph.y);
+            (pen.x, pen.y) = (at + glyph.x, glyph.y);
             at += glyph.advance;
-            if let Some(shape) = outlines.get(GlyphId::new(glyph.id)) {
-                let how =
-                    DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&place));
-                // A glyph that can't be drawn is left out, like in any text.
-                let _ = shape.draw(how, &mut pen);
-            }
+            hand.draw(glyph.id, &mut pen);
         }
         width = width.max(at);
     }
-    let path = pen.0.finish();
+    let path = pen.path.finish();
     let ink = path.as_ref().map(|path| path.bounds());
     Line {
         width: ink.map_or(width, |ink| ink.right()),
@@ -292,30 +305,78 @@ fn outline(line: &parley::Line<'_, ()>) -> Line {
     }
 }
 
+/// Draws the glyphs of a run in its font.
+struct Hand<'a> {
+    outlines: OutlineGlyphCollection<'a>,
+    size: Size,
+    place: Vec<NormalizedCoord>,
+}
+
+impl<'a> Hand<'a> {
+    fn of(run: &parley::Run<'a, ()>) -> Option<Self> {
+        let font = FontRef::from_index(run.font().data.as_ref(), run.font().index).ok()?;
+        let place = run.normalized_coords().iter();
+        Some(Hand {
+            outlines: font.outline_glyphs(),
+            size: Size::new(run.font_size()),
+            place: place
+                .map(|coord| NormalizedCoord::from_bits(coord.to_bits()))
+                .collect(),
+        })
+    }
+
+    /// Draw a glyph, if there is anything to draw.
+    fn draw(&self, glyph: u32, pen: &mut Pen) -> bool {
+        let before = pen.strokes;
+        let how = DrawSettings::unhinted(self.size, LocationRef::new(&self.place));
+        self.outlines
+            .get(GlyphId::new(glyph))
+            .is_some_and(|shape| shape.draw(how, pen).is_ok())
+            && pen.strokes > before
+    }
+}
+
 /// Draws a glyph where it belongs in its line; fonts count upwards.
-struct Pen(PathBuilder, f32, f32);
+#[derive(Default)]
+struct Pen {
+    path: PathBuilder,
+    x: f32,
+    y: f32,
+    /// How many lines it drew.
+    strokes: usize,
+}
+
+impl Pen {
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.x + x, self.y - y)
+    }
+}
 
 impl OutlinePen for Pen {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to(self.1 + x, self.2 - y);
+        let (x, y) = self.at(x, y);
+        self.path.move_to(x, y);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(self.1 + x, self.2 - y);
+        let (x, y) = self.at(x, y);
+        self.strokes += 1;
+        self.path.line_to(x, y);
     }
 
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let (dx, dy) = (self.1, self.2);
-        self.0.quad_to(dx + cx, dy - cy, dx + x, dy - y);
+        let ((cx, cy), (x, y)) = (self.at(cx, cy), self.at(x, y));
+        self.strokes += 1;
+        self.path.quad_to(cx, cy, x, y);
     }
 
     fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
-        let (dx, dy) = (self.1, self.2);
-        self.0
-            .cubic_to(dx + ax, dy - ay, dx + bx, dy - by, dx + x, dy - y);
+        let ((ax, ay), (bx, by), (x, y)) = (self.at(ax, ay), self.at(bx, by), self.at(x, y));
+        self.strokes += 1;
+        self.path.cubic_to(ax, ay, bx, by, x, y);
     }
 
     fn close(&mut self) {
-        self.0.close();
+        self.path.close();
     }
 }

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{Settings, detail, read_json, write_json};
 
 /// Every setting 2.0 does not know.
-const LATER: [&str; 10] = [
+const LATER: [&str; 11] = [
     "theme",
     "target",
     "notify",
@@ -24,6 +24,7 @@ const LATER: [&str; 10] = [
     "auto_apply",
     "translation.skip_mods",
     "translation.auto_resume",
+    "seen",
 ];
 
 const PRIVATE_BEFORE: &str = "private_before_ms";

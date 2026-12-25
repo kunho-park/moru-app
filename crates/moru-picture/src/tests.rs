@@ -3,6 +3,7 @@
 
 mod font;
 mod gone;
+mod odd;
 mod picture;
 mod set;
 mod settle;

@@ -726,8 +726,8 @@ test('until a target is picked, packs are translated into the language of the wi
 });
 
 test('a map with wall pictures reports their count on start and shows the pictures stage only when a run reads them', async () => {
-  const instance = { name: 'Alpine', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
-  const map = { name: 'Alpine', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
+  const instance = { name: 'Summit', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const map = { name: 'Summit', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
   const { flow, run } = await opened([], {
     choose_map: () => folder,
     selected_instance: () => instance,
@@ -767,7 +767,7 @@ test('a finished map or modpack with translated pictures keeps After.pictures an
     is_map: true,
     after: {
       files: step('off'), place: step('done'), share: step('off'),
-      copy: { directory: '/saves/Alpine 한글패치', path: '/saves/Alpine 한글패치', zip: false, behind: false },
+      copy: { directory: '/saves/Summit 한글패치', path: '/saves/Summit 한글패치', zip: false, behind: false },
       pictures: 8,
       pack_rows: 664,
     },
@@ -775,7 +775,7 @@ test('a finished map or modpack with translated pictures keeps After.pictures an
   const { flow, orders } = await opened([mapDone], {
     review_rows: ({ filter }) => filter === 'all' ? [picRow] : [],
     picture: () => drawn,
-    export_map_pack: () => ({ directory: '/out', path: '/out/Alpine.zip', translated: 664, of: 664, withheld: { rows: [], files: [] }, open_error: null }),
+    export_map_pack: () => ({ directory: '/out', path: '/out/Summit.zip', translated: 664, of: 664, withheld: { rows: [], files: [] }, open_error: null }),
   });
   flow.openJob(job.id);
   await Bun.sleep(5);
@@ -788,8 +788,8 @@ test('a finished map or modpack with translated pictures keeps After.pictures an
 });
 
 test('a map exposes pack-vs-copy ways on start, updates prices on switch, and offers expanding a pack-only job to a map copy', async () => {
-  const instance = { name: 'Permafrost', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
-  const map = { name: 'Permafrost', release: '1.21.4', regions: 6, chunks: 2410, sources: { resources: 871, functions: 32, signs: 3 }, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
+  const instance = { name: 'Frostspire', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const map = { name: 'Frostspire', release: '1.21.4', regions: 6, chunks: 2410, sources: { resources: 871, functions: 32, signs: 3 }, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
   const ways = [
     { way: 'pack' as const, lines: 871, stays: { functions: 32, signs: 3 }, blocked: null },
     { way: 'copy' as const, lines: 906, stays: {}, blocked: null },
@@ -824,7 +824,7 @@ test('a map exposes pack-vs-copy ways on start, updates prices on switch, and of
     scope: { way: 'pack' },
     after: {
       files: step('off'), place: step('done'), share: step('off'),
-      copy: { directory: '/out/Permafrost-ko.zip', path: '/out/Permafrost-ko.zip', zip: true, way: 'pack', behind: false },
+      copy: { directory: '/out/Frostspire-ko.zip', path: '/out/Frostspire-ko.zip', zip: true, way: 'pack', behind: false },
       pictures: 0,
     },
   };
@@ -847,7 +847,7 @@ test('a map exposes pack-vs-copy ways on start, updates prices on switch, and of
 });
 
 test('choosing or clearing a map resource pack rescans the map, surfaces errors, and relocates a missing pack on a job', async () => {
-  const instance = { name: 'Permafrost', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const instance = { name: 'Frostspire', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
   let pack: { name: string; chosen: boolean; fits: boolean } | null = null;
   let scanCount = 0;
   const { flow, orders } = await opened([], {
@@ -861,12 +861,12 @@ test('choosing or clearing a map resource pack rescans the map, surfaces errors,
       return {
         ...scan, entries: pack ? 871 : 10, existing: 0, pending: pack ? 871 : 10,
         scope: pack ? { way: 'pack' } : {}, ways,
-        map: { name: 'Permafrost', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
+        map: { name: 'Frostspire', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
       };
     },
     choose_map_pack: ({ zip }: Record<string, unknown>) => {
       if (zip === false) throw new Error('map-pack-invalid: missing pack.mcmeta');
-      pack = { name: 'Permafrost-RP.zip', chosen: true, fits: false };
+      pack = { name: 'Frostspire-RP.zip', chosen: true, fits: false };
       return pack;
     },
     clear_map_pack: () => { pack = null; return null; },
@@ -880,7 +880,7 @@ test('choosing or clearing a map resource pack rescans the map, surfaces errors,
 
   await flow.chooseMapPack(true);
   expect([scanCount, flow.start?.problem, flow.start?.map?.pack, flow.start?.lines, flow.start?.scope.way]).toEqual([
-    2, null, { name: 'Permafrost-RP.zip', chosen: true, fits: false }, 871, 'pack',
+    2, null, { name: 'Frostspire-RP.zip', chosen: true, fits: false }, 871, 'pack',
   ]);
   expect(orders('choose_map_pack')).toEqual([{ zip: false }, { zip: true }]);
 
@@ -903,26 +903,26 @@ test('choosing or clearing a map resource pack rescans the map, surfaces errors,
 });
 
 test('dropping a resource pack onto an open map attaches and rescans it; other drops fall back to open_dropped', async () => {
-  const mapInstance = { name: 'Alpine', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const mapInstance = { name: 'Summit', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
   const otherInstance = { name: 'Trail', version: '1.0', minecraft_version: '1.21.1', loader: 'Fabric', icon: null };
   let pack: { name: string; chosen: boolean; fits: boolean } | null = null;
   let current: 'map' | 'other' = 'map';
   let scans = 0;
   const { flow, orders, drag } = await opened([], {
-    choose_map: () => { current = 'map'; return '/maps/Alpine'; },
+    choose_map: () => { current = 'map'; return '/maps/Summit'; },
     selected_instance: () => current === 'map' ? mapInstance : otherInstance,
     scan_selected: () => {
       scans++;
       if (current === 'other') return { ...scan, folder: '/packs/Trail', pending: 50 };
       return {
-        ...scan, folder: '/maps/Alpine', pending: pack ? 400 : 20,
-        map: { name: 'Alpine', release: '1.21.4', regions: 1, chunks: 2, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
+        ...scan, folder: '/maps/Summit', pending: pack ? 400 : 20,
+        map: { name: 'Summit', release: '1.21.4', regions: 1, chunks: 2, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
       };
     },
     choose_dropped_map_pack: ({ token }: Record<string, unknown>) => {
       if (token === 'bad-pack') throw new Error('map-pack-invalid: no pack.mcmeta');
       if (token === 'rp-zip') {
-        pack = { name: 'Alpine-RP.zip', chosen: true, fits: true };
+        pack = { name: 'Summit-RP.zip', chosen: true, fits: true };
         return pack;
       }
       return null;
@@ -942,7 +942,7 @@ test('dropping a resource pack onto an open map attaches and rescans it; other d
   drag({ event: 'dropped', token: 'rp-zip' });
   await Bun.sleep(10);
   expect([flow.step, flow.start?.problem, flow.start?.map?.pack?.name, flow.start?.lines, scans, orders('open_dropped').length]).toEqual([
-    'start', null, 'Alpine-RP.zip', 400, 2, 0,
+    'start', null, 'Summit-RP.zip', 400, 2, 0,
   ]);
 
   // Dropping something else returns null from choose_dropped_map_pack and falls through to open_dropped.
@@ -976,4 +976,31 @@ test('ScopePreview ways update both map way cards when toggling a kind', async (
   expect(flow.start?.ways).toEqual(initialWays);
   await flow.setScope({ kinds: ['pictures'] });
   expect(flow.start?.ways).toEqual(updatedWays);
+});
+
+test('pictures no model could read are told and read on a press', async () => {
+  const unread: Job = { ...ended, pictures_unread: 3 };
+  const { flow, orders } = await opened([unread], { job_quote: () => ({ ...quote, lines: 0, cap_usd: 0.4, sees: true }) });
+  flow.openJob(unread.id);
+  await Bun.sleep(1);
+  expect(flow.done?.picturesUnread).toMatchObject({ count: 3, sees: true, problem: null });
+  await flow.readPictures();
+  expect(orders('resume_job')).toEqual([{ id: unread.id, order: { capUsd: 0.4, unpriced: false } }]);
+
+  // Nothing is said where all of them were read, and an AI that can't see is named as the reason.
+  const read = await opened([ended]);
+  read.flow.openJob(ended.id);
+  await Bun.sleep(1);
+  expect(read.flow.done?.picturesUnread).toBeNull();
+  const blind = await opened([unread], { job_quote: () => ({ ...quote, sees: false }) });
+  blind.flow.openJob(unread.id);
+  await Bun.sleep(1);
+  expect(blind.flow.done?.picturesUnread?.sees).toBe(false);
+});
+
+test('an AI that cannot see says so before the start', async () => {
+  const offers = scan.offers!.map(offer => ({ ...offer, quote: { ...offer.quote, sees: false } }));
+  const { flow } = await opened([], { scan_selected: () => ({ ...scan, pictures: 11, offers }) });
+  await flow.pickFolder();
+  expect(flow.start?.offers?.every(offer => offer.blind)).toBe(true);
 });

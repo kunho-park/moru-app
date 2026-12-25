@@ -1,0 +1,178 @@
+{
+	"scenario": {
+		"provider": "google",
+		"model": "gemini-3.5-flash",
+		"context": {
+			"systemPrompt": [
+				"You read the words in pictures of Minecraft."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"timestamp": 0,
+					"content": [
+						{
+							"type": "text",
+							"text": "Which of the numbered pictures have words in them? Answer as {\"words\": [1]}."
+						},
+						{
+							"type": "image",
+							"data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAHUlEQVR42mMQsamAow9IAJc4wyDUQIwiZPFBqAEACtjmARf7LuQAAAAASUVORK5CYII=",
+							"mimeType": "image/png"
+						}
+					]
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "medium",
+			"maxTokens": 3000
+		},
+		"response": {
+			"status": 200,
+			"body": "data: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"Look it\", \"thought\": true}]}}], \"modelVersion\": \"gemini-3.5-flash\"}\n\ndata: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \" up.\", \"thought\": true}]}}], \"modelVersion\": \"gemini-3.5-flash\"}\n\ndata: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"확인할게요.\"}]}}], \"modelVersion\": \"gemini-3.5-flash\"}\n\ndata: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": [{\"functionCall\": {\"name\": \"lookup_glossary\", \"args\": {\"term\": \"Head\"}}, \"thoughtSignature\": \"c2lnMQ==\"}]}}], \"modelVersion\": \"gemini-3.5-flash\"}\n\ndata: {\"candidates\": [{\"index\": 0, \"content\": {\"role\": \"model\", \"parts\": []}, \"finishReason\": \"STOP\"}], \"usageMetadata\": {\"promptTokenCount\": 500, \"cachedContentTokenCount\": 100, \"candidatesTokenCount\": 40, \"thoughtsTokenCount\": 25, \"totalTokenCount\": 565}, \"modelVersion\": \"gemini-3.5-flash\"}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse",
+			"headers": {
+				"accept": "text/event-stream",
+				"content-type": "application/json",
+				"x-goog-api-key": "test-key"
+			},
+			"body": {
+				"contents": [
+					{
+						"role": "user",
+						"parts": [
+							{
+								"text": "Which of the numbered pictures have words in them? Answer as {\"words\": [1]}."
+							},
+							{
+								"inlineData": {
+									"mimeType": "image/png",
+									"data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAHUlEQVR42mMQsamAow9IAJc4wyDUQIwiZPFBqAEACtjmARf7LuQAAAAASUVORK5CYII="
+								}
+							}
+						]
+					}
+				],
+				"systemInstruction": {
+					"parts": [
+						{
+							"text": "You read the words in pictures of Minecraft."
+						}
+					]
+				},
+				"generationConfig": {
+					"maxOutputTokens": 11192,
+					"thinkingConfig": {
+						"includeThoughts": true,
+						"thinkingLevel": "MEDIUM"
+					}
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Look it"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " up."
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Look it up."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "확인할게요."
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "확인할게요."
+			},
+			{
+				"type": "toolcall_start",
+				"index": 2
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 2,
+				"delta": "{\"term\":\"Head\"}"
+			},
+			{
+				"type": "toolcall_end",
+				"index": 2,
+				"toolCall": {
+					"id": "<generated>",
+					"name": "lookup_glossary",
+					"arguments": {
+						"term": "Head"
+					}
+				}
+			},
+			{
+				"type": "done",
+				"reason": "toolUse",
+				"message": {
+					"stopReason": "toolUse",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Look it up."
+						},
+						{
+							"type": "text",
+							"text": "확인할게요."
+						},
+						{
+							"type": "toolCall",
+							"id": "<generated>",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Head"
+							}
+						}
+					],
+					"usage": {
+						"input": 400,
+						"output": 65,
+						"cacheRead": 100,
+						"cacheWrite": 0,
+						"totalTokens": 565,
+						"cost": {
+							"input": 0.0006000000000000001,
+							"output": 0.000585,
+							"cacheRead": 0.000014999999999999999,
+							"cacheWrite": 0,
+							"total": 0.0012000000000000001
+						}
+					}
+				}
+			}
+		]
+	}
+}

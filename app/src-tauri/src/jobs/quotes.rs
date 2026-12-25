@@ -42,6 +42,8 @@ pub struct Quote {
     /// More than a chat may spend unseen: the person sees it on a button
     /// first.
     pub(crate) asks_first: bool,
+    /// One of its models sees. Without one the pictures stay as they are.
+    pub(crate) sees: bool,
 }
 
 /// One preset as the start screen offers it.

@@ -31,10 +31,15 @@ pub(crate) struct Fit {
     pub thick: usize,
 }
 
-/// A line by itself, some times as large as it was shaped.
-fn alone(line: &Line, scale: f32) -> Option<Mask> {
+/// A line by itself, `scale` times as large as it was shaped and drawn `fine`
+/// times as large as that, or less where that is large enough, and how fine
+/// it is.
+fn alone(line: &Line, scale: f32, fine: f32) -> Option<(Mask, f32)> {
     let path = line.path.as_ref()?;
     let ink = path.bounds();
+    let area = ink.width() * ink.height() * scale * scale;
+    let fine = (4_000_000.0 / area.max(1.0)).sqrt().min(fine);
+    let scale = scale * fine;
     let size = |length: f32| (length * scale).ceil().max(1.0) as u32 + 2;
     let mut sheet = Pixmap::new(size(ink.width()), size(ink.height()))?;
     let at = Transform::from_translate(1.0, 1.0)
@@ -43,7 +48,7 @@ fn alone(line: &Line, scale: f32) -> Option<Mask> {
     sheet.fill_path(path, &Paint::default(), FillRule::Winding, at, None);
     let part = [0, 0, sheet.width(), sheet.height()];
     let shown = |x, y| sheet.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 127);
-    Some(Mask::of(part, shown))
+    Some((Mask::of(part, shown), fine))
 }
 
 /// How many pixels wider strokes of squares may be to look like the old ones.
@@ -54,7 +59,8 @@ pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
         .saturating_sub(own)
         .min(own);
     let (mut gaps, mut closed) = (0, 0);
-    for letters in fit.lines.iter().filter_map(|line| alone(line, fit.scale)) {
+    let lines = fit.lines.iter();
+    for (letters, _) in lines.filter_map(|line| alone(line, fit.scale, 1.0)) {
         for row in letters.on.chunks(letters.width) {
             let mut last = None;
             for at in (0..row.len()).filter(|at| row[*at]) {
@@ -71,11 +77,10 @@ pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
 /// How much wider the strokes of new letters have to be to look like the old
 /// ones, in pixels; a letter of many strokes has no room for much.
 fn thicker(fit: &Fit, stroke: f32) -> f32 {
-    const FINE: f32 = 4.0;
     let lines = fit.lines.iter();
-    let lines = lines.filter_map(|line| alone(line, fit.scale * FINE));
+    let lines = lines.filter_map(|line| alone(line, fit.scale, 4.0));
     let own = lines
-        .map(|letters| letters.stroke() / FINE)
+        .map(|(letters, fine)| letters.stroke() / fine)
         .fold(0.0, f32::max);
     // Other letters of the same font measure a little otherwise.
     match own < stroke * 0.85 {
@@ -148,16 +153,40 @@ pub(crate) fn draw(
     if fit.squares.is_some() {
         return draw_squares(out, fit, look, middle, frame.height, part);
     }
+    let more = more / fit.scale;
+    // What is too much for one sheet is drawn some rows at a time.
+    let rows = ((SHEET / (right - left) as f32) as u32).max(1);
+    for top in (top..bottom).step_by(rows as usize) {
+        let part = [left, top, right, (top + rows).min(bottom)];
+        draw_smooth(out, fit, look, frame, middle, (more, whole), part);
+    }
+}
+
+/// How many pixels a sheet to draw on has at the most.
+const SHEET: f32 = 24_000_000.0;
+
+/// Letters of any shape, their strokes `more` wider than the font's, as far as
+/// they are in `part`.
+fn draw_smooth(
+    out: &mut Image,
+    fit: &Fit,
+    look: &Look,
+    frame: &Frame,
+    middle: (f32, f32),
+    (more, whole): (f32, bool),
+    [left, top, right, bottom]: [u32; 4],
+) {
+    let outline = look.outline.map_or(0.0, |(_, width)| width);
+    let (dx, dy) = look.depth.map_or((0.0, 0.0), |(_, by)| by);
     let area = (right - left) as f32 * (bottom - top) as f32;
     let finer = [8u32, 4, 2, 1]
         .into_iter()
-        .find(|k| area * (k * k) as f32 <= 24_000_000.0)
+        .find(|k| area * (k * k) as f32 <= SHEET)
         .unwrap_or(1);
     let k = finer as f32;
     let Some(mut sheet) = Pixmap::new((right - left) * finer, (bottom - top) * finer) else {
         return;
     };
-    let more = more / fit.scale;
     let base = Transform::from_scale(k, k).pre_translate(-(left as f32), -(top as f32));
     let line_at = |at: usize, by: (f32, f32)| {
         let (x, y) = fit.starts[at];

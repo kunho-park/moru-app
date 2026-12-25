@@ -241,3 +241,26 @@ fn going_on_asks_for_the_rest_on_top_of_what_the_job_spent() {
     let covered = run.quote(&left, &job.record.options, None, &Before::of(&job));
     assert!(covered.cap_usd.unwrap() >= 3.45);
 }
+
+#[test]
+fn a_run_whose_models_cannot_see_says_so_and_asks_nothing_for_pictures() {
+    let sees = catalog("anthropic", "claude-haiku-4-5");
+    let blind = unlisted("custom", "text-only");
+    let options = JobOptions::default();
+    let (plain, drawn) = (work(40), {
+        let mut work = work(40);
+        work.pictures = 20;
+        work
+    });
+    let priced = |models: &Chains, work: &Work| quote(models, work, &options);
+    let one = std::slice::from_ref;
+    let seeing = chains(one(&sees), one(&sees));
+    assert!(priced(&seeing, &drawn).sees);
+    assert!(priced(&seeing, &drawn).expected_usd > priced(&seeing, &plain).expected_usd);
+    // Whoever settles terms may do the seeing; a stand-in that can't gets
+    // the same request, so its chain doesn't count.
+    assert!(priced(&chains(one(&blind), one(&sees)), &drawn).sees);
+    assert!(!priced(&chains(one(&blind), &[sees, blind.clone()]), &drawn).sees);
+    let blind = chains(one(&blind), one(&blind));
+    assert_eq!(priced(&blind, &drawn), priced(&blind, &plain));
+}

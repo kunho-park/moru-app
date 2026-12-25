@@ -81,6 +81,7 @@
   let v20Dismissed = $state(false);
   let shell = $state<AppShell>();
   let overlayState = $state<PageOverlay | null>(null);
+  let settingsTab = $state<SettingsTab>(initialTab);
   let chatState = $state<boolean | null>(null);
   let historyState = $state<boolean | null>(null);
   let deleteModal = $state<JobCard | null>(null);
@@ -229,8 +230,8 @@
     },
     {
       id: { file: MAP_PICTURES_FILE, key: 'pic-loading.0_text', source_digest: 'sd0' },
-      source_text: 'ALPINE SUMMIT',
-      translated_text: '알파인 정상',
+      source_text: 'NORTH SUMMIT',
+      translated_text: '북쪽 정상',
       status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
     },
     {
@@ -727,6 +728,7 @@
       async translateFresh() { switchSample('4-working'); },
       async reviewAll() { switchSample('4-working-review'); },
       async expandToCopy() { switchSample('4-working'); },
+      async readPictures() { switchSample('4-pictures'); },
       async savePack() { shell?.showToast('리소스팩을 저장했어요'); return true; },
     };
   }
@@ -840,6 +842,7 @@
       onInspect={() => (overlayState = 'detail')}
       onOpenReview={() => (overlayState = 'review')}
       onOpenExport={() => (exportModal = true)}
+      onOpenAiSettings={() => { settingsTab = 'ai'; overlayState = 'settings'; }}
       onToast={(msg) => shell?.showToast(msg)}
     />
   {/snippet}
@@ -849,7 +852,7 @@
       <SettingsSurface
         {wb}
         {theme}
-        {initialTab}
+        initialTab={settingsTab}
         settingsOverride={sampleSettings}
         onOpenExport={() => (exportModal = true)}
         onOpenSetup={() => switchSample('0-ready')}

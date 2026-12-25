@@ -17,6 +17,7 @@ mod set;
 mod settle;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use serde::{Deserialize, Serialize};
 

@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -24,6 +25,7 @@ use moru_picture::{Colour, Image, Piece, Reading, Role as Kind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::budget::Role;
 use crate::caller::Caller;
@@ -33,7 +35,7 @@ use crate::lane::{
     WorkerStatus,
 };
 use crate::model::TranslationModel;
-use crate::prompt;
+use crate::prompt::{self, Messages};
 
 const FILE: &str = "pictures.json";
 /// Changes when pictures are read in another way, so that a job reads them
@@ -43,6 +45,9 @@ const READ_BY: u32 = 1;
 pub(crate) const SHEET_FROM: usize = 10;
 pub(crate) const PICTURES_ON_SHEET: usize = sheet::PICTURES;
 const TRIES: usize = 2;
+/// Requests in a row without a reading after which this model or its server
+/// takes no pictures, whatever the catalog says.
+const GIVE_UP_AFTER: usize = 6;
 const MAX_PIECES: usize = 200;
 const MAX_ABOUT_CHARS: usize = 80;
 
@@ -62,7 +67,7 @@ pub struct Drawn {
     pub image: Arc<dyn Fn() -> Image + Send + Sync>,
     /// Single pixels show, as on a map in the game.
     pub coarse: bool,
-    /// Where a player finds it, in English: `on the walls of the map "Alpine"`.
+    /// Where a player finds it, in English: `on the walls of the map "Summit"`.
     pub place: String,
     /// Where a map shows it.
     pub shown: Vec<Shown>,
@@ -309,6 +314,8 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
                 run: &run,
                 source: &job.record.source,
                 target: &job.record.target,
+                in_vain: AtomicUsize::new(0),
+                given_up: CancellationToken::new(),
             };
             reader.read(&left, &mut readings).await;
             reader.caller.pause()
@@ -368,6 +375,10 @@ struct Reader<'a> {
     run: &'a PicturesRun<'a>,
     source: &'a str,
     target: &'a str,
+    /// Requests without a reading since the last one that gave some.
+    in_vain: AtomicUsize,
+    /// The pictures left stay as they are, and the job goes on.
+    given_up: CancellationToken,
 }
 
 impl Reader<'_> {
@@ -402,6 +413,7 @@ impl Reader<'_> {
         loop {
             while running.len() < at_once
                 && !self.run.control.is_stopping()
+                && !self.given_up.is_cancelled()
                 && let Some((at, drawn)) = queue.next()
             {
                 running.push(async move { (drawn, self.picture(at as u64, drawn).await) });
@@ -417,6 +429,28 @@ impl Reader<'_> {
         }
     }
 
+    /// What the model makes of its answer about `picture`. `None` once
+    /// nothing is asked any more.
+    async fn asked<T>(
+        &self,
+        messages: &Messages,
+        picture: &Part,
+        understood: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<Option<T>> {
+        let answer = tokio::select! {
+            biased;
+            () = self.given_up.cancelled() => return None,
+            answer = self.caller.ask_about(messages, picture) => answer?,
+        };
+        let understood = answer.ok().and_then(|answer| understood(&answer));
+        if understood.is_some() {
+            self.in_vain.store(0, Ordering::Relaxed);
+        } else if self.in_vain.fetch_add(1, Ordering::Relaxed) + 1 >= GIVE_UP_AFTER {
+            self.given_up.cancel();
+        }
+        Some(understood)
+    }
+
     /// Which of `all` show nothing to read, as far as sheets of them can tell.
     async fn without_words<'d>(&self, all: &[&'d Drawn]) -> HashSet<&'d str> {
         let sheets = all.chunks(sheet::PICTURES).map(async |some| {
@@ -427,14 +461,12 @@ impl Reader<'_> {
             });
             let picture = picture.await.ok()?;
             let messages = prompt::picking(some.len());
-            let answer = self.caller.ask_about(&messages, &picture).await?.ok()?;
-            let answer = prompt::parse_object(&answer).ok()?;
-            let words: HashSet<u64> = answer
-                .get("words")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_u64)
-                .collect();
+            let told = |answer: &str| -> Option<HashSet<u64>> {
+                let answer = prompt::parse_object(answer).ok()?;
+                let words = answer.get("words")?.as_array()?;
+                Some(words.iter().filter_map(Value::as_u64).collect())
+            };
+            let words = self.asked(&messages, &picture, told).await??;
             let numbered = some.iter().zip(1u64..);
             let plain = numbered.filter(|(_, number)| !words.contains(number));
             Some(
@@ -468,20 +500,18 @@ impl Reader<'_> {
         let picture = part(sheet::alone(&image));
         let mut best: Option<(usize, Reading)> = None;
         for _ in 0..TRIES {
-            match self.caller.ask_about(&messages, &picture).await {
-                Some(Ok(answer)) => {
-                    let Some((lost, reading)) = understood(&answer, &image) else {
-                        continue;
-                    };
-                    if best.as_ref().is_none_or(|(fewest, _)| lost < *fewest) {
-                        best = Some((lost, reading));
-                    }
-                    if lost == 0 {
-                        break;
-                    }
-                }
-                Some(Err(_)) => {}
-                None => break,
+            let told = |answer: &str| understood(answer, &image);
+            let Some(answer) = self.asked(&messages, &picture, told).await else {
+                break;
+            };
+            let Some((lost, reading)) = answer else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(fewest, _)| lost < *fewest) {
+                best = Some((lost, reading));
+            }
+            if lost == 0 {
+                break;
             }
         }
         let status = match &best {

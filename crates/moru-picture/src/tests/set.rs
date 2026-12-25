@@ -2,7 +2,7 @@
 
 use super::font::BLANK;
 use super::picture::*;
-use super::{fonts, plain, set};
+use super::{fonts, plain, set, taken_out};
 use crate::find::find;
 use crate::frame::Frame;
 use crate::{Align, Canvas, Colour, Face, Fonts, Image, Outcome, redraw};
@@ -207,6 +207,55 @@ fn a_line_and_a_shadow_are_measured() {
                 assert!(apart([r, g, b, 255], colour) < 40, "{case}");
             }
         }
+    }
+}
+
+/// Letters hundreds of pixels high are looked at with some pixels as one.
+#[test]
+fn letters_of_any_size_are_measured_and_go() {
+    for (ground, plate) in [
+        ("one colour", Image::flat(1100, 420, BLUE)),
+        ("nothing", Image::clear(1100, 420)),
+    ] {
+        let one = Lettering {
+            outline: Some((BLACK, 8.0)),
+            depth: Some((RED, (0.0, 24.0))),
+            ..words("HOTEL", 40.0, 40.0, 35.0, WHITE)
+        };
+        let image = plate.clone().with(&[&one]);
+        let mut read = reading(&image, &[&one]);
+        // Told a little too narrow and too low.
+        for (end, by) in read.pieces[0]
+            .bounds
+            .iter_mut()
+            .zip([20.0, 9.0, -15.0, 12.0])
+        {
+            *end += by;
+        }
+        assert_eq!(crate::settle(&image, &mut read), 1);
+        let [left, top, right, bottom] = one.bounds();
+        let found = read.pieces[0].bounds;
+        for (end, due) in
+            found
+                .into_iter()
+                .zip([left / 1.1, top / 0.42, right / 1.1, bottom / 0.42])
+        {
+            assert!((end - due).abs() < 12.0, "{found:?} on {ground}");
+        }
+        let frame = Frame::of(&read.pieces[0], image.width, image.height);
+        let old = find(&image, &read.pieces[0], &frame, &[], &[]).unwrap();
+        assert!(
+            (old.capital - 245.0).abs() < 8.0,
+            "{} on {ground}",
+            old.capital
+        );
+        let (_, width) = old.look.outline.unwrap();
+        let (_, (dx, dy)) = old.look.depth.unwrap();
+        assert!((width - 8.0).abs() < 3.0 && dx == 0.0 && (dy - 24.0).abs() < 4.0);
+        let out = taken_out(&image, &read, None);
+        assert_eq!(out.unlike(&plate).count(), 0, "still on {ground}");
+        let (_, outcomes) = set(&image, &read, &["나무"]);
+        assert!(height(outcomes[0]) > 240.0);
     }
 }
 

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/moru-core", "crates/moru-llm", "crates/moru-picture", "crates/moru-agent", "crates/moru-translate", "crates/moru-web-client", "crates/moru-runtime", "crates/moru-cli", "crates/moru-wasm"]
 
 [workspace.package]
-version = "2.1.1"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

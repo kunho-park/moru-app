@@ -7,6 +7,7 @@ use crate::colour::Lab;
 use crate::find::Old;
 use crate::mask::Mask;
 use crate::near::Ground;
+use crate::view::View;
 
 /// Take the old letters out of `image` and put there what was behind them:
 /// nothing, one colour, the picture without its lettering, or else more of
@@ -19,15 +20,19 @@ pub(crate) fn clear(image: &mut Image, olds: &[&Old], plate: Option<&Image>) {
                 paint(image, &old.mask, |_, _| colour);
             }
             (Ground::Picture, Some(plate)) => paint(image, &old.mask, |x, y| plate.at(x, y)),
+            // Letters may be told more than once.
+            (Ground::Picture, None) if holes.iter().any(|hole| hole.mask.covers(&old.mask)) => {}
             (Ground::Picture, None) => holes.push(old),
         }
     }
     // The letters of a piece are not what is behind the one beside it.
+    let mut left = ALL_TEXTURED;
     for (at, old) in holes.iter().enumerate() {
         let around = Around::of(image, old, &holes[at + 1..]);
-        let cells = around.filled();
+        let cells = around.filled(&mut left);
         paint(image, &old.mask, |x, y| {
-            cells[(y - around.top) as usize * around.width + (x - around.left) as usize]
+            let (x, y) = ((x - around.left) / around.by, (y - around.top) / around.by);
+            cells[y as usize * around.width + x as usize]
         });
     }
 }
@@ -42,6 +47,8 @@ fn paint(image: &mut Image, mask: &Mask, colour: impl Fn(u32, u32) -> [u8; 4]) {
 struct Around {
     left: u32,
     top: u32,
+    /// How many pixels each way are one of `cells`.
+    by: u32,
     width: usize,
     height: usize,
     cells: Vec<[u8; 4]>,
@@ -53,8 +60,12 @@ struct Around {
 /// Up to this many pixels are filled with the texture around them; a larger
 /// hole only gets its colours.
 const TEXTURED: usize = 14_000;
+/// And up to this many in all holes of a picture.
+const ALL_TEXTURED: usize = 40 * TEXTURED;
 /// With no more colours around it, a picture was made pixel by pixel.
 const FEW: usize = 64;
+/// And its letters are no larger than this together.
+const DRAWN: usize = 200_000;
 /// A patch is this many pixels to every side of its middle.
 const PATCH: i64 = 3;
 
@@ -66,47 +77,70 @@ impl Around {
         let top = mask.top.saturating_sub(MARGIN);
         let right = (mask.left + mask.width as u32 + MARGIN).min(image.width);
         let bottom = (mask.top + mask.height as u32 + MARGIN).min(image.height);
-        let places = (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y)));
-        let in_hole = |(x, y)| mask.has(i64::from(x), i64::from(y));
+        let view = View::of(image, [left, top, right, bottom], 0.0);
+        let by = view.as_ref().map_or(1, |view| view.by);
+        let (width, height) = ((right - left).div_ceil(by), (bottom - top).div_ceil(by));
+        let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let places = places.map(|(x, y)| (left + x * by, top + y * by));
+        // A pixel that is missing spoils those it is one with.
+        let any = |which: &dyn Fn((u32, u32)) -> bool, (x, y): (u32, u32)| {
+            (0..by * by).any(|at| which((x + at % by, y + at / by)))
+        };
+        let in_hole = |(x, y): (u32, u32)| mask.has(i64::from(x), i64::from(y));
         // A drawing beside the letters ends there, and does not go on behind
         // them.
         let unknown = others.iter().map(|other| &other.mask).chain([&old.drawing]);
         let unknown: Vec<&Mask> = unknown
             .filter(|other| other.is_near(mask, MARGIN))
+            .take(64)
             .collect();
-        let in_any = |(x, y)| {
+        let in_any = |(x, y): (u32, u32)| {
             let mut unknown = unknown.iter();
             unknown.any(|other| other.has(i64::from(x), i64::from(y)))
         };
+        let hole: Vec<bool> = places.clone().map(|at| any(&in_hole, at)).collect();
+        let missing = places.clone().zip(&hole);
         Around {
             left,
             top,
-            width: (right - left) as usize,
-            height: (bottom - top) as usize,
-            cells: places.clone().map(|(x, y)| image.at(x, y)).collect(),
-            hole: places.clone().map(in_hole).collect(),
-            missing: places.map(|at| in_hole(at) || in_any(at)).collect(),
+            by,
+            width: width as usize,
+            height: height as usize,
+            missing: missing
+                .map(|(at, hole)| *hole || any(&in_any, at))
+                .collect(),
+            hole,
+            cells: match view {
+                Some(view) => view.image.pixels,
+                None => places.map(|(x, y)| image.at(x, y)).collect(),
+            },
         }
     }
 
-    fn filled(&self) -> Vec<[u8; 4]> {
+    /// The cells with the hole filled. Of the `left` pixels that may get a
+    /// texture, its own are taken.
+    fn filled(&self, left: &mut usize) -> Vec<[u8; 4]> {
+        let holes = self.hole.iter().filter(|hole| **hole).count();
         let known = self.cells.iter().zip(&self.missing);
-        let known = known
+        let mut known = known
             .filter(|(_, missing)| !**missing)
             .map(|(cell, _)| cell);
         let mut colours = HashSet::new();
-        if known.into_iter().all(|cell| {
-            colours.insert(cell);
-            colours.len() <= FEW
-        }) {
+        let mut are_few = || {
+            known.all(|cell| {
+                colours.insert(cell);
+                colours.len() <= FEW
+            })
+        };
+        if self.by == 1 && holes <= DRAWN && are_few() {
             return self.nearest();
         }
         let smooth = self.smooth();
-        let holes = self.hole.iter().filter(|hole| **hole).count();
-        match holes <= TEXTURED {
-            true => self.textured(smooth),
-            false => smooth,
+        if self.by > 1 || holes > TEXTURED.min(*left) {
+            return smooth;
         }
+        *left -= holes;
+        self.textured(smooth)
     }
 
     /// What is made of few colours goes on along the row or the column where

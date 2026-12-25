@@ -54,6 +54,8 @@ type Finished = {
   review: Priced | null;
   retry: Priced | null;
   expandMap: { quote: Priced; stays: Record<string, number> } | null;
+  /** Reading the pictures no model could read. */
+  pictures: Priced | null;
   samples: Sample[];
   picture: MapPicture | null;
   /** What is in the game has other lines than the job by now. */
@@ -694,6 +696,7 @@ export class LiveFlow implements Flow {
     return scan ? scan.offers.map(({ preset, quote, slow, translate, terms, review, merge }) => ({
       preset, minutes: quote.minutes, cost: this.#cost(quote, translate), models: { translate, terms, review, merge },
       slow: slow && { minutes: slow.minutes, cost: this.#cost(slow, translate) },
+      ...(quote.sees === false ? { blind: true } : {}),
     })) : null;
   });
   #chosen = $derived.by<Preset>(() => {
@@ -958,13 +961,14 @@ export class LiveFlow implements Flow {
     const pack = this.#packOf(job);
     const isPackOnlyMap = Boolean(job.is_map && (job.after?.copy?.way === 'pack' || job.scope?.way === 'pack') && !job.taken && !job.is_mock);
     const copyScope = isPackOnlyMap ? pickWay(job.scope ?? {}, 'copy') : null;
-    const [review, retry, samples, saved, jobScope, expandQuote] = await Promise.all([
+    const [review, retry, samples, saved, jobScope, expandQuote, pictures] = await Promise.all([
       this.#unread(job) ? priced(client.call('job_quote', { id, scope: null, review: !this.#readsRest(job) })) : null,
       left.length && !job.taken ? priced(client.call('retranslate_quote', { id, rows: left.map(row => row.id) })) : null,
       known(client.call('job_samples', { id })),
       pack.zip && !pack.map ? known(client.call('export_manifest', { id })) : null,
       isPackOnlyMap ? known(this.wb.serial(id, () => client.call('job_scope', { id }))) : null,
       copyScope ? priced(client.call('job_quote', { id, scope: copyScope, review: false })) : null,
+      job.pictures_unread && !job.taken && !job.is_mock ? priced(client.call('job_quote', { id, scope: null, review: false })) : null,
     ]);
     const packStays = jobScope?.ways?.find(item => item.way === 'pack')?.stays ?? {};
     const expandMap = expandQuote && (expandQuote.problem !== null || expandQuote.quote.lines > 0)
@@ -980,7 +984,7 @@ export class LiveFlow implements Flow {
     const applied = state?.applied;
     const kinds = Object.entries(saved?.kinds ?? {});
     this.#finished.set(id, {
-      play, left, review, retry, expandMap, samples: samples ?? this.#finished.get(id)?.samples ?? [], picture, behind: applied?.behind ?? false,
+      play, left, review, retry, expandMap, pictures, samples: samples ?? this.#finished.get(id)?.samples ?? [], picture, behind: applied?.behind ?? false,
       applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
       files: ([['resource_pack', 'resourcepacks'], ['overrides', 'pack']] as const)
         .flatMap(([kind, to]) => kinds.filter(([, of]) => of === kind).map(([file]) => ({ name: basename(file), to }))),
@@ -1022,6 +1026,10 @@ export class LiveFlow implements Flow {
       job: card, place: going(after?.place), takenOut: job.apply && after?.place.state === 'off',
       share: { ...going(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
       applied: read?.applied ?? null, copy: after?.copy ?? null, pictures: after?.pictures ?? 0,
+      picturesUnread: read?.pictures && job.pictures_unread ? {
+        count: job.pictures_unread, sees: read.pictures.quote?.sees !== false,
+        cost: read.pictures.quote ? this.#cost(read.pictures.quote, job.crew.translate) : null, problem: read.pictures.problem,
+      } : null,
       packOnly: isPackWay ? null : this.wb.mapPackCoverage(job),
       expandMap: expandRead ? {
         lines: expandRead.quote.quote?.lines ?? Object.values(expandRead.stays).reduce((sum, n) => sum + n, 0),
@@ -1127,6 +1135,19 @@ export class LiveFlow implements Flow {
     };
     await this.#tell(job, async () => {
       const going = await this.wb.client.call('resume_job', { id, order });
+      this.wb.keep(going);
+      this.#follow(going);
+    });
+  }
+  /** The pictures no model could read, and what is in them. */
+  async readPictures(): Promise<void> {
+    const job = this.#jobAt;
+    if (!job) return;
+    const { id } = job;
+    const quote = this.#finished.get(id)?.pictures?.quote;
+    if (!quote) { await this.#readFinished(id); return; }
+    await this.#tell(job, async () => {
+      const going = await this.wb.client.call('resume_job', { id, order: { capUsd: quote.cap_usd, unpriced: quote.unpriced !== null } });
       this.wb.keep(going);
       this.#follow(going);
     });

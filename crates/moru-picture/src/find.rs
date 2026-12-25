@@ -7,6 +7,7 @@ use crate::colour::{Lab, main_colour, median};
 use crate::frame::Frame;
 use crate::mask::Mask;
 use crate::near::{Ground, Near};
+use crate::view::View;
 use crate::{Colour, Image, Piece};
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,23 @@ fn band(frame: &Frame, (x, y): (u32, u32)) -> usize {
     (((v / frame.height + 0.5) * BANDS as f32) as usize).min(BANDS - 1)
 }
 
+/// How far around a box its letters may go, in one of lines that high.
+fn margin(line: f32) -> f32 {
+    (line * 0.4).max(2.0)
+}
+
+/// How far around a box is looked: far enough to see that a part of a drawing
+/// goes on outside.
+pub(crate) fn reach(line: f32) -> f32 {
+    margin(line) + line * 1.5
+}
+
+/// How many pixels are looked at for all pieces of a picture together. Boxes
+/// that lie over each other again and again are none somebody read.
+pub(crate) fn enough(image: &Image) -> usize {
+    (image.pixels.len() * 8).min(1 << 26) + (1 << 22)
+}
+
 /// Find the letters of `piece` in the box `frame`, beside the boxes of
 /// lettering that goes as well and of what stays. `None` when nothing in it
 /// has the letters' colour.
@@ -61,9 +79,25 @@ pub(crate) fn find(
     staying: &[Frame],
 ) -> Option<Old> {
     let line = line_height(piece, frame);
-    let margin = (line * 0.4).max(2.0);
-    // Wide enough to see that a part of a drawing goes on outside.
-    let near = Near::of(image, frame, margin + line * 1.5);
+    let bounds = frame.bounds(reach(line), image.width, image.height);
+    let Some(view) = View::of(image, bounds, line) else {
+        return look(image, piece, frame, going, staying);
+    };
+    let (going, staying) = (view.frames(going), view.frames(staying));
+    let old = look(&view.image, piece, &view.frame(frame), &going, &staying)?;
+    Some(view.whole(old))
+}
+
+fn look(
+    image: &Image,
+    piece: &Piece,
+    frame: &Frame,
+    going: &[Frame],
+    staying: &[Frame],
+) -> Option<Old> {
+    let line = line_height(piece, frame);
+    let margin = margin(line);
+    let near = Near::of(image, frame, reach(line));
     let (goes, stays) = (near.held_by(going), near.held_by(staying));
     let mine = |at: usize| !stays[at] && (near.beyond[at] <= 0.0 || !goes[at]);
     let close = near.those(|at| near.beyond[at] <= margin && mine(at));
@@ -191,10 +225,12 @@ pub(crate) fn find(
         Some(_) => 0,
         None => (line / 24.0).round().max(1.0) as usize,
     };
-    let outline = sides.outline.map_or(0.0, |(_, width)| width).ceil() as usize;
+    let outline = sides.outline.map_or(0.0, |(_, width)| width);
+    let around = (outline + soft as f32).round() as usize;
+    let (dx, dy) = sides.depth.map_or((0.0, 0.0), |(_, by)| by);
     let over = core
-        .grown(outline + soft, |at| close.on[at])
-        .swept(sides.depth.map_or((0.0, 0.0), |(_, by)| by))
+        .grown(around, |at| close.on[at])
+        .swept((dx, dy))
         .and(&close.on);
     let (mask, drawing) = if let Some(art) = art {
         // A slanted side may reach a pixel further where a letter turns.
@@ -218,9 +254,15 @@ pub(crate) fn find(
         let looks = [sides.outline.map(|(c, _)| c), sides.depth.map(|(c, _)| c)];
         let looks = looks.into_iter().flatten().map(Lab::of);
         let looks: Vec<Lab> = labs.iter().copied().chain(looks).collect();
-        // Past the end of a label there is something else. Where a letter ends
-        // on a drawing, a little further on there still is a part of it.
-        let joined = over.and(&drawn.on);
+        // Past the end of a label there is something else, which goes on
+        // further out than a letter's sides. Where a letter ends on a
+        // drawing, a little further on there still is a part of it.
+        let own: Vec<Lab> = looks.iter().copied().chain(behind).collect();
+        let odd = |at: usize| drawn.on[at] && !apart.on[at] && !near.labs[at].is_mixed(&own);
+        let past = over.grown(1, odd).less(&over);
+        let sides = around + dx.abs().max(dy.abs()).ceil() as usize;
+        let past = past.grown(sides, |at| over.on[at] && odd(at));
+        let joined = over.and(&drawn.on).less(&past);
         let joined = joined.grown(2, |at| drawn.on[at] && inside.on[at] && edge(at));
         let joined = joined.parts(|part| part.iter().any(|at| core.on[*at]));
         let faint = |at: usize| match behind {

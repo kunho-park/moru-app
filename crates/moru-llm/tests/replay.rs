@@ -183,4 +183,11 @@ replay_tests!(
     ollama_tools,
     ollama_stream_error,
     ollama_http_500,
+    openai_completions_picture,
+    openrouter_picture,
+    openai_responses_picture,
+    openai_codex_picture,
+    anthropic_picture,
+    google_picture,
+    ollama_picture,
 );

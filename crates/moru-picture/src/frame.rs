@@ -1,6 +1,6 @@
 //! The box a piece of lettering fills, upright or tilted.
 
-use crate::Piece;
+use crate::{Image, Piece};
 
 /// In pixels: a middle, a size, and the turn as an angle with its cosine and
 /// sine, clockwise on a picture whose rows count downwards.
@@ -46,9 +46,41 @@ impl Frame {
 
     /// Whether another box can be less than `reach` away.
     pub fn is_near(&self, other: &Frame, reach: f32) -> bool {
-        let radius = |frame: &Frame| frame.width.hypot(frame.height) / 2.0;
-        let apart = (self.x - other.x).hypot(self.y - other.y);
-        apart < radius(self) + radius(other) + reach
+        let ((w, h), (x, y)) = (self.half(0.0), other.half(0.0));
+        (self.x - other.x).abs() < w + x + reach && (self.y - other.y).abs() < h + y + reach
+    }
+
+    /// The boxes up to `reach` around the one at `at`. More than some are none
+    /// somebody read there.
+    pub fn beside(frames: &[Frame], at: usize, reach: f32) -> impl Iterator<Item = usize> + '_ {
+        let near = move |other: &usize| *other != at && frames[at].is_near(&frames[*other], reach);
+        (0..frames.len()).filter(near).take(64)
+    }
+
+    /// How many pixels there are up to `margin` around it.
+    pub fn area(&self, margin: f32, image: &Image) -> usize {
+        let [left, top, right, bottom] = self.bounds(margin, image.width, image.height);
+        (right - left) as usize * (bottom - top) as usize
+    }
+
+    /// How far it and `margin` around it go from its middle, to a side and
+    /// up or down.
+    fn half(&self, margin: f32) -> (f32, f32) {
+        let (w, h) = (self.width / 2.0 + margin, self.height / 2.0 + margin);
+        let (cos, sin) = (self.cos.abs(), self.sin.abs());
+        (w * cos + h * sin, w * sin + h * cos)
+    }
+
+    /// The same box in a picture of what is right of `left` and below `top`,
+    /// where `by` pixels are one.
+    pub fn seen_from(&self, (left, top): (u32, u32), by: f32) -> Self {
+        Frame {
+            x: (self.x - left as f32) / by,
+            y: (self.y - top as f32) / by,
+            width: self.width / by,
+            height: self.height / by,
+            ..*self
+        }
     }
 
     /// The same middle and turn with another size.
@@ -107,9 +139,7 @@ impl Frame {
     /// The pixels the box and `margin` around it can touch: left, top, right
     /// and bottom, the last two not included.
     pub fn bounds(&self, margin: f32, width: u32, height: u32) -> [u32; 4] {
-        let (w, h) = (self.width / 2.0 + margin, self.height / 2.0 + margin);
-        let x = w * self.cos.abs() + h * self.sin.abs();
-        let y = w * self.sin.abs() + h * self.cos.abs();
+        let (x, y) = self.half(margin);
         let clip = |value: f32, most: u32| (value.max(0.0) as u32).min(most);
         [
             clip((self.x - x).floor(), width),

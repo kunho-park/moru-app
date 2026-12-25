@@ -59,13 +59,16 @@
   let mapPackBusy = $derived(Boolean(start?.mapPackBusy));
   let pictureCount = $derived(start?.pictures ?? 0);
   let showPictureSwitch = $derived(pictureCount > 0 && !(start?.map && activeWay === 'pack'));
+  let picturesBlind = $derived(Boolean(offer?.blind && showPictureSwitch));
   let showSwitchPlate = $derived(Boolean(start && (showPictureSwitch || offer?.slow || (start.apply !== null && ways.length === 0) || start.share !== null)));
   let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
   let picturesLabel = $derived(start?.map ? t.switchPicturesLabel : t.switchPackPicturesLabel);
   let picturesMeta = $derived(
-    start?.map
-      ? fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(pictureCount) })
-      : fmt(picturesOn ? t.switchPackPicturesMeta : t.switchPackPicturesOffMeta, { n: num.format(pictureCount) }),
+    picturesBlind
+      ? fmt(start?.map ? t.switchPicturesBlindMeta : t.switchPackPicturesBlindMeta, { n: num.format(pictureCount) })
+      : start?.map
+        ? fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(pictureCount) })
+        : fmt(picturesOn ? t.switchPackPicturesMeta : t.switchPackPicturesOffMeta, { n: num.format(pictureCount) }),
   );
 
   function langLabel(code: string): string {
@@ -412,13 +415,14 @@
         {#if showSwitchPlate}
           <div class="plate-list">
             {#if showPictureSwitch}
-              <div class="switch-row">
+              <div class={['switch-row', { 'is-blind': picturesBlind }]}>
                 <div class="switch-info">
                   <span class="switch-label">{picturesLabel}</span>
                   <span class="switch-meta">{picturesMeta}</span>
                 </div>
                 <button type="button" class="switch-btn" role="switch" aria-label={picturesLabel}
-                  aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
+                  aria-checked={picturesBlind ? false : picturesOn}
+                  disabled={picturesBlind || start.blocked === 'counting' || start.blocked === 'starting'}
                   onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
               </div>
             {/if}
@@ -827,6 +831,9 @@
   .way-foot.is-ok { color: var(--ok); font-weight: 600; }
   .way-foot.is-muted { color: var(--fg-muted); }
   .choice-stack.is-recounting { opacity: 0.65; transition: opacity 150ms ease; }
+  .switch-row.is-blind .switch-label { color: var(--fg-muted); }
+  .switch-row.is-blind .switch-meta { color: var(--warn); }
+  .switch-row.is-blind .switch-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   @media (prefers-reduced-motion: reduce) {
     .way-card:active:not(:disabled) { transform: none; }
     .map-pack-popover { animation: none; }

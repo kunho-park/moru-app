@@ -1,0 +1,201 @@
+{
+	"scenario": {
+		"provider": "openai",
+		"model": "gpt-5.5",
+		"context": {
+			"systemPrompt": [
+				"You read the words in pictures of Minecraft."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"timestamp": 0,
+					"content": [
+						{
+							"type": "text",
+							"text": "Which of the numbered pictures have words in them? Answer as {\"words\": [1]}."
+						},
+						{
+							"type": "image",
+							"data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAHUlEQVR42mMQsamAow9IAJc4wyDUQIwiZPFBqAEACtjmARf7LuQAAAAASUVORK5CYII=",
+							"mimeType": "image/png"
+						}
+					]
+				}
+			]
+		},
+		"options": {
+			"apiKey": "test-key",
+			"sessionId": "moru-session-0001",
+			"reasoning": "high"
+		},
+		"response": {
+			"status": 200,
+			"body": "event: response.created\ndata: {\"type\": \"response.created\", \"response\": {\"id\": \"resp_1\", \"status\": \"in_progress\"}}\n\nevent: response.output_item.added\ndata: {\"type\": \"response.output_item.added\", \"output_index\": 0, \"item\": {\"id\": \"rs_1\", \"type\": \"reasoning\", \"summary\": []}}\n\nevent: response.reasoning_summary_part.added\ndata: {\"type\": \"response.reasoning_summary_part.added\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"part\": {\"type\": \"summary_text\", \"text\": \"\"}}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\": \"response.reasoning_summary_text.delta\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"delta\": \"Need the\"}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\": \"response.reasoning_summary_text.delta\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"delta\": \" glossary.\"}\n\nevent: response.reasoning_summary_text.done\ndata: {\"type\": \"response.reasoning_summary_text.done\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"text\": \"Need the glossary.\"}\n\nevent: response.reasoning_summary_part.done\ndata: {\"type\": \"response.reasoning_summary_part.done\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"part\": {\"type\": \"summary_text\", \"text\": \"Need the glossary.\"}}\n\nevent: response.output_item.done\ndata: {\"type\": \"response.output_item.done\", \"output_index\": 0, \"item\": {\"id\": \"rs_1\", \"type\": \"reasoning\", \"encrypted_content\": \"enc123\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"Need the glossary.\"}]}}\n\nevent: response.output_item.added\ndata: {\"type\": \"response.output_item.added\", \"output_index\": 1, \"item\": {\"id\": \"msg_1\", \"type\": \"message\", \"role\": \"assistant\", \"status\": \"in_progress\", \"content\": []}}\n\nevent: response.content_part.added\ndata: {\"type\": \"response.content_part.added\", \"output_index\": 1, \"item_id\": \"msg_1\", \"content_index\": 0, \"part\": {\"type\": \"output_text\", \"text\": \"\", \"annotations\": []}}\n\nevent: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"output_index\": 1, \"item_id\": \"msg_1\", \"content_index\": 0, \"delta\": \"확인해 볼게요\"}\n\nevent: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"output_index\": 1, \"item_id\": \"msg_1\", \"content_index\": 0, \"delta\": \".\"}\n\nevent: response.output_text.done\ndata: {\"type\": \"response.output_text.done\", \"output_index\": 1, \"item_id\": \"msg_1\", \"content_index\": 0, \"text\": \"확인해 볼게요.\"}\n\nevent: response.output_item.done\ndata: {\"type\": \"response.output_item.done\", \"output_index\": 1, \"item\": {\"id\": \"msg_1\", \"type\": \"message\", \"role\": \"assistant\", \"status\": \"completed\", \"content\": [{\"type\": \"output_text\", \"text\": \"확인해 볼게요.\", \"annotations\": []}]}}\n\nevent: response.output_item.added\ndata: {\"type\": \"response.output_item.added\", \"output_index\": 2, \"item\": {\"id\": \"fc_1\", \"type\": \"function_call\", \"call_id\": \"call_9\", \"name\": \"lookup_glossary\", \"arguments\": \"\", \"status\": \"in_progress\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\": \"response.function_call_arguments.delta\", \"output_index\": 2, \"item_id\": \"fc_1\", \"delta\": \"{\\\"term\\\":\"}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\": \"response.function_call_arguments.delta\", \"output_index\": 2, \"item_id\": \"fc_1\", \"delta\": \"\\\"Head\\\"}\"}\n\nevent: response.function_call_arguments.done\ndata: {\"type\": \"response.function_call_arguments.done\", \"output_index\": 2, \"item_id\": \"fc_1\", \"arguments\": \"{\\\"term\\\":\\\"Head\\\"}\"}\n\nevent: response.output_item.done\ndata: {\"type\": \"response.output_item.done\", \"output_index\": 2, \"item\": {\"id\": \"fc_1\", \"type\": \"function_call\", \"call_id\": \"call_9\", \"name\": \"lookup_glossary\", \"arguments\": \"{\\\"term\\\":\\\"Head\\\"}\", \"status\": \"completed\"}}\n\nevent: response.completed\ndata: {\"type\": \"response.completed\", \"response\": {\"id\": \"resp_1\", \"status\": \"completed\", \"usage\": {\"input_tokens\": 400, \"input_tokens_details\": {\"cached_tokens\": 100}, \"output_tokens\": 80, \"output_tokens_details\": {\"reasoning_tokens\": 30}, \"total_tokens\": 480}}}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://api.openai.com/v1/responses",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer test-key",
+				"content-type": "application/json",
+				"session_id": "moru-session-0001",
+				"x-client-request-id": "moru-session-0001"
+			},
+			"body": {
+				"model": "gpt-5.5",
+				"input": [
+					{
+						"role": "developer",
+						"content": "You read the words in pictures of Minecraft."
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "Which of the numbered pictures have words in them? Answer as {\"words\": [1]}."
+							},
+							{
+								"type": "input_image",
+								"detail": "auto",
+								"image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAHUlEQVR42mMQsamAow9IAJc4wyDUQIwiZPFBqAEACtjmARf7LuQAAAAASUVORK5CYII="
+							}
+						]
+					}
+				],
+				"stream": true,
+				"prompt_cache_key": "moru-session-0001",
+				"store": false,
+				"stream_options": {
+					"include_obfuscation": false
+				},
+				"max_output_tokens": 64000,
+				"include": [
+					"reasoning.encrypted_content"
+				],
+				"reasoning": {
+					"effort": "high",
+					"summary": "auto"
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Need the"
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": " glossary."
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "\n\n"
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Need the glossary."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "확인해 볼게요"
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "."
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "확인해 볼게요."
+			},
+			{
+				"type": "toolcall_start",
+				"index": 2
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 2,
+				"delta": "{\"term\":"
+			},
+			{
+				"type": "toolcall_delta",
+				"index": 2,
+				"delta": "\"Head\"}"
+			},
+			{
+				"type": "toolcall_end",
+				"index": 2,
+				"toolCall": {
+					"id": "call_9|fc_1",
+					"name": "lookup_glossary",
+					"arguments": {
+						"term": "Head"
+					}
+				}
+			},
+			{
+				"type": "done",
+				"reason": "toolUse",
+				"message": {
+					"stopReason": "toolUse",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Need the glossary.",
+							"signature": "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"enc123\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Need the glossary.\"}]}"
+						},
+						{
+							"type": "text",
+							"text": "확인해 볼게요."
+						},
+						{
+							"type": "toolCall",
+							"id": "call_9|fc_1",
+							"name": "lookup_glossary",
+							"arguments": {
+								"term": "Head"
+							}
+						}
+					],
+					"usage": {
+						"input": 300,
+						"output": 80,
+						"cacheRead": 100,
+						"cacheWrite": 0,
+						"totalTokens": 480,
+						"cost": {
+							"input": 0.0015,
+							"output": 0.0024000000000000002,
+							"cacheRead": 0.000049999999999999996,
+							"cacheWrite": 0,
+							"total": 0.00395
+						}
+					},
+					"responseId": "resp_1"
+				}
+			}
+		]
+	}
+}

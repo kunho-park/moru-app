@@ -672,6 +672,8 @@ type Commands = {
   choose_map: [{ zip: boolean }, string | null];
   /** Attaches a separate resource pack (ZIP or folder) to the currently selected map. */
   choose_map_pack: [{ zip: boolean }, MapResourcePack | null];
+  /** Attaches a dropped resource pack (`pack.mcmeta`) to the currently selected map; returns null without consuming the token if it is not a resource pack. */
+  choose_dropped_map_pack: [{ token: string }, MapResourcePack | null];
   /** Takes the separately chosen resource pack off the currently selected map. */
   clear_map_pack: [Empty, null];
   open_dropped: [{ token: string }, string];

@@ -58,6 +58,8 @@
   let mapPack = $derived(start?.map?.pack ?? null);
   let mapPackBusy = $derived(Boolean(start?.mapPackBusy));
   let pictureCount = $derived(start?.pictures ?? 0);
+  let showPictureSwitch = $derived(pictureCount > 0 && !(start?.map && activeWay === 'pack'));
+  let showSwitchPlate = $derived(Boolean(start && (showPictureSwitch || offer?.slow || (start.apply !== null && ways.length === 0) || start.share !== null)));
   let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
   let picturesLabel = $derived(start?.map ? t.switchPicturesLabel : t.switchPackPicturesLabel);
   let picturesMeta = $derived(
@@ -407,55 +409,57 @@
           </div>
         {/if}
 
-        <div class="plate-list">
-          {#if pictureCount > 0}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{picturesLabel}</span>
-                <span class="switch-meta">{picturesMeta}</span>
+        {#if showSwitchPlate}
+          <div class="plate-list">
+            {#if showPictureSwitch}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{picturesLabel}</span>
+                  <span class="switch-meta">{picturesMeta}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={picturesLabel}
+                  aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
+                  onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={picturesLabel}
-                aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
-                onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
-            </div>
-          {/if}
+            {/if}
 
-          {#if offer?.slow}
-            {@const slowPrice = formatOfferPrice(offer.slow.cost, locale, t).primary}
-            {@const slowTime = formatOfferTime(offer.slow.minutes, locale, t)}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{t.slowToggle}</span>
-                <span class="switch-meta">{fmt(t.slowMeta, { price: slowPrice, time: slowTime })}</span>
+            {#if offer?.slow}
+              {@const slowPrice = formatOfferPrice(offer.slow.cost, locale, t).primary}
+              {@const slowTime = formatOfferTime(offer.slow.minutes, locale, t)}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{t.slowToggle}</span>
+                  <span class="switch-meta">{fmt(t.slowMeta, { price: slowPrice, time: slowTime })}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={t.slowToggle}
+                  aria-checked={start.slow} onclick={() => flow.setSlow(!start.slow)}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={t.slowToggle}
-                aria-checked={start.slow} onclick={() => flow.setSlow(!start.slow)}></button>
-            </div>
-          {/if}
+            {/if}
 
-          {#if start.apply !== null && ways.length === 0}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
-                <span class="switch-meta">{start.map ? t.switchApplyMapMeta : t.switchApplyMeta}</span>
+            {#if start.apply !== null && ways.length === 0}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
+                  <span class="switch-meta">{start.map ? t.switchApplyMapMeta : t.switchApplyMeta}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={start.map ? t.switchApplyMapLabel : t.switchApply}
+                  aria-checked={start.map ? true : start.apply} disabled={Boolean(start.map)}
+                  onclick={() => flow.setApply(!start.apply)}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={start.map ? t.switchApplyMapLabel : t.switchApply}
-                aria-checked={start.map ? true : start.apply} disabled={Boolean(start.map)}
-                onclick={() => flow.setApply(!start.apply)}></button>
-            </div>
-          {/if}
+            {/if}
 
-          {#if start.share !== null}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{t.switchShare}</span>
-                <span class="switch-meta">{t.switchShareMeta}</span>
+            {#if start.share !== null}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{t.switchShare}</span>
+                  <span class="switch-meta">{t.switchShareMeta}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={t.switchShare}
+                  aria-checked={start.share} onclick={() => flow.setShare(!start.share)}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={t.switchShare}
-                aria-checked={start.share} onclick={() => flow.setShare(!start.share)}></button>
-            </div>
-          {/if}
-        </div>
+            {/if}
+          </div>
+        {/if}
       </section>
     </div>
   </main>

@@ -132,6 +132,7 @@ export const moreWords = {
   sharedMapTakingPack: ['리소스팩을 만들고 있어요', 'Creating resource pack', 'リソースパックを作っています', '正在生成资源包'],
   dropHere: ['여기에 놓으세요', 'Drop it here', 'ここにドロップ', '拖放到这里'],
   dropKinds: ['모드팩 폴더 · 모드팩 ZIP · 맵 폴더 · 맵 ZIP', 'Modpack folder · Modpack ZIP · Map folder · Map ZIP', 'Modpack フォルダー · Modpack ZIP · マップフォルダー · マップ ZIP', '整合包文件夹 · 整合包 ZIP · 地图文件夹 · 地图 ZIP'],
+  dropKindsMap: ['이 맵의 리소스팩 (ZIP · 폴더) · 다른 모드팩이나 맵', 'Resource pack for this map (ZIP · folder) · another modpack or map', 'このマップのリソースパック (ZIP · フォルダー) · 別の Modpack やマップ', '此地图的资源包 (ZIP · 文件夹) · 其他整合包或地图'],
   zipMissingMods: ['모드 {n}개가 ZIP에 없음', '{n} {n|mod is|mods are} not in the ZIP', 'Mod {n} 個が ZIP にありません', 'ZIP 中缺少 {n} 个模组'],
   zipInstalled: ['런처에 설치한 모드팩은 모드까지 번역', 'The installed pack includes its mods', 'インストール済みの Modpack なら Mod も翻訳', '已安装的整合包可连同模组一起翻译'],
   // Why a line stayed in the source language

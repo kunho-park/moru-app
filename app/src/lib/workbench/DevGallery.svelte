@@ -28,6 +28,7 @@
 
   const extraIds = [
     '1-from-v20',
+    '3-start-map-drop',
     '3-start-map-pictures-off',
     '3-start-pack-pictures-off',
     '4-working-review',
@@ -567,6 +568,8 @@
     let base: Flow;
     if (Object.hasOwn(flowSamples, id)) {
       base = flowSamples[id as keyof typeof flowSamples];
+    } else if (id === '3-start-map-drop') {
+      base = { ...flowSamples['3-start-map-pack-empty'], dropping: 'over' };
     } else if (id === '3-start-map-pictures-off') {
       const m = flowSamples['3-start-map'];
       base = { ...m, start: m.start ? { ...m.start, scope: { kinds: ['pictures'] } } : null };

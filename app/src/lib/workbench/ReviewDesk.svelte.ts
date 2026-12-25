@@ -1,6 +1,8 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { errorDetail, errorText, rowKey, type DesktopClient, type FindingCategory, type MapScene, type Quote, type ReviewBatch, type ReviewPlaces, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
-import { blocked, shownText } from './reviewText';
+import { groupPictureRows } from './mapPictures';
+import { MapPictureShelf } from './mapPictureShelf.svelte';
+import { blocked, changeMessages, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
 
 export type Category = FindingCategory;
@@ -17,9 +19,14 @@ const rowsKey = (rows: readonly ReviewRow[]) => rows.map(row => rowKey(row.id)).
 
 /** One instance per settled job. An outstanding native reply can update only its original desk. */
 export class ReviewDesk {
-  constructor(readonly client: DesktopClient, readonly id: string) {}
+  readonly pictures: MapPictureShelf;
+  constructor(readonly client: DesktopClient, readonly id: string) {
+    this.pictures = new MapPictureShelf(client, id);
+  }
   rows = $state.raw<ReviewRow[]>([]);
   byKey = $derived(new Map(this.rows.map(r => [rowKey(r.id), r])));
+  pictureGroups = $derived(groupPictureRows(this.rows));
+  pictureGroupById = $derived(new Map(this.pictureGroups.map(group => [group.picture, group])));
   batches = $state.raw<ReviewBatch[]>([]);
   receipt = $state.raw<ReviewBatch | null>(null);
   loaded = $state(false);
@@ -128,6 +135,7 @@ export class ReviewDesk {
   reload() {
     return this.run('load', async () => {
       this.clearDraft(); this.selection.clear(); this.editing = null;
+      if (this.loaded) this.pictures.entries.clear();
       await this.#read();
     });
   }
@@ -225,6 +233,29 @@ export class ReviewDesk {
       this.clearDraft(); this.selection.clear();
       await this.#read();
     });
+  }
+  /** Preview and commit inline edits in one step; returns blocking error messages if refused. */
+  async commitEdits(edits: { id: RowId; text: string }[]): Promise<string[]> {
+    if (!edits.length || this.busy) return [];
+    let issues: string[] = [];
+    let ready = false;
+    await this.run('preview', async () => {
+      const preview = await this.client.call('review_edit', { id: this.id, edits });
+      if (preview.failures.length > 0) {
+        issues = preview.failures.flatMap(item => item.errors);
+        return;
+      }
+      const refused = preview.changes.filter(blocked);
+      if (refused.length > 0) {
+        issues = refused.flatMap(changeMessages);
+        return;
+      }
+      if (!preview.changes.length) return;
+      this.stage(preview);
+      ready = true;
+    });
+    if (ready) await this.applyDraft();
+    return issues;
   }
   undo(batch: number) {
     return this.run('save', async () => {

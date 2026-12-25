@@ -6,6 +6,8 @@ import { mapList } from './mapCopy';
 // kind of text and by file. Every change here names only what it is about, so
 // the rest of the pack, and what an update adds, stays in.
 
+export const MAP_PICTURES_FILE = 'level.dat!/pictures';
+
 export const textKinds: readonly TextKind[] = ['language', 'quests', 'books', 'scripts', 'menus', 'data', 'world'];
 export const kindWords = {
   language: 'kindLanguage', quests: 'kindQuests', books: 'kindBooks', scripts: 'kindScripts', menus: 'kindMenus', data: 'kindData',
@@ -123,6 +125,19 @@ export function pickUnit(units: readonly ScopeUnit[], scope: Scope, unit: ScopeU
 
 export function pickKind(scope: Scope, kind: TextKind, out: boolean): Scope {
   return edit(scope, ({ kinds }) => { if (out) kinds.add(kind); else kinds.delete(kind); });
+}
+
+/** Whether `scope` leaves a map's wall pictures out. */
+export function picturesLeftOut(scope: Scope): boolean {
+  return Boolean(scope.files?.some(entry => entry === MAP_PICTURES_FILE || (entry.endsWith('/') && MAP_PICTURES_FILE.startsWith(entry))));
+}
+
+/** Leave a map's wall pictures out, or put them back. */
+export function pickPictures(scope: Scope, out: boolean): Scope {
+  return edit(scope, ({ files }) => {
+    if (out) files.add(MAP_PICTURES_FILE);
+    else files.delete(MAP_PICTURES_FILE);
+  });
 }
 
 /** Mods or places a person or the chat model names, by id, by the name shown or by folder; `unknown` ones match nothing. */

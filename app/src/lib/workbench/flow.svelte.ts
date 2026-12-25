@@ -7,12 +7,13 @@ import {
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
   basename, errorText, signInCause, type AiConnection, type CodexStep, type DropEvent, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobFacts, type JobNeed,
-  type JobsEvent, type LauncherId, type Order, type Preset, type Quote, type ReviewRow, type Sample, type Scan, type Scope,
+  type JobsEvent, type LauncherId, type MapPicture, type Order, type Preset, type Quote, type ReviewRow, type Sample, type Scan, type Scope,
   type ScopePreview, type SpeechLevel, type StepView, type TermStyle, type TextKind,
 } from './ipc';
 import { isAccount, isLocalModel } from './providers';
 import { passingRows } from './publication';
-import { kindRows, leavesOut } from './scope';
+import { kindRows, leavesOut, picturesLeftOut } from './scope';
+import { translatedPictureIds } from './mapPictures';
 import { openReason } from './reviewText';
 import { readPreference, writePreference, type WorkbenchState } from './state.svelte';
 
@@ -53,6 +54,7 @@ type Finished = {
   review: Priced | null;
   retry: Priced | null;
   samples: Sample[];
+  picture: MapPicture | null;
   /** What is in the game has other lines than the job by now. */
   behind: boolean;
   files: DoneView['files'];
@@ -266,8 +268,15 @@ export class LiveFlow implements Flow {
       path: job.modpack, map: job.is_map ?? false, zip: instance?.zip ? { missingMods: instance.zip.missing_mods } : null,
     };
   }
-  #stages(job: Job): StageId[] {
-    const stages: StageId[] = job.again ? [] : ['brief', 'terms', 'translate'];
+  #stages(job: Job, incoming?: import('./ipc').JobEvent): StageId[] {
+    const heard = this.#progress.get(job.id);
+    const hasPictures = !job.again && (
+      heard?.counts.pictures !== undefined
+      || heard?.at === 'pictures'
+      || (incoming?.event === 'stage' && incoming.stage === 'pictures')
+      || (incoming?.event === 'batch_started' && incoming.stage === 'pictures')
+    );
+    const stages: StageId[] = job.again ? [] : [...(hasPictures ? ['pictures' as const] : []), 'brief', 'terms', 'translate'];
     if (job.crew.depth !== 'off') stages.push('review', 'redo');
     if (job.apply && !job.is_example) stages.push('place');
     if (job.auto_publish && !job.is_example) stages.push('share');
@@ -325,7 +334,7 @@ export class LiveFlow implements Flow {
       const job = message.event === 'job' ? message.job : this.wb.jobs.find(job => job.id === id);
       // A finished job that has more to do counts from the start.
       if (!heard || (message.event === 'job' && heard.over)) this.#progress.set(id, heard = new JobProgress());
-      if (job) heard.hear(message, this.#stages(job));
+      if (job) heard.hear(message, this.#stages(job, message));
       if (message.event === 'job') this.#follow(message.job);
       const facts = this.#facts.get(id) ?? { brief: null, names: [], decided: 0 };
       if (message.event === 'brief') this.#facts.set(id, { ...facts, brief: message });
@@ -536,10 +545,11 @@ export class LiveFlow implements Flow {
       this.wb.scan = scan;
       const look = { scan, shared, rest };
       const lines = scan.pending;
+      const hasPictures = Boolean(pack.map && (scan.pictures ?? 0) > 0);
       if (before) {
         const fresh = rest?.lines ? { lines: rest.lines, cost: this.#cost(rest, before.crew.translate) } : null;
         this.#show({ state: 'nothing', why: 'translated', lines: scan.entries, files: scan.files, job: this.#card(before), fresh, taken: before.taken !== null, problem: null }, look);
-      } else if (!lines) {
+      } else if (!lines && !hasPictures) {
         this.#show({ state: 'nothing', why: scan.existing ? 'existing' : 'empty', lines: scan.existing, files: scan.files, job: null, fresh: null, taken: false, problem: null }, look);
       } else if (shared?.exact) {
         this.#shared.set(this.wb.launchers?.instances.find(found => found.path === pack.path)?.id ?? pack.path, shared);
@@ -662,16 +672,18 @@ export class LiveFlow implements Flow {
       if (!leavesOut(scope, unit, file)) files.set(file.kind, (files.get(file.kind) ?? 0) + 1);
     }
     const first = this.#cards.find(card => card.status === 'running' || card.status === 'queued') ?? null;
+    const pictures = scan.map ? (scan.pictures ?? 0) : 0;
+    const picturesIncluded = pictures > 0 && !picturesLeftOut(scope);
     return {
       pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
       kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
-      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, units: scan.units ?? [], scope,
+      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, pictures, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: slow && Boolean(offer?.slow),
       apply: look.pack.zip ? null : look.pack.map || this.#on('apply'),
       share: this.wb.example || !this.wb.webOrigin || look.pack.zip?.missingMods ? null : this.#on('share'),
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
-      blocked: !this.#offers?.length ? 'no_ai' : !scan.pending ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
+      blocked: !this.#offers?.length ? 'no_ai' : !scan.pending && !picturesIncluded ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
       limitUsd: settings.translation.budget_usd, behind: first, problem: this.#problem,
     };
@@ -772,7 +784,7 @@ export class LiveFlow implements Flow {
     return {
       job: this.#card(job), starting: running && (heard?.starting ?? true), stopping: this.#stopping?.id === job.id ? this.#stopping.how : null,
       stages: this.#stageViews(job),
-      at: over ? 'place' : running ? heard?.at ?? null : null, crew: heard?.crew ?? { terms: 0, translate: 0, review: 0, redo: 0 },
+      at: over ? 'place' : running ? heard?.at ?? null : null, crew: heard?.crew ?? { pictures: 0, terms: 0, translate: 0, review: 0, redo: 0 },
       atOnce: job.max_concurrent, slowed: heard?.slowed ?? null, linesPerMinute: running ? heard?.linesPerMinute ?? null : null,
       files: [...busy].flatMap(path => { const file = heard?.files.get(path); return file ? [{ path, ...file }] : []; }),
       live: heard?.live ?? [], fixes: heard?.fixes ?? 0,
@@ -872,10 +884,18 @@ export class LiveFlow implements Flow {
       known(client.call('job_samples', { id })),
       pack.zip && !pack.map ? known(client.call('export_manifest', { id })) : null,
     ]);
+    let picture: MapPicture | null = this.#finished.get(id)?.picture ?? null;
+    if (job.is_map && (job.after?.copy?.pictures ?? 0) > 0) {
+      const allRows = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'all' }))) ?? [];
+      for (const picId of translatedPictureIds(allRows).slice(0, 3)) {
+        const preview = await known(this.wb.serial(id, () => client.call('map_picture', { id, picture: picId })));
+        if (preview?.after) { picture = preview; break; }
+      }
+    }
     const applied = state?.applied;
     const kinds = Object.entries(saved?.kinds ?? {});
     this.#finished.set(id, {
-      play, left, review, retry, samples: samples ?? this.#finished.get(id)?.samples ?? [], behind: applied?.behind ?? false,
+      play, left, review, retry, samples: samples ?? this.#finished.get(id)?.samples ?? [], picture, behind: applied?.behind ?? false,
       applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
       files: ([['resource_pack', 'resourcepacks'], ['overrides', 'pack']] as const)
         .flatMap(([kind, to]) => kinds.filter(([, of]) => of === kind).map(([file]) => ({ name: basename(file), to }))),
@@ -919,7 +939,7 @@ export class LiveFlow implements Flow {
       quality: quality && {
         lines: quality.rows, reviewed: quality.read, corrected, terms: quality.names || null, left: quality.kept_source,
       },
-      left: [...files.values()], samples: read?.samples ?? [], planUse: job.plan_use ?? [],
+      left: [...files.values()], samples: read?.samples ?? [], picture: read?.picture ?? null, planUse: job.plan_use ?? [],
       older: unread === Infinity, unread: unread === Infinity ? 0 : unread,
       review: unread ? { rest: this.#readsRest(job), cost: read?.review?.quote ? this.#cost(read.review.quote, job.crew.review) : null, problem: read?.review?.problem ?? null } : null,
       retry: {

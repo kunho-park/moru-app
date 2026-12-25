@@ -724,3 +724,59 @@ test('until a target is picked, packs are translated into the language of the wi
   await wb.setLanguage('en');
   expect([wb.locale, wb.pair.target]).toEqual(['en', 'de_de']);
 });
+
+test('a map with wall pictures reports their count on start and shows the pictures stage only when a run reads them', async () => {
+  const instance = { name: 'Alpine', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const map = { name: 'Alpine', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
+  const { flow, run } = await opened([], {
+    choose_map: () => folder,
+    selected_instance: () => instance,
+    scan_selected: () => ({ ...scan, entries: 0, existing: 0, pending: 0, map, pictures: 11 }),
+    start_job: () => ({ ...job, is_map: true }),
+  });
+  await flow.pickMap(false);
+  expect([flow.step, flow.start?.pictures, flow.start?.blocked]).toEqual(['start', 11, null]);
+
+  await flow.begin();
+  run({ event: 'job', job: { ...running, is_map: true }, control_id: 'c' });
+  expect(flow.work?.stages.map(s => s.id)).not.toContain('pictures');
+
+  run({ event: 'stage', stage: 'pictures', done: 0, total: 11 });
+  run({ event: 'batch_started', request_id: 1, file: 'level.dat!/pictures', key: 'wall0', entries: 1, stage: 'pictures', samples: [] });
+  expect(flow.work?.stages[0]).toEqual({ id: 'pictures', state: 'doing', done: 0, total: 11 });
+  expect(flow.work?.at).toBe('pictures');
+  expect(flow.work?.crew.pictures).toBe(1);
+
+  run({ event: 'stage', stage: 'pictures', done: 11, total: 11 });
+  run({ event: 'stage', stage: 'brief', done: 0, total: 1 });
+  expect(flow.work?.stages[0]).toEqual({ id: 'pictures', state: 'done', done: 11, total: 11 });
+  expect(flow.work?.job.progress).toBeCloseTo(0.04, 2);
+});
+
+test('a finished map with translated pictures keeps their count and loads one translated picture for the done screen', async () => {
+  const picRow = {
+    id: { file: 'level.dat!/pictures', key: 'wall2.0_text', source_digest: 'p0' },
+    source_text: 'LEVEL 1', translated_text: '레벨 1', status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+  };
+  const drawn = {
+    width: 512, height: 128, about: 'level banner',
+    before: 'data:image/png;base64,before', after: 'data:image/png;base64,after', left: [],
+  };
+  const mapDone: Job = {
+    ...ended,
+    is_map: true,
+    after: {
+      files: step('off'), place: step('done'), share: step('off'),
+      copy: { directory: '/saves/Alpine 한글패치', path: '/saves/Alpine 한글패치', zip: false, pictures: 8, behind: false },
+    },
+  };
+  const { flow, orders } = await opened([mapDone], {
+    review_rows: ({ filter }) => filter === 'all' ? [picRow] : [],
+    map_picture: () => drawn,
+  });
+  flow.openJob(job.id);
+  await Bun.sleep(5);
+  expect(flow.done?.copy?.pictures).toBe(8);
+  expect(flow.done?.picture).toEqual(drawn);
+  expect(orders('map_picture')).toEqual([{ id: job.id, picture: 'wall2' }]);
+});

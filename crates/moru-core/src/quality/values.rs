@@ -154,10 +154,50 @@ fn spoken(locale: &str) -> Option<[&'static str; 12]> {
     })
 }
 
+/// Their first three letters are the short ones.
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// Whether `text` may name the month that Korean, Japanese and Chinese give
+/// a number: `Nov. 2037`, `11월`.
+fn names_month(locale: &str, text: &str, month: &str) -> bool {
+    match locale.split('_').next().unwrap_or(locale) {
+        "en" => {
+            let month = month.parse().ok();
+            let name = month.and_then(|month: usize| MONTHS.get(month.checked_sub(1)?));
+            name.is_some_and(|name| {
+                text.split(|c: char| !c.is_alphabetic())
+                    .map(str::to_lowercase)
+                    .any(|word| {
+                        word == *name
+                            || word == name[..3]
+                            || word == "sept" && name.starts_with(&word)
+                    })
+            })
+        }
+        "ko" | "ja" | "zh" | "lzh" => false,
+        _ => month.len() < 3,
+    }
+}
+
 /// A number as a text writes it, and the digits it may stand for.
 struct Number<'t> {
     text: &'t str,
     digits: Vec<String>,
+    /// It says which month.
+    month: bool,
 }
 
 /// Digits without separators, so that `1,000`, `1.000` and `1000` are one,
@@ -206,6 +246,7 @@ fn numbers(text: &str) -> Vec<Number<'_>> {
             Number {
                 text: found.as_str(),
                 digits: readings,
+                month: text[found.end()..].starts_with(['월', '月']),
             }
         })
         .collect()
@@ -297,7 +338,8 @@ pub(super) fn changed(pair: &LangPair, source: &str, translated: &str, flaws: &m
             .iter()
             .any(|digits| has.iter().any(|other| other.digits.contains(digits)))
             // `1,2,3` read as one number, or `1.20.1`.
-            || number.text.len() > 3 && all.contains(&number.digits[0]);
+            || number.text.len() > 3 && all.contains(&number.digits[0])
+            || number.month && names_month(&pair.target, &translated, &number.digits[0]);
         if kept {
             continue;
         }
@@ -324,6 +366,7 @@ pub(super) fn changed(pair: &LangPair, source: &str, translated: &str, flaws: &m
             .iter()
             .any(|digits| had.iter().any(|other| other.digits.contains(digits)))
             || number.text.len() > 3 && all.contains(&number.digits[0])
+            || number.month && names_month(&pair.source, &source, &number.digits[0])
             || number.digits[0] == "1";
         if !given {
             flaw(number.text);

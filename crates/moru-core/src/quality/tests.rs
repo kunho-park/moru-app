@@ -335,6 +335,30 @@ fn numbers_and_commands_have_to_be_there() {
 }
 
 #[test]
+fn a_month_is_a_name_in_one_language_and_a_number_in_another() {
+    let changed = |source: &str, text: &str, target: &str, translated: &str| {
+        let flaws = flaws(&pair(source, target), text, translated, &[]);
+        flaws.iter().any(|flaw| flaw.kind == FlawKind::Value)
+    };
+    let soon = "COMING SOON ON NOVEMBER 2037";
+    assert!(!changed("en_us", soon, "ko_kr", "2037년 11월 개봉 예정"));
+    assert!(!changed("en_us", soon, "ja_jp", "2037年11月公開予定"));
+    assert!(!changed("en_us", "Sept. 5", "ko_kr", "9월 5일"));
+    assert!(!changed("ko_kr", "2037년 11월", "en_us", "November 2037"));
+    assert!(!changed("ko_kr", "2037년 11월", "de_de", "November 2037"));
+    // Another month, or none at all.
+    assert!(changed("en_us", soon, "ko_kr", "2037년 12월 개봉 예정"));
+    assert!(changed(
+        "en_us",
+        "Wait for 2037",
+        "ko_kr",
+        "2037년 11월까지"
+    ));
+    assert!(changed("ko_kr", "2037년 11월", "en_us", "December 2037"));
+    assert!(changed("ko_kr", "2037년 11월", "ja_jp", "2037年10月"));
+}
+
+#[test]
 fn half_a_sentence_and_a_padded_one_are_told_by_length() {
     let source = "Place the lantern on the altar, wait for the moon to rise, and only then ring the bell twice.";
     assert_eq!(

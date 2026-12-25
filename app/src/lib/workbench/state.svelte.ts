@@ -8,15 +8,17 @@ import {
   basename, errorDetail, errorText,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobRefusal, type JobsEvent, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
   type Locale, type MapCopy, type MapPack, type Order, type PreviousPreview, type Quote, type Scan, type Settings, type SettingsPatch, type ExportOptions,
-  type JobScope, type Scope, type Withheld,
+  type JobScope, type Scope, type SeenOnce, type Withheld,
 } from './ipc';
 import { mapCause } from './mapCopy';
 import { JobRun } from './run.svelte';
 import { billingPage } from './providers';
 import { deliveryProblem } from './publication';
+import { INTRO_SEEN_KEY } from '../launch/store';
 import { ReviewDesk } from './ReviewDesk.svelte';
 import { isReviewRequest } from './reviewCopy';
 import { matchingPacks, packIntent, type PackIntent } from './packIntent';
+import { readTheme } from './theme.svelte';
 import type { ToolGroup } from './toolboxCopy';
 import { chatState, runTool, stopReply, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
@@ -86,7 +88,9 @@ export function writePreference(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* UI preferences are optional. */ }
 }
 const localeKey = 'moru:display-language';
-const setupKey = 'moru:first-setup-dismissed';
+const seenKeys: Record<SeenOnce, string> = {
+  intro: INTRO_SEEN_KEY, first_setup: 'moru:first-setup-dismissed', older_jobs: 'moru:older-jobs-seen',
+};
 const normalizeLocale = (value: string) => value.trim().toLowerCase().replaceAll('-', '_');
 /** The game's own code for the language the window speaks. */
 const windowLanguage: Record<Locale, string> = { ko: 'ko_kr', en: 'en_us', ja: 'ja_jp', 'zh-CN': 'zh_cn' };
@@ -386,8 +390,9 @@ export class WorkbenchState {
       this.account = initial.account;
       if (initial.settings.target) this.target = initial.settings.target;
       this.#setLocale(initial.settings.ui_locale);
-      this.setup = !initial.settings.translate_model && !initial.settings.ai && !initial.jobs.length && !readPreference(setupKey);
+      this.setup = !initial.settings.translate_model && !initial.settings.ai && !initial.jobs.length && !this.hasSeen('first_setup');
       this.connection = 'connected';
+      this.#keepOnFile();
       void this.loadLaunchers();
       void this.sendTermProposals();
       this.#watchJobs();
@@ -450,7 +455,26 @@ export class WorkbenchState {
 
   dismissSetup(): void {
     this.setup = false;
-    writePreference(setupKey, '1');
+    this.saw('first_setup');
+  }
+
+  hasSeen(what: SeenOnce): boolean {
+    return readPreference(seenKeys[what]) === '1' || Boolean(this.settings?.seen?.includes(what));
+  }
+  saw(what: SeenOnce): void {
+    writePreference(seenKeys[what], '1');
+    this.#keepOnFile();
+  }
+  /** What only this window's storage knows goes to the settings file, where the app's next version finds it. */
+  #keepOnFile(): void {
+    if (!this.settings) return;
+    const { seen: known = [], theme } = this.settings;
+    const patch: SettingsPatch = {};
+    const seen = (Object.keys(seenKeys) as SeenOnce[]).filter(what => !known.includes(what) && this.hasSeen(what));
+    if (seen.length) patch.seen = [...known, ...seen];
+    const picked = readTheme();
+    if (!theme && picked) patch.theme = picked;
+    if (patch.seen || patch.theme) void this.saveSettingsPatch(patch).catch(() => {});
   }
 
   reopenSetup(): void {

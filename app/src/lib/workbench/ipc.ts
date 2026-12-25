@@ -74,7 +74,10 @@ export type Settings = Record<ModelRole, string> & {
   target: string;
   /** Tell a person who looks elsewhere that a job is done or needs them. */
   notify: boolean;
+  /** What is shown once and was. */
+  seen?: SeenOnce[];
 };
+export type SeenOnce = 'intro' | 'first_setup' | 'older_jobs';
 /** What the person changed and nothing else. */
 export type SettingsPatch = Partial<Omit<Settings, 'translation'>> & { translation?: Partial<TranslationDefaults> };
 export type Account = { name: string };

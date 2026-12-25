@@ -298,6 +298,10 @@ pub struct Settings {
     pub target: String,
     /// Tell a person who looks elsewhere that a job is done or needs them.
     pub notify: bool,
+    /// What the window shows once and has shown: `intro`, `first_setup`,
+    /// `older_jobs`. Its own storage has these too, but no other window can
+    /// read that.
+    pub seen: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -332,6 +336,7 @@ impl Default for Settings {
             theme: None,
             target: String::new(),
             notify: true,
+            seen: BTreeSet::new(),
         }
     }
 }

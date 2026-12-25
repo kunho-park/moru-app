@@ -33,8 +33,7 @@
   let deleteTarget = $state<JobCard | null>(null);
   let showToolbox = $state(false);
   /** What 2.1 can do with the jobs of 2.0, told once. */
-  const olderJobsKey = 'moru:older-jobs-seen';
-  let v20Dismissed = $state(localStorage.getItem(olderJobsKey) === '1');
+  let v20Dismissed = $state(untrack(() => wb.hasSeen('older_jobs')));
 
   const live = untrack(() => new LiveFlow(wb));
   let flow = $derived(providedFlow ?? live);
@@ -108,7 +107,7 @@
         {flow}
         locale={wb.locale}
         showV20Notice={!v20Dismissed && flow.step === 'packs' && wb.jobs.some(job => job.state === 'completed' && !job.quality && !job.taken)}
-        onDismissV20={() => { v20Dismissed = true; localStorage.setItem(olderJobsKey, '1'); }}
+        onDismissV20={() => { v20Dismissed = true; wb.saw('older_jobs'); }}
         onInspect={() => (overlay = 'detail')}
         onOpenReview={() => (overlay = 'review')}
         onOpenExport={openExport}

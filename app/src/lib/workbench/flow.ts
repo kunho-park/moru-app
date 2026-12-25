@@ -210,6 +210,8 @@ export type StageView = {
   /** Lines, or scenes for the review; `total` 0 before it is known. */
   done: number;
   total: number;
+  /** Pictures in this stage that could not be read. */
+  unread?: number;
 };
 export type LiveLine =
   | { kind: 'line'; id: number; file: string; key: string; source: string; text: string }

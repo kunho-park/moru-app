@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { progressOf, type StageView } from './flow';
+import { JobProgress } from './flowProgress.svelte';
 
 const stage = (id: StageView['id'], state: StageView['state'], done = 0, total = 0): StageView => ({ id, state, done, total });
 
@@ -42,5 +43,23 @@ describe('how far a job is', () => {
     expect(withPicturesDone).toBeCloseTo(0.04, 6);
     expect(withPicturesHalf).toBeCloseTo(0.02, 6);
     expect(withPicturesTranslated).toBeCloseTo(withoutPictures, 6);
+  });
+
+  test('tracks unread pictures in the pictures stage when picture batches error', () => {
+    const progress = new JobProgress();
+    const stages = ['pictures', 'brief', 'terms', 'translate'] as const;
+    progress.hear({ event: 'stage', stage: 'pictures', done: 0, total: 11 }, stages);
+    progress.hear({ event: 'batch_started', request_id: 1, file: 'level.dat!/pictures', key: 'wall0', entries: 1, stage: 'pictures', samples: [] }, stages);
+    progress.hear({ event: 'batch_finished', request_id: 1, status: 'success', reason: null, samples: [] }, stages);
+    progress.hear({ event: 'batch_started', request_id: 2, file: 'level.dat!/pictures', key: 'wall1', entries: 1, stage: 'pictures', samples: [] }, stages);
+    progress.hear({ event: 'batch_finished', request_id: 2, status: 'error', reason: 'output', samples: [] }, stages);
+    progress.hear({ event: 'batch_started', request_id: 3, file: 'level.dat!/pictures', key: 'wall2', entries: 1, stage: 'pictures', samples: [] }, stages);
+    progress.hear({ event: 'batch_finished', request_id: 3, status: 'error', reason: 'output', samples: [] }, stages);
+    progress.hear({ event: 'batch_started', request_id: 4, file: 'level.dat!/pictures', key: 'wall3', entries: 1, stage: 'pictures', samples: [] }, stages);
+    progress.hear({ event: 'batch_finished', request_id: 4, status: 'cancelled', reason: null, samples: [] }, stages);
+    progress.hear({ event: 'stage', stage: 'pictures', done: 8, total: 11 }, stages);
+
+    const picStage = progress.views(stages).find(s => s.id === 'pictures');
+    expect(picStage).toEqual({ id: 'pictures', state: 'doing', done: 8, total: 11, unread: 2 });
   });
 });

@@ -281,6 +281,7 @@
         <ol class="milestone-list" aria-label={t.stepWork}>
           {#each work.stages as stage (stage.id)}
             {@const isWarn = stage.state === 'doing' && recovery.kind !== 'none'}
+            {@const countText = stageCount(stage)}
             <li class={['milestone-row', { 'is-done': stage.state === 'done', 'is-active': stage.state === 'doing' && !isWarn, 'is-warn': isWarn }]}>
               <span class="milestone-icon" aria-hidden="true">
                 {#if stage.state === 'done'}
@@ -292,7 +293,13 @@
                 {/if}
               </span>
               <span>{work.job.pack.map && stage.id === 'place' ? (work.job.way === 'pack' ? t.stage_place_pack : t.stage_place_map) : stageLabel(stage.id, t)}</span>
-              <span class="milestone-count">{stageCount(stage)}</span>
+              <span class="milestone-count">
+                {#if countText}<span>{countText}</span>{/if}
+                {#if stage.id === 'pictures' && stage.unread}
+                  {#if countText}<span class="milestone-sep" aria-hidden="true">·</span>{/if}
+                  <span class="milestone-unread">{fmt(t.picturesUnreadCount, { n: num.format(stage.unread) })}</span>
+                {/if}
+              </span>
             </li>
           {/each}
         </ol>
@@ -464,10 +471,15 @@
                   <div class="pictures-sheet-head">
                     <span class="stage-pulse">
                       <LoaderCircle size={16} class="spin" aria-hidden="true" />
-                      <span>
-                        {picturesStage && picturesStage.total > 0
-                          ? fmt(t.picturesReadingLabel, { done: num.format(picturesStage.done), total: num.format(picturesStage.total) })
-                          : work.job.pack.name}
+                      <span class="pictures-count-group">
+                        <span>
+                          {picturesStage && picturesStage.total > 0
+                            ? fmt(t.picturesReadingLabel, { done: num.format(picturesStage.done), total: num.format(picturesStage.total) })
+                            : work.job.pack.name}
+                        </span>
+                        {#if picturesStage?.unread}
+                          <span class="pill pill-warn pictures-unread-pill">{fmt(t.picturesUnreadCount, { n: num.format(picturesStage.unread) })}</span>
+                        {/if}
                       </span>
                     </span>
                     {#if picturesStage && picturesStage.total > 0}
@@ -646,7 +658,8 @@
   .milestone-dot-active { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--sage); }
   .milestone-dot-active.is-warn { background: var(--warn); }
   .milestone-dot-idle { width: 6px; height: 6px; border-radius: var(--radius-full); background: var(--line-strong); }
-  .milestone-count { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; color: var(--fg-muted); text-align: end; }
+  .milestone-count { display: inline-flex; align-items: baseline; justify-content: flex-end; gap: 5px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; color: var(--fg-muted); text-align: end; }
+  .milestone-sep { color: var(--fg-faint); }
   .milestone-icon :global(.stage-check) { animation: checkSettle 200ms var(--ease-ui) both; }
   @keyframes checkSettle { from { opacity: 0; transform: scale(0.8); } to { opacity: 1; transform: scale(1); } }
 
@@ -698,7 +711,10 @@
   .stage-pulse { display: inline-flex; align-items: center; gap: 10px; font-size: var(--fs-sm); color: var(--fg-2); padding: 8px 0; }
   .pictures-sheet { padding: 20px 18px; gap: 12px; }
   .pictures-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-  .pictures-sheet .stage-pulse { padding: 0; font-weight: 560; color: var(--fg); }
+  .pictures-sheet .stage-pulse { padding: 0; font-weight: 560; color: var(--fg); min-width: 0; }
+  .pictures-count-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+  .pictures-unread-pill { font-size: var(--fs-2xs); font-weight: 600; }
+  .milestone-unread { color: var(--warn); font-weight: 560; }
   .pic-stage-track { height: 6px; }
 
   .brief-block { display: flex; flex-direction: column; gap: 12px; }

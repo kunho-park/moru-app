@@ -336,7 +336,7 @@ fn a_copy_that_fails_leaves_nothing() {
     std::fs::write(&source, zip).unwrap();
     let files = outputs(&scan(&source), |_, text| Some(loud(text)));
     let folder = world.out.join("folder");
-    let error = translate(&source, &files, &folder, "en_us", "ko_kr", &|_| ()).unwrap_err();
+    let error = translate(&source, &files, &[], &folder, "en_us", "ko_kr", &|_| ()).unwrap_err();
     assert!(error.contains("data/villages.dat"), "{error}");
     assert_eq!(std::fs::read_dir(&world.out).unwrap().count(), 1);
 }

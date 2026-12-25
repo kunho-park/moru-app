@@ -11,6 +11,7 @@ mod flow;
 mod graph;
 pub(crate) mod nbt;
 pub mod patch;
+pub mod pictures;
 mod place;
 mod plan;
 mod redstone;
@@ -42,10 +43,10 @@ use crate::{
     translated::FileOutput,
 };
 #[cfg(feature = "native")]
-use {resources::Resources, save::Save};
+use {copy::Changes, pictures::MapTile, resources::Resources, save::Save};
 
 pub use copy::Copied;
-pub use plan::{Left, NAMES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
+pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
 #[cfg(feature = "native")]
 pub use save::disk::{Cover, cover, holds_save, release};
 pub use save::{Storage, Stream};
@@ -110,15 +111,17 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
     })
 }
 
-/// Write the map at `source` with `files`' translations to `destination`: a
-/// zip when its name ends in `.zip`, a world folder otherwise. It must not
-/// exist yet, and the source is read again, so rows whose text changed since
-/// have to be left out by the caller. `wrote` is told each file that has its
-/// translation.
+/// Write the map at `source` with `files`' translations and `tiles` on its
+/// map items to `destination`: a zip when its name ends in `.zip`, a world
+/// folder otherwise. It must not exist yet, and the source is read again, so
+/// rows whose text changed since have to be left out by the caller. Of two
+/// tiles for one map item the later is in the copy. `wrote` is told each file
+/// that has its translation.
 #[cfg(feature = "native")]
 pub fn translate(
     source: &Path,
     files: &[FileOutput],
+    tiles: &[MapTile],
     destination: &Path,
     source_locale: &str,
     target_locale: &str,
@@ -129,12 +132,10 @@ pub fn translate(
     let resources = Resources::of(&save).map_err(|error| error.0)?;
     let scanned =
         scan::scan(&save, resources, false, &Inventory).map_err(|error| error.to_string())?;
-    copy::disk::write(
-        &save,
-        &scanned,
+    let changes = Changes {
         files,
-        destination,
-        (source_locale, target_locale),
-        wrote,
-    )
+        tiles,
+        locales: (source_locale, target_locale),
+    };
+    copy::disk::write(&save, &scanned, changes, destination, wrote)
 }

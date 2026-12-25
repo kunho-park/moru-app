@@ -7,6 +7,7 @@ use std::{borrow::Cow, ops::Range};
 use simd_cesu8::mutf8;
 
 const END: u8 = 0;
+pub(crate) const BYTES: u8 = 7;
 pub(crate) const STRING: u8 = 8;
 pub(crate) const LIST: u8 = 9;
 pub(crate) const COMPOUND: u8 = 10;
@@ -139,6 +140,20 @@ impl<'a> Tag<'a> {
             tag
         })
     }
+}
+
+/// The names of the root's members in `bytes`, which can end anywhere.
+pub(crate) fn first_names(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut input = Cursor { bytes, pos: 0 };
+    let is_root = input.byte() == Ok(COMPOUND) && input.string().is_ok();
+    std::iter::from_fn(move || {
+        let ty = input.byte().ok().filter(|ty| is_root && *ty != END)?;
+        let name = input.string().ok()?;
+        if input.skip(ty, 1).is_err() {
+            input.pos = bytes.len();
+        }
+        Some(name)
+    })
 }
 
 struct Cursor<'a> {

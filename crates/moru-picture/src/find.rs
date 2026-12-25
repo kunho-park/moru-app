@@ -45,14 +45,23 @@ pub(crate) fn line_height(piece: &Piece, frame: &Frame) -> f32 {
 
 const BANDS: usize = 12;
 
-/// `None` when nothing in the box has the letters' colour.
-pub(crate) fn find(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Option<Old> {
+/// Find the letters of `piece` in the box `frame`, beside the boxes of
+/// lettering that goes as well and of what stays. `None` when nothing in it
+/// has the letters' colour.
+pub(crate) fn find(
+    image: &Image,
+    piece: &Piece,
+    frame: &Frame,
+    going: &[Frame],
+    staying: &[Frame],
+) -> Option<Old> {
     let line = line_height(piece, frame);
     let margin = (line * 0.4).max(2.0);
     // Wide enough to see that a part of a drawing goes on outside.
     let wide = margin + line * 1.5;
+    let in_any = |frames: &[Frame], x, y| frames.iter().any(|other| other.holds(x, y, 0.0));
     let near = Mask::of(frame.bounds(wide, image.width, image.height), |x, y| {
-        frame.holds(x, y, margin) && !others.iter().any(|other| other.holds(x, y, 0.0))
+        frame.holds(x, y, margin) && !in_any(going, x, y) && !in_any(staying, x, y)
     });
     let place = |at: usize| {
         let (x, y) = (at % near.width, at / near.width);
@@ -111,7 +120,19 @@ pub(crate) fn find(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]
             .map(|at| known && solid(at) && !is_ground(at))
             .collect(),
     );
-    let apart = body.parts(own).and(&near.on);
+    // A shadow may lie between this piece and one that goes with it.
+    let goes: Vec<bool> = (0..near.on.len())
+        .map(|at| {
+            let (x, y) = place(at);
+            inside[at] || in_any(going, x, y)
+        })
+        .collect();
+    let apart = body
+        .parts(|part| {
+            let held = part.iter().filter(|at| goes[**at]).count();
+            part.iter().any(|at| inside[*at]) && held * 5 >= part.len() * 3
+        })
+        .and(&near.or(&near.with(goes)).on);
     let core = match known {
         // A letter that touches something else is not a part of its own.
         true => like_letters.and(&apart.or(&near.with(inside.clone())).on),

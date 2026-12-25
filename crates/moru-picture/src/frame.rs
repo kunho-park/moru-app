@@ -50,10 +50,24 @@ impl Frame {
         }
     }
 
+    /// The same size and turn around another middle, told from this one's.
+    pub fn moved(&self, u: f32, v: f32) -> Self {
+        let (x, y) = self.outwards(u, v);
+        Frame { x, y, ..*self }
+    }
+
     /// A pixel's place from the box's middle, with the box upright.
     pub fn upright(&self, x: f32, y: f32) -> (f32, f32) {
         let (x, y) = (x - self.x, y - self.y);
         (x * self.cos + y * self.sin, y * self.cos - x * self.sin)
+    }
+
+    /// The other way: where a place in the upright box is in the picture.
+    pub fn outwards(&self, u: f32, v: f32) -> (f32, f32) {
+        (
+            self.x + u * self.cos - v * self.sin,
+            self.y + v * self.cos + u * self.sin,
+        )
     }
 
     /// Whether the middle of a pixel is in the box or `margin` around it.

@@ -89,6 +89,16 @@ impl Mask {
     /// a part's pixels.
     pub fn parts(&self, keep: impl Fn(&[usize]) -> bool) -> Self {
         let mut on = vec![false; self.on.len()];
+        self.each(|part| {
+            if keep(part) {
+                part.iter().for_each(|at| on[*at] = true);
+            }
+        });
+        self.with(on)
+    }
+
+    /// Tell every connected part, by the indices of its pixels.
+    pub fn each(&self, mut tell: impl FnMut(&[usize])) {
         let mut seen = vec![false; self.on.len()];
         let mut part = Vec::new();
         for start in 0..self.on.len() {
@@ -108,11 +118,8 @@ impl Mask {
                     }
                 }
             }
-            if keep(&part) {
-                part.iter().for_each(|at| on[*at] = true);
-            }
+            tell(&part);
         }
-        self.with(on)
     }
 
     /// How wide the lines are it is made of: a long line of any width has

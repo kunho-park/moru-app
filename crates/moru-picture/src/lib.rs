@@ -11,6 +11,7 @@ mod fonts;
 mod frame;
 mod mask;
 mod set;
+mod settle;
 #[cfg(test)]
 mod tests;
 
@@ -163,6 +164,12 @@ pub fn redraw(
     fonts: &mut Fonts,
 ) -> (Image, Vec<Outcome>) {
     set::redraw(canvas, reading, texts, fonts)
+}
+
+/// Put right where `reading` says its pieces are, by the letters that are
+/// there. A piece without any goes.
+pub fn settle(image: &Image, reading: &mut Reading) {
+    settle::settle(image, reading);
 }
 
 /// About how many letters of a full-width script fit into a piece's lines

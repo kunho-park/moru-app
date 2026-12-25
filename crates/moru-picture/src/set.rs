@@ -35,21 +35,28 @@ pub(crate) fn redraw(
         .iter()
         .map(|piece| Frame::of(piece, image.width, image.height))
         .collect();
+    let new = |at: usize| {
+        let text = texts.get(at).copied().flatten()?.trim();
+        (!text.is_empty() && text != pieces[at].text).then_some(text)
+    };
     let mut outcomes = vec![Outcome::Kept; pieces.len()];
     let mut ready: Vec<Ready<'_>> = Vec::new();
     for (at, piece) in pieces.iter().enumerate() {
-        let text = texts.get(at).copied().flatten().map(str::trim);
-        let Some(text) = text.filter(|text| !text.is_empty() && *text != piece.text) else {
+        let Some(text) = new(at) else {
             continue;
         };
-        let others: Vec<Frame> = (0..frames.len())
-            .filter(|other| *other != at)
-            .map(|other| frames[other])
-            .collect();
-        let Some(old) = find::find(image, piece, &frames[at], &others) else {
+        let beside = |goes: bool| -> Vec<Frame> {
+            (0..frames.len())
+                .filter(|other| *other != at && new(*other).is_some() == goes)
+                .map(|other| frames[other])
+                .collect()
+        };
+        let (going, staying) = (beside(true), beside(false));
+        let Some(old) = find::find(image, piece, &frames[at], &going, &staying) else {
             outcomes[at] = Outcome::NotFound;
             continue;
         };
+        let others = [going, staying].concat();
         let space = Space::of(image, &frames[at], &old, &others, piece);
         match fit(text, piece, &space, canvas.coarse, fonts, f32::MAX) {
             Some(fit) => ready.push(Ready {

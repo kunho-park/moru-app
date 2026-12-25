@@ -83,9 +83,10 @@ impl Workbench {
     ) -> Vec<Offer> {
         let settings = self.settings();
         let limit = settings.translation.budget_usd;
-        let work = Work::of(&scan.files, &scan.scenes, pair, |file, key, text| {
+        let mut work = Work::of(&scan.files, &scan.scenes, pair, |file, key, text| {
             previous.is_some_and(|previous| previous.get(file, key, text).is_some())
         });
+        work.pictures = self.unread(None, scan);
         let mut offers: Vec<Offer> = Vec::new();
         for preset in Preset::ALL {
             let Some(crew) = self.run_crew(&settings, preset) else {
@@ -155,7 +156,8 @@ impl Workbench {
             }
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
             let again = reads_again(&job);
-            let work = Work::left(&job, &scan.files, &scan.scenes, again).map_err(detail)?;
+            let mut work = Work::left(&job, &scan.files, &scan.scenes, again).map_err(detail)?;
+            work.pictures = this.unread(Some(&job), &scan);
             let limit = this.settings().translation.budget_usd;
             let before = Before::of(&job);
             let quoted = ready.into_iter().filter_map(|ai| {
@@ -196,9 +198,16 @@ impl Workbench {
     ) -> Result<Quote, String> {
         let options = &job.record.options;
         let chains = self.chains(&job.record.model, options)?;
-        let work = Work::left(job, &scan.files, &scan.scenes, again).map_err(detail)?;
+        let mut work = Work::left(job, &scan.files, &scan.scenes, again).map_err(detail)?;
+        work.pictures = self.unread(Some(job), scan);
         let limit = self.settings().translation.budget_usd;
         Ok(chains.quote(&work, options, limit, &Before::of(job)))
+    }
+
+    /// Pictures of `scan` a run would have to look at.
+    fn unread(&self, job: Option<&JobDir>, scan: &Scan) -> usize {
+        let store = moru_runtime::pictures::readings_dir(&self.0.data);
+        moru_translate::pictures::unread(job, &scan.pictures, Some(&store))
     }
 }
 

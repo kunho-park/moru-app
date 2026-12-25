@@ -4,11 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use moru_core::glossary::GlossaryStore;
 use moru_core::jar::HardcodedMod;
+use moru_runtime::pictures::readings_dir;
 use moru_translate::budget::Metered;
 use moru_translate::model::fallback::{ChainRole, FallbackModel};
 use moru_translate::model::probe::Probe;
 use moru_translate::previous::{self, Previous};
-use moru_translate::{Crew, LaneEvent, PackFacts, PauseReason, Role, Stage, Stop, WholeRun};
+use moru_translate::{
+    Crew, LaneEvent, PackFacts, PauseReason, Pictures, Role, Stage, Stop, WholeRun,
+};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -635,6 +638,10 @@ impl Run<'_> {
                 WholeRun {
                     files: &scan.files,
                     scenes: &scan.scenes,
+                    pictures: Pictures {
+                        drawn: &scan.pictures,
+                        store: Some(&readings_dir(&self.wb.0.data)),
+                    },
                     pack: Some(&facts),
                     again: again.load(Ordering::Relaxed),
                     glossary,

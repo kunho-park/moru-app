@@ -241,6 +241,10 @@ enum Command {
         id: String,
         zip: bool,
     },
+    MapPicture {
+        id: String,
+        picture: String,
+    },
     PatchSettings {
         patch: serde_json::Map<String, serde_json::Value>,
     },
@@ -658,6 +662,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
+        MapPicture { id, picture } => reply.finish(backend.map_picture(id, picture).await),
         PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)

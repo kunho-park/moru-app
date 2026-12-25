@@ -29,7 +29,7 @@ use moru_desktop::{DropEvent, LauncherId, LauncherList};
 use moru_desktop::{
     FinishStep, JobAi, JobFacts, JobScope, JobsEvent, Order, Quote, ReviewPlaces, Sample, SeenPrice,
 };
-use moru_desktop::{MapCopy, SharedMap};
+use moru_desktop::{MapCopy, MapPicture, SharedMap};
 use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{UpdateView, Updates};
 use moru_translate::Scope;
@@ -197,6 +197,7 @@ commands! {
     choose_map(zip:bool) -> Option<String>;
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
+    map_picture(id:String,picture:String) -> MapPicture;
     patch_settings(patch: serde_json::Map<String, serde_json::Value>) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
     set_custom_server(url: String, key: Option<String>) -> Settings;
@@ -645,6 +646,7 @@ fn main() -> std::process::ExitCode {
             choose_map,
             open_dropped,
             export_map,
+            map_picture,
             model_catalog,
             selected_instance,
             pack_language,

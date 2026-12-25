@@ -120,6 +120,9 @@ pub(crate) struct Copied {
     directory: String,
     path: String,
     zip: bool,
+    /// Pictures with their words translated.
+    #[serde(default)]
+    pictures: usize,
     /// What the job delivered then.
     #[serde(default)]
     stamp: Option<String>,
@@ -130,6 +133,7 @@ struct CopyView {
     directory: String,
     path: String,
     zip: bool,
+    pictures: usize,
     /// Lines of the job changed since.
     behind: bool,
 }
@@ -454,6 +458,7 @@ impl Workbench {
                 directory: copy.directory.clone(),
                 path: copy.path.clone(),
                 zip: copy.zip,
+                pictures: copy.pictures,
                 behind: copy.stamp.is_some() && stamp(job).is_ok_and(|now| now != copy.stamp),
             }),
         })
@@ -696,12 +701,14 @@ impl Workbench {
                     directory,
                     path,
                     zip,
+                    pictures,
                     ..
                 } = this.copy_map_beside(&job)?;
                 return Ok(Taken::Copied(Copied {
                     directory,
                     path,
                     zip,
+                    pictures,
                     stamp: stamp(&job)?,
                 }));
             }

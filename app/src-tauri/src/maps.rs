@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use moru_cli::desktop_inputs::directory;
 use moru_core::world::{self, Left};
+use moru_runtime::pictures::FontShelf;
 use moru_runtime::{MapExport, PackName};
 use moru_translate::JobDir;
 use moru_translate::review::Withheld;
@@ -13,8 +14,11 @@ use serde::Serialize;
 use crate::locations::{DirectoryGrant, InstanceMetadata, NAME_UNITS, label, thumbnail};
 use crate::{FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
 
+mod pictures;
 mod shared;
 
+pub(crate) use pictures::Kept as KeptGallery;
+pub use pictures::MapPicture;
 pub use shared::SharedMap;
 pub(crate) use shared::{Kept as KeptPatch, keep_shared, kept_of};
 
@@ -27,6 +31,8 @@ pub struct MapCopy {
     pub(crate) zip: bool,
     /// Texts that differ from the map's, each counted once.
     translated: usize,
+    /// Pictures with their words translated.
+    pub(crate) pictures: usize,
     /// Rows the copy goes without, to fix in review.
     withheld: Withheld,
     /// Texts the map keeps whatever is translated.
@@ -158,6 +164,14 @@ impl Workbench {
         .await
     }
 
+    /// Fonts for the words in a map's pictures.
+    pub(crate) fn fonts(&self) -> FontShelf<'_> {
+        FontShelf {
+            data: &self.0.data,
+            offline: self.0.environment.portable(),
+        }
+    }
+
     /// Write a translated copy of the job's map beside the map, where the
     /// game or the person looks for it.
     pub(crate) fn copy_map_beside(&self, job: &JobDir) -> Result<MapCopy, String> {
@@ -183,10 +197,11 @@ impl Workbench {
         let MapExport {
             path,
             translated,
+            pictures,
             withheld,
             left,
             ..
-        } = moru_runtime::export_map(job, &path, &|file| self.placed(job, file))?;
+        } = moru_runtime::export_map(job, self.fonts(), &path, &|file| self.placed(job, file))?;
         // The copy is there whatever happens to its folder from here on.
         let folder = if zip { out } else { &path };
         let copy = MapCopy {
@@ -194,6 +209,7 @@ impl Workbench {
             path: path_text(dunce::simplified(&path)),
             zip,
             translated,
+            pictures,
             withheld,
             left,
             open_error: None,

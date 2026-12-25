@@ -541,3 +541,131 @@ fn an_item_whose_model_goes_by_its_name_keeps_that() {
     let stays = ["Fire Wand", "Ice Wand"].map(|name| (name.to_owned(), Reason::Texture));
     assert_eq!(left(&world), stays);
 }
+
+/// Every name in quotes, in the order they stand.
+fn names(snbt: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = snbt
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| name.starts_with("Of "))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn whatever_holds_a_thing_with_a_name_is_looked_through() {
+    let item = |name: &str| {
+        format!(r#"{{id:"stone",count:1,components:{{"minecraft:custom_name":"Of {name}"}}}}"#)
+    };
+    let holder = |id: &str, data: String| format!(r#"{{id:"minecraft:{id}",{data}}}"#);
+    let slots = |name: &str| {
+        let item = item(name);
+        format!("[{{Slot:0b,{}]", &item[1..])
+    };
+    let blocks = [
+        holder("barrel", format!("CustomName:\"Of the barrel\",Items:{}", slots("a barrel"))),
+        holder("hopper", format!("Items:{}", slots("a hopper"))),
+        holder("shulker_box", format!("Items:{}", slots("a box"))),
+        holder("furnace", "CustomName:\"Of the furnace\"".to_owned()),
+        holder("campfire", format!("Items:{}", slots("a fire"))),
+        holder("chiseled_bookshelf", format!("Items:{}", slots("a shelf"))),
+        holder("jukebox", format!("RecordItem:{}", item("a jukebox"))),
+        holder("decorated_pot", format!("item:{}", item("a pot"))),
+        holder("suspicious_sand", format!("item:{}", item("the sand"))),
+        holder(
+            "beehive",
+            r#"bees:[{entity_data:{id:"bee",CustomName:"Of a bee"},ticks_in_hive:0}]"#.to_owned(),
+        ),
+        holder(
+            "spawner",
+            r#"SpawnPotentials:[{weight:1,data:{entity:{id:"zombie",CustomName:"Of a spawner"}}}]"#
+                .to_owned(),
+        ),
+        holder(
+            "trial_spawner",
+            r#"normal_config:{spawn_potentials:[{weight:1,data:{entity:{id:"husk",CustomName:"Of a trial"}}}]}"#
+                .to_owned(),
+        ),
+        holder(
+            "chest",
+            format!(
+                r#"Items:[{{Slot:0b,id:"bundle",count:1,components:{{"minecraft:bundle_contents":[{}]}}}},
+                {{Slot:1b,id:"shulker_box",count:1,components:{{"minecraft:container":[{{slot:0,item:{}}}]}}}},
+                {{Slot:2b,id:"crossbow",count:1,components:{{"minecraft:charged_projectiles":[{}]}}}},
+                {{Slot:3b,id:"bread",count:1,components:{{"minecraft:use_remainder":{}}}}}]"#,
+                item("a bundle"),
+                item("a boxed box"),
+                item("a crossbow"),
+                item("a meal"),
+            ),
+        ),
+    ];
+    let entities = [
+        holder("glow_item_frame", format!("Item:{}", item("a frame"))),
+        holder("item_display", format!("item:{}", item("a display"))),
+        holder("item", format!("Item:{}", item("the floor"))),
+        holder("hopper_minecart", format!("Items:{}", slots("a cart"))),
+        holder(
+            "armor_stand",
+            format!(
+                "CustomName:\"Of the air\",CustomNameVisible:1b,equipment:{{head:{}}}",
+                item("a stand")
+            ),
+        ),
+        holder("zombie", format!("HandItems:[{},{{}}]", item("a hand"))),
+        holder("allay", format!("Inventory:[{}]", item("an allay"))),
+        holder(
+            "wandering_trader",
+            format!(
+                "Offers:{{Recipes:[{{buy:{},buyB:{},sell:{}}}]}}",
+                item("a price"),
+                item("a second price"),
+                item("a trade")
+            ),
+        ),
+        holder(
+            "boat",
+            r#"Passengers:[{id:"pig",CustomName:"Of a rider"}]"#.to_owned(),
+        ),
+    ];
+    let in_chunk = |list: &[String]| list.join(",");
+    let in_building = |list: &[String]| {
+        let list = list.iter().map(|data| format!("{{nbt:{data}}}"));
+        list.collect::<Vec<_>>().join(",")
+    };
+    let all = in_chunk(&blocks) + &in_chunk(&entities);
+    let wanted = names(&all);
+    assert_eq!(wanted.len(), 29);
+
+    // The same things stand in a chunk and in a building a map puts up.
+    let world = small(4325, "1.21.5", &in_chunk(&blocks), "");
+    let chunk = format!("{{DataVersion:4325,Entities:[{}]}}", in_chunk(&entities));
+    world.region(ENTITIES, &[(0, 2, &chunk)]);
+    let mut found = rows(&scan(&world.root));
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(said(&found), wanted);
+
+    let building = format!(
+        "{{DataVersion:4325,size:[I;1,1,1],palette:[],blocks:[{}],entities:[{}]}}",
+        in_building(&blocks),
+        in_building(&entities)
+    );
+    for path in [
+        "datapacks/p/data/p/structure/town/inn.nbt",
+        "generated/p/structures/town/inn.nbt",
+    ] {
+        let world = World::new(4325, "1.21.5", "");
+        world.data(path, &building);
+        let mut found = rows(&scan(&world.root));
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(said(&found), wanted, "{path}");
+        let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+        let written = gzipped_text(&std::fs::read(copy.path.join(path)).unwrap());
+        let missing = wanted
+            .iter()
+            .find(|name| !written.contains(&format!("\"{}\"", name.to_uppercase())));
+        assert_eq!(missing, None, "{path}");
+    }
+}

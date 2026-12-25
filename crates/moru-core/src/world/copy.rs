@@ -169,10 +169,11 @@ fn translated(
             stage.clear()?;
             continue;
         }
-        let language = resource_pack(save, changes, texts, stage, &mut written.dropped)?;
+        let lines = resource_pack(save, changes, texts, stage, &mut written.dropped)?;
+        let (pack, lines) = lines.unzip();
         return Ok(Done {
-            changed: written.changed.into_iter().chain(language).collect(),
-            translated: scanned.plan.used(&translated, &refused),
+            changed: written.changed.into_iter().chain(pack).collect(),
+            translated: scanned.plan.used(&translated, &refused) + lines.unwrap_or(0),
             refused,
             dropped: written.dropped,
         });
@@ -693,14 +694,14 @@ impl Fresh {
 
 /// The world's resource pack with the target language's files in it, next to
 /// everything it had, and `texts` in place of its own. The answer is its path
-/// in the save.
+/// in the save, and how many lines of the language files are translated in it.
 fn resource_pack(
     save: &Save,
     changes: Changes<'_>,
     texts: BTreeMap<String, Vec<u8>>,
     stage: &dyn Stage,
     dropped: &mut BTreeSet<String>,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, usize)>> {
     let Changes {
         files,
         locales: (source, target),
@@ -719,7 +720,7 @@ fn resource_pack(
             (archive == path).then_some((file, member))
         })
         .collect();
-    let letters = letters(files);
+    let letters = letters(files.iter());
     if outputs.is_empty() && texts.is_empty() && letters.is_empty() {
         return Ok(None);
     }
@@ -743,6 +744,7 @@ fn resource_pack(
         let new = font.and_then(|font| with_letters(&font, &letters, save.version));
         contents.extend(new.map(|new| (name, new.into_bytes())));
     }
+    let mut lines = 0;
     for (file, member) in outputs {
         let mut text = |name: &str| {
             let index = pack.index_for_name(name)?;
@@ -765,6 +767,9 @@ fn resource_pack(
                 .ok_or_else(|| format!("{member}: not a language file"))?
         };
         contents.insert(name, written.into_bytes());
+        let source = |key: &str| file.source.get(key);
+        let new = file.fresh.iter();
+        lines += new.filter(|(key, text)| source(key) != Some(text)).count();
     }
     if contents.is_empty() {
         return Ok(None);
@@ -772,13 +777,13 @@ fn resource_pack(
     let (bytes, names) = with_members(pack, size, contents).map_err(unreadable)?;
     dropped.extend(names.iter().map(|name| archive::member_path(path, name)));
     stage.store(path, bytes)?;
-    Ok(Some(path.clone()))
+    Ok(Some((path.clone(), lines)))
 }
 
 /// The letters of everything that is translated and written, not painted.
-fn letters(files: &[FileOutput]) -> HashSet<char> {
+pub(super) fn letters<'f>(files: impl Iterator<Item = &'f FileOutput>) -> HashSet<char> {
     let written = |file: &&FileOutput| file.source_path != plan::PICTURES;
-    let new = files.iter().filter(written).flat_map(|file| {
+    let new = files.filter(written).flat_map(|file| {
         let new = file.full.iter();
         new.filter(|(key, text)| file.source.get(*key) != Some(text))
     });
@@ -916,7 +921,7 @@ enum Packed {
 
 /// How a member is stored that no zip had before. Chunks are compressed
 /// already, but not the space a region file keeps around them.
-fn options_for(path: &str) -> SimpleFileOptions {
+pub(super) fn options_for(path: &str) -> SimpleFileOptions {
     let packed = [".mcc", ".zip", ".dat", ".nbt", ".png", ".ogg"]
         .iter()
         .any(|ext| path.ends_with(ext));

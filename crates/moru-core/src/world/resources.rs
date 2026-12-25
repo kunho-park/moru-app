@@ -172,19 +172,32 @@ pub(super) fn is_own_font(name: &str) -> bool {
         })
 }
 
+/// What a font has the game's plain letters by, where a component can say
+/// which font it is in.
+fn plain_letters(version: i32) -> Option<&'static str> {
+    if version >= REFERENCES {
+        Some(r#"{"type":"reference","id":"minecraft:include/unifont"}"#)
+    } else if version >= FONTS {
+        Some(concat!(
+            r#"{"type":"legacy_unicode","sizes":"minecraft:font/glyph_sizes.bin","#,
+            r#""template":"minecraft:font/unicode_page_%s.png"}"#
+        ))
+    } else {
+        None
+    }
+}
+
+/// A font with only those: the game puts what the packs below another have
+/// for a font behind that one's letters.
+#[cfg(feature = "native")]
+pub(super) fn letters_behind(version: i32) -> Option<String> {
+    Some(format!(r#"{{"providers":[{}]}}"#, plain_letters(version)?))
+}
+
 /// The font `source` with the game's plain letters behind its own, when any
 /// of `letters` is in none of its pictures: the game would draw a box.
 pub(super) fn with_letters(source: &str, letters: &HashSet<char>, version: i32) -> Option<String> {
-    let plain = if version >= REFERENCES {
-        r#"{"type":"reference","id":"minecraft:include/unifont"}"#
-    } else if version >= FONTS {
-        concat!(
-            r#"{"type":"legacy_unicode","sizes":"minecraft:font/glyph_sizes.bin","#,
-            r#""template":"minecraft:font/unicode_page_%s.png"}"#
-        )
-    } else {
-        return None;
-    };
+    let plain = plain_letters(version)?;
     let document = Text::whole(source);
     let root = document.value(value::parse_json(source, 0).ok()?);
     let [providers] = root.fields(["providers"]).ok()?;

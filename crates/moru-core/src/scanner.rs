@@ -1128,11 +1128,17 @@ impl Scanner {
                 .translation_files
                 .push(file(path, Handler::Language, xxh3_64(&bytes), read));
         }
-        result.map = Some(scan.info);
         result.scenes = scan.scenes;
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
         self.build_file_pairs(&mut result, &overrides::EnabledPacks::new(), observer)?;
+        let lines = result.all_translation_pairs();
+        let lines = lines.filter(|pair| !world::is_rows(&pair.source_path));
+        let lines = lines.filter_map(|pair| result.source_file(pair).entries.as_ref());
+        result.map = Some(world::MapInfo {
+            pack_rows: lines.map(Entries::len).sum(),
+            ..scan.info
+        });
         timings.pairing = mark.elapsed();
         timings.total = started.elapsed();
         Ok((result, timings))

@@ -9,6 +9,8 @@ mod copy;
 mod document;
 mod flow;
 mod graph;
+#[cfg(feature = "native")]
+mod lines;
 pub(crate) mod nbt;
 pub mod patch;
 pub mod pictures;
@@ -46,6 +48,8 @@ use crate::{
 use {copy::Changes, pictures::MapTile, resources::Resources, save::Save};
 
 pub use copy::Copied;
+#[cfg(feature = "native")]
+pub use lines::{LinePack, pack};
 pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
 #[cfg(feature = "native")]
 pub use save::disk::{Cover, cover, holds_save, release};
@@ -66,6 +70,9 @@ pub struct MapInfo {
     pub chunks: usize,
     /// Places with text, by what holds it.
     pub sources: BTreeMap<&'static str, usize>,
+    /// Rows that are lines of the map's own language files: a resource pack
+    /// alone shows their translation, and all others need a copy of the map.
+    pub pack_rows: usize,
     pub unreadable: Unreadable,
     /// Text that stays in the source language whatever is translated.
     pub left: Vec<Left>,
@@ -95,6 +102,8 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             regions: scanned.regions,
             chunks: scanned.chunks,
             sources: scanned.plan.counts.clone(),
+            // Which of the lines are the game's own is up to the scanner.
+            pack_rows: 0,
             fingerprint: scanned.fingerprint(),
             unreadable: scanned.unreadable,
             left: scanned.plan.left,

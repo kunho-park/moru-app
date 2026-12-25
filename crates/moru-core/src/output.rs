@@ -47,6 +47,8 @@ pub const PACK_ICON: &[u8] = include_bytes!("../assets/pack.png");
 
 /// First release using each resource-pack format, newest first.
 const RESOURCE_PACK_FORMATS: &[(&[u32], u32)] = &[
+    (&[26, 4], 104),
+    (&[26, 3], 97),
     (&[26, 2], 88),
     (&[26, 1], 84),
     (&[1, 21, 11], 75),

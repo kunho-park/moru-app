@@ -131,7 +131,10 @@ pub(in crate::world) fn write(
             path = around;
         }
         save.verify()?;
-        File::open(&path)
+        // Windows flushes a file only through a handle that may write to it.
+        File::options()
+            .write(true)
+            .open(&path)
             .and_then(|zip| zip.sync_all())
             .and_then(|()| tempfile::TempPath::try_from_path(path))
             .and_then(|zip| {
@@ -170,8 +173,11 @@ fn folder_copy(save: &Save, stage: &Path, changed: &HashSet<String>) -> Result<(
                         let bytes = reader.read(index).map_err(failed(&target))?;
                         fs::write(&target, bytes).map_err(failed(&target))?;
                     } else {
-                        let length = fs::copy(&source, &target).map_err(failed(&target))?;
-                        if length != file.size {
+                        // Wine copies the file and then says it copied nothing.
+                        let copied = fs::copy(&source, &target)
+                            .and_then(|_| fs::metadata(&target))
+                            .map_err(failed(&target))?;
+                        if copied.len() != file.size {
                             return Err(format!("world-changed: {}", file.path));
                         }
                     }

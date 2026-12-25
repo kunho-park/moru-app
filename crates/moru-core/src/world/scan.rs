@@ -182,7 +182,14 @@ fn registry(directory: &str, extension: &str) -> Option<Kind> {
         ("tags", _) => Kind::FunctionTag,
         ("advancement" | "advancements", _) => Kind::Advancement,
         ("loot_table" | "loot_tables" | "item_modifier" | "item_modifiers", _) => Kind::Loot,
-        ("predicate" | "predicates", _) => Kind::Predicate,
+        (
+            "predicate"
+            | "predicates"
+            | "context_int_provider"
+            | "context_float_provider"
+            | "slot_source",
+            _,
+        ) => Kind::Predicate,
         ("dialog", _) => Kind::Dialog,
         ("enchantment" | "jukebox_song" | "instrument" | "trim_material" | "trim_pattern", _) => {
             Kind::Described("description")
@@ -448,6 +455,11 @@ impl Piece<'_> {
                         visitor.following(|visitor| visitor.predicate(icon))?;
                     }
                 }
+                if let Some(rewards) = rewards
+                    && let [Some(loot)] = rewards.fields(["loot"])?
+                {
+                    visitor.loot(loot)?;
+                }
                 match criteria {
                     Some(criteria) => visitor.comparing(|visitor| visitor.predicate(criteria)),
                     None => Ok(()),
@@ -464,9 +476,14 @@ impl Piece<'_> {
             Kind::Loot => visitor.loot(root),
             Kind::Predicate => visitor.comparing(|visitor| visitor.predicate(root)),
             Kind::Dialog => visitor.dialog(root, Lane::Dialogs),
-            Kind::Described(field) => root.fields([field]).and_then(|[text]| {
+            Kind::Described(field) => root.fields([field, "effects"]).and_then(|read| {
+                let [text, effects] = read;
                 text.map_or(Ok(()), |text| {
                     visitor.described(text, Lane::Descriptions, field)
+                })?;
+                // What an enchantment asks of those it works on.
+                effects.map_or(Ok(()), |effects| {
+                    visitor.comparing(|visitor| visitor.predicate(effects))
                 })
             }),
             _ => visitor.tree(root, Around::Other, None),

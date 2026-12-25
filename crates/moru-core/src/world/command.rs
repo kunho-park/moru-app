@@ -742,11 +742,11 @@ impl Visitor<'_> {
             }
             "slots" => {
                 self.carrier(args)?;
-                args.skip(1)
+                self.slots(args)
             }
             "items" => {
                 self.carrier(args)?;
-                args.skip(1)?;
+                self.slots(args)?;
                 match args.next()? {
                     Some(item) => self.item_argument(item).map(|_| ()),
                     None => Ok(()),
@@ -819,20 +819,31 @@ impl Visitor<'_> {
         Ok(found)
     }
 
+    /// Slots of something. Since Java 26.3 these can go by what is in them.
+    fn slots(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
+        match args.next()? {
+            Some(source) if source.text.starts_with('{') => {
+                let value = value::parse_command(source.text, source.at)?;
+                self.comparing(|visitor| visitor.predicate(source.value(value)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn item(&mut self, mut args: Arguments<'_>) -> Parse<()> {
         let modify = match args.word()? {
             "modify" => true,
-            "replace" => false,
+            "replace" | "override" | "fill" => false,
             _ => return Err("an unknown item argument"),
         };
         self.carrier(&mut args)?;
-        args.skip(1)?;
+        self.slots(&mut args)?;
         if !modify {
             match args.word()? {
                 "with" => return self.stack(&mut args),
                 "from" => {
                     self.carrier(&mut args)?;
-                    args.skip(1)?;
+                    self.slots(&mut args)?;
                 }
                 _ => return Err("an unknown item source"),
             }

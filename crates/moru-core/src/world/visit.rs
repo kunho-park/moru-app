@@ -1066,6 +1066,18 @@ impl<'a> Visitor<'a> {
         result
     }
 
+    /// [`Self::own_data`], which may be SNBT in a string.
+    fn snbt_data<N: Located>(&mut self, data: N, slot: Slot) -> Parse<()> {
+        if data.kind() != Kind::String {
+            return self.own_data(data, slot);
+        }
+        data.open(self, &mut |visitor, document| {
+            let value = value::parse_command(document.text, document.at)?;
+            visitor.own_data(document.value(value), slot.clone())
+        })?;
+        Ok(())
+    }
+
     /// A string in it, which is text only where the map shows it.
     fn own_text<N: Located>(&mut self, node: N) -> Parse<()> {
         let (Some(text), Some(slot)) = (node.string()?, self.own.clone()) else {
@@ -1539,7 +1551,7 @@ impl<'a> Visitor<'a> {
                 }
                 Ok(())
             }
-            "lock" | "buy" | "buyB" => {
+            "lock" | "buy" | "buyB" | "wants" | "additional_wants" => {
                 // A trade shows what it asks for, and compares it too.
                 let before = (self.role, self.compared);
                 self.compared = true;
@@ -1550,6 +1562,8 @@ impl<'a> Visitor<'a> {
                 (self.role, self.compared) = before;
                 result
             }
+            "given_item_modifiers" | "given_item_modifier" => self.loot(value),
+            "merchant_predicate" => self.comparing(|visitor| visitor.predicate(value)),
             "data" | "custom_data" | "minecraft:custom_data" => {
                 self.own_data(value, Slot::Own(Vec::new()))
             }
@@ -2448,10 +2462,17 @@ impl<'a> Visitor<'a> {
         match node.kind() {
             Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.loot_entry(item))),
             Kind::Object => self.nested(|visitor| {
-                let [function, name] = node.fields(["function", "name"])?;
-                if let Some(function) = id_of(&function)? {
-                    visitor.loot_function(node, &function)?;
-                } else if let Some(name) = id_of(&name)? {
+                let [function, kind, name] = node.fields(["function", "type", "name"])?;
+                // Java 26.3 says which function it is as an entry says what it gives.
+                let read = match (id_of(&function)?, id_of(&kind)?) {
+                    (Some(function), _) => {
+                        visitor.loot_function(node, &function)?;
+                        true
+                    }
+                    (None, Some(kind)) => visitor.loot_function(node, &kind)?,
+                    (None, None) => false,
+                };
+                if !read && let Some(name) = id_of(&name)? {
                     visitor.key = slug(name.rsplit(['/', ':']).next().unwrap_or(&name));
                     return visitor.of_item(Some(&name), |visitor| visitor.loot_members(node));
                 }
@@ -2466,18 +2487,15 @@ impl<'a> Visitor<'a> {
             "pools" | "entries" | "children" | "functions" | "modifier" | "on_pass" | "on_fail" => {
                 self.loot_entry(value)
             }
-            "value" if value.kind() == Kind::Object => self.loot_entry(value),
+            "value" => self.loot_entry(value),
             "conditions" | "condition" | "predicate" | "item_filter" => {
                 self.comparing(|visitor| visitor.predicate(value))
             }
-            "rolls" | "bonus_rolls" | "count" | "amount" | "levels" | "damage" | "values" => {
-                self.number(value)
-            }
-            _ => Ok(()),
+            _ => self.number(value),
         })
     }
 
-    /// A number of a loot table, which may be someone's score.
+    /// What may be a number of a loot table, and that someone's score.
     fn number<N: Located>(&mut self, node: N) -> Parse<()> {
         match node.kind() {
             Kind::List => self.nested(|visitor| node.items(&mut |item| visitor.number(item))),
@@ -2500,7 +2518,8 @@ impl<'a> Visitor<'a> {
         }
     }
 
-    fn loot_function<N: Located>(&mut self, node: N, function: &str) -> Parse<()> {
+    /// `false` for one without text or names in it.
+    fn loot_function<N: Located>(&mut self, node: N, function: &str) -> Parse<bool> {
         let [name, lore, pages, title, components, tag] =
             node.fields(["name", "lore", "pages", "title", "components", "tag"])?;
         match (
@@ -2544,6 +2563,9 @@ impl<'a> Visitor<'a> {
                 }
                 None => Ok(()),
             },
+            ("set_custom_data", ..) => {
+                tag.map_or(Ok(()), |tag| self.snbt_data(tag, Slot::Own(Vec::new())))
+            }
             ("copy_nbt" | "copy_custom_data", ..) => self.copied(node),
             ("set_nbt", ..) => match tag {
                 Some(tag) if tag.kind() == Kind::String => {
@@ -2556,8 +2578,9 @@ impl<'a> Visitor<'a> {
                 }
                 _ => Ok(()),
             },
-            _ => Ok(()),
-        }
+            _ => return Ok(false),
+        }?;
+        Ok(true)
     }
 
     /// An item gets what something else has in its data.

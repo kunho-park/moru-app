@@ -8,7 +8,8 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use moru_core::cause::at;
 use moru_core::scanner::Scanner;
-use moru_core::world::{patch, pictures};
+use moru_core::world::look::Looks;
+use moru_core::world::{MapSource, patch, pictures};
 use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
 use serde_json::json;
@@ -25,6 +26,10 @@ pub enum MapCommand {
         /// Source locale (xx_yy).
         #[arg(long, default_value = "en_us")]
         source: String,
+        /// The resource pack the map is played with, a zip or a folder,
+        /// instead of the one it has itself.
+        #[arg(long)]
+        resource_pack: Option<PathBuf>,
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
@@ -35,6 +40,45 @@ pub enum MapCommand {
         /// A world folder, or the zip a map is shared as.
         map: PathBuf,
         /// The folder for them, made when it is not there.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// How a row looks where it stands in the game: a sign with its lines, a
+    /// page of a book, a message.
+    Look {
+        /// A world folder, or the zip a map is shared as.
+        map: PathBuf,
+        /// The row's list, as `scenes` names it: `signs/overworld`. Without
+        /// one every row of the map.
+        file: Option<String>,
+        /// The row's key there. Without one every row of the list.
+        key: Option<String>,
+        /// Its translation.
+        #[arg(long, requires = "key")]
+        text: Option<String>,
+        /// Source locale (xx_yy).
+        #[arg(long, default_value = "en_us")]
+        source: String,
+        /// Target locale, in which the game says its own words around the
+        /// translation.
+        #[arg(long, default_value = "ko_kr")]
+        target: String,
+        /// The resource pack the map is played with, a zip or a folder,
+        /// instead of the one it has itself.
+        #[arg(long)]
+        resource_pack: Option<PathBuf>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the translated lines that need no copy of the map as a resource
+    /// pack: those of its resource pack's language files.
+    Pack {
+        /// ID reported by `translate`.
+        job: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The new zip, or a folder for it.
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -53,6 +97,10 @@ pub enum MapCommand {
         /// A world folder, or the zip a map is shared as. It is only read.
         map: PathBuf,
         patch: PathBuf,
+        /// The resource pack the map is played with, a zip or a folder,
+        /// instead of the one it has itself.
+        #[arg(long)]
+        resource_pack: Option<PathBuf>,
         /// The copy, a zip when it ends in `.zip`, or a folder for it.
         #[arg(short, long)]
         out: PathBuf,
@@ -64,8 +112,49 @@ pub enum MapCommand {
 
 pub fn run(command: MapCommand) -> Result<ExitCode, String> {
     match command {
-        MapCommand::Scenes { map, source, json } => scenes(&map, &source, json),
+        MapCommand::Scenes {
+            map,
+            source,
+            resource_pack,
+            json,
+        } => {
+            let map = MapSource {
+                save: &map,
+                pack: resource_pack.as_deref(),
+            };
+            scenes(map, &source, json)
+        }
         MapCommand::Pictures { map, out } => write_pictures(&map, &out),
+        MapCommand::Look {
+            map,
+            file,
+            key,
+            text,
+            source,
+            target,
+            resource_pack,
+            json,
+        } => {
+            let map = MapSource {
+                save: &map,
+                pack: resource_pack.as_deref(),
+            };
+            let mut looks = Looks::open(map, &source, &target)?;
+            let row = (file.as_deref(), key.as_deref());
+            crate::look::run(&mut looks, row, text.as_deref(), json)
+        }
+        MapCommand::Pack {
+            job,
+            data_dir: data,
+            out,
+        } => {
+            let jobs = data_dir(data.as_deref())?.join("jobs");
+            let job = JobDir::open(&jobs, &job).map_err(|error| error.to_string())?;
+            let written = moru_runtime::export_map_pack(&job, &out)?;
+            crate::print_withheld(&written.withheld);
+            crate::print_json(&json!(written));
+            Ok(ExitCode::SUCCESS)
+        }
         MapCommand::Patch {
             job,
             data_dir: data,
@@ -78,8 +167,17 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
             crate::print_json(&json!(written));
             Ok(ExitCode::SUCCESS)
         }
-        MapCommand::Apply { map, patch, out } => {
-            let applied = moru_runtime::apply_map_patch(&map, &patch, &out)?;
+        MapCommand::Apply {
+            map,
+            patch,
+            resource_pack,
+            out,
+        } => {
+            let map = MapSource {
+                save: &map,
+                pack: resource_pack.as_deref(),
+            };
+            let applied = moru_runtime::apply_map_patch(map, &patch, &out)?;
             for row in &applied.refused {
                 let reasons = row.reasons.join("; ");
                 eprintln!("left out: {} / {}: {reasons}", row.source_path, row.key);
@@ -115,14 +213,15 @@ fn write_pictures(map: &Path, out: &Path) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn scenes(map: &Path, source: &str, as_json: bool) -> Result<ExitCode, String> {
+fn scenes(map: MapSource<'_>, source: &str, as_json: bool) -> Result<ExitCode, String> {
     // The target only decides which of the pack's languages count as done.
     let target = if source == "ko_kr" { "en_us" } else { "ko_kr" };
     let scan = Scanner::new(source, target, &[])
-        .scan(map)
+        .with_map_pack(map.pack)
+        .scan(map.save)
         .map_err(|error| error.to_string())?;
     if scan.map.is_none() {
-        return Err(format!("{} is not a map", map.display()));
+        return Err(format!("{} is not a map", map.save.display()));
     }
     let text = |file: &str, key: &str| {
         scan.file(file)

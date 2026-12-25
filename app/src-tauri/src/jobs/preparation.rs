@@ -63,6 +63,12 @@ impl Workbench {
         };
         let this = self.clone();
         blocking(move || {
+            if let Some(scope) = &order.scope
+                && scope.way == MapWay::Pack
+            {
+                let check = |scan: &Scan| require_files(scan, Some(scope));
+                this.with_scan(selection.source(), &pair, check)??;
+            }
             // The run scans for itself.
             *lock(&this.0.scanned) = None;
             let starting = lock(&this.0.starting);
@@ -76,6 +82,7 @@ impl Workbench {
             let (map, zip) = (selection.metadata.map, selection.metadata.zip);
             let options = JobOptions {
                 map,
+                map_pack: selection.map_pack.as_deref().map(path_text),
                 scope: order.scope.clone().map(Scope::normalized),
                 // Out of a file there is no game it belongs to, and half a
                 // pack is not shared as the whole of it.
@@ -725,9 +732,10 @@ impl Run<'_> {
             }
         };
         let scope = job.record.options.scope.as_ref();
+        let source = job.record.map_source();
         let Some(mut scan) =
             self.wb
-                .scan_current(folder, pair, scope, Some(&self.control), &progress)?
+                .scan_current(source, pair, scope, Some(&self.control), &progress)?
         else {
             return Ok(None);
         };
@@ -750,7 +758,7 @@ impl Run<'_> {
             }
             job.record.options.scope = Some(scope);
         }
-        require_files(&scan)?;
+        require_files(&scan, job.record.options.scope.as_ref())?;
         if job.record.options.map != scan.map.is_some() {
             return Err(VERSION_CHANGED.into());
         }

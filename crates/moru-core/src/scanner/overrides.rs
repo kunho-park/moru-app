@@ -2,7 +2,7 @@
 //! resource pack can supply just a target locale, and a higher pack wins
 //! per key, including when its value is empty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -13,6 +13,7 @@ use super::{
 use crate::archive;
 use crate::handlers::Handler;
 use crate::text;
+use crate::textures::Texture;
 
 const OPTIONS_FILE: &str = "options.txt";
 
@@ -147,16 +148,12 @@ pub(super) fn is_pack_root(root: &str) -> bool {
 /// The layer an active asset file belongs to and its path below `assets/`,
 /// which names the same resource in every layer. `None` for a pack that is
 /// installed but not selected.
-pub(super) fn mounted<'a>(
-    file: &'a TranslationFile,
-    enabled: &EnabledPacks,
-) -> Option<(usize, &'a str)> {
-    let path = file.input_path.as_str();
+pub(super) fn mounted<'a>(path: &'a str, enabled: &EnabledPacks) -> Option<(usize, &'a str)> {
     if let Some(asset) = path.strip_prefix("resources/") {
         return Some((OVERLAY, asset));
     }
     let (layer, member) = if let Some((archive, member)) = archive::split_member(path) {
-        let layer = if file.file_type == "mod" {
+        let layer = if archive.starts_with("mods/") {
             MOD
         } else {
             enabled.get_index_of(archive)? + FIRST_PACK
@@ -175,6 +172,48 @@ pub(super) fn mounted<'a>(
             })?
     };
     Some((layer, member.strip_prefix("assets/")?))
+}
+
+/// Whether `pack` is in a folder whose packs a loader puts on without asking.
+pub(super) fn always_mounted(pack: &str) -> bool {
+    let parent = pack.rsplit_once('/').map(|(parent, _)| parent);
+    parent.is_some_and(|parent| LOADER_PACK_ROOTS.contains(&parent))
+}
+
+/// The pictures the game shows: of those for one asset the one in the highest
+/// layer, and none that is the letters of a font. `textures` come in the
+/// order of a scan.
+pub(super) fn on_top(
+    textures: Vec<Texture>,
+    glyphs: &HashSet<String>,
+    enabled: &EnabledPacks,
+) -> Vec<Texture> {
+    let place = |path: &str| {
+        let mounted = mounted(path, enabled).map(|(layer, asset)| (layer, asset.to_owned()));
+        mounted.or_else(|| {
+            let (pack, asset) = path.split_once("/assets/")?;
+            let pack = pack.strip_suffix('!').unwrap_or(pack);
+            always_mounted(pack).then(|| (OVERLAY, asset.to_owned()))
+        })
+    };
+    let mut top: HashMap<String, (usize, usize)> = HashMap::new();
+    for (at, texture) in textures.iter().enumerate() {
+        if let Some((layer, asset)) = place(&texture.path) {
+            let best = top.entry(asset).or_insert((layer, at));
+            if layer > best.0 {
+                *best = (layer, at);
+            }
+        }
+    }
+    let mut at = 0..;
+    let mut textures = textures;
+    textures.retain(|texture| {
+        let at = at.next().expect("numbers don't end");
+        place(&texture.path).is_none_or(|(_, asset)| {
+            top[&asset].1 == at && !glyphs.contains(&format!("assets/{asset}"))
+        })
+    });
+    textures
 }
 
 /// Exact language resource location and its mount. Other handlers and

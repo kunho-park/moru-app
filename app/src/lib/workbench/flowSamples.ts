@@ -20,6 +20,14 @@ const ruins = facts('The Lost Ruins of Eldoria', {
   version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
   path: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria',
 });
+const permafrost = facts('Permafrost v1.2', {
+  version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
+  path: 'C:\\Users\\player\\Downloads\\permafrost-6156-v1.2.zip',
+});
+const alpine = facts('Parkour Alpine v1.7', {
+  version: null, minecraft: '1.21.4', loader: null, launcher: null, map: true,
+  path: 'C:\\Users\\player\\Downloads\\parkour-alpine-51784-v1.7.zip',
+});
 
 const ai = (provider: string, over: Partial<AiConnection> = {}): AiConnection => ({
   provider, kind: 'plan', state: 'ready', account: null, detail: null,
@@ -50,9 +58,9 @@ const site = {
   pack_id: 'hollow-era-2', version: '1.0.0', modpack_version: '4.1.5', target: 'ko_kr', url: 'https://moru.gg/ko/pack/hollow-era-2',
   exact: true, lock: 'https://moru.gg/api/packs/hollow-era-2/lock', files: 312, downloads: 1842,
 };
-const mapShared = (lines: number) => ({
+const mapShared = (lines: number, way?: 'pack' | 'copy' | null) => ({
   id: 'ruins-1', name: 'The Lost Ruins of Eldoria', version: '1.2', url: 'https://moru.gg/ko/map/the-lost-ruins', exact: lines === 664, lines,
-  of: 664, author: 'Mira', downloads: 214,
+  of: 664, author: 'Mira', downloads: 214, ...(way !== undefined ? { way } : {}),
 });
 const packs = [
   row('hollow', hollow, { state: 'shared', shared: site, playedAt: now - 2 * 60 * minute }),
@@ -202,7 +210,8 @@ type Views = Partial<Pick<Flow, 'connect' | 'packs' | 'check' | 'start' | 'work'
 const connected: ConnectView = { found: [claude], using: 'claude-code', signIn: null, trying: null };
 const past = [card(), card({ id: 'job-sky', pack: packs[1]!, status: 'waiting', waits: 'limit', progress: 0.68, resumesAt: now + 40 * minute }),
   { ...finished, id: 'job-astral', pack: packs[3]!, changedAt: now - day },
-  { ...finished, id: 'job-ruins', pack: ruins, applied: false, changedAt: now - 3 * day },
+  { ...finished, id: 'job-permafrost', pack: permafrost, way: 'pack' as const, applied: false, changedAt: now - 2 * day },
+  { ...finished, id: 'job-ruins', pack: ruins, way: 'copy' as const, applied: false, changedAt: now - 3 * day },
   card({ id: 'job-ages', pack: packs[5]!, status: 'paused', progress: 0.24, changedAt: now - 5 * day })];
 
 function sample(step: Step, views: Views): Flow {
@@ -214,9 +223,9 @@ function sample(step: Step, views: Views): Flow {
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
     pickPack: wait, pickFolder: wait, pickMap: wait, findPacks: wait, setLauncherFolder: wait,
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
-    setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, setTone: wait, begin: wait,
+    setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, chooseMapPack: wait, clearMapPack: wait, setTone: wait, begin: wait,
     pause: wait, resume: wait, cancel: wait, setGoesOn: wait, setAtOnce: wait, fix: wait, resumeWith: wait,
-    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: async () => true, retryLeft: wait, reviewAll: wait,
+    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: async () => true, savePack: async () => true, expandToCopy: wait, retryLeft: wait, reviewAll: wait,
   };
 }
 const choosing = (found: ConnectView['found'], signIn: SignInView | null = null, over: Partial<ConnectView> = {}) =>
@@ -277,14 +286,15 @@ export const flowSamples = {
   '2-languages': checked({ pack: hollow, state: 'languages' }),
   '2-fresh': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: finished, taken: false, problem: null,
     fresh: { lines: 40, cost: paid(0.004, 0.006) } }),
-  '2-map-shared': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664), taking: false, problem: null }),
+  '2-map-shared': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664, 'copy'), taking: false, problem: null }),
+  '2-map-shared-pack': checked({ pack: permafrost, state: 'shared_map', shared: { ...mapShared(871, 'pack'), name: 'Permafrost', of: 871, exact: true }, taking: false, problem: null }),
   '2-map-shared-part': checked({ pack: ruins, state: 'shared_map', shared: mapShared(580), taking: false, problem: null }),
-  '2-map-taking': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664), taking: true, problem: null }),
+  '2-map-taking': checked({ pack: ruins, state: 'shared_map', shared: mapShared(664, 'copy'), taking: true, problem: null }),
   '2-already-done': checked({ pack: hollow, state: 'nothing', why: 'translated', lines: 14431, files: 412, job: { ...finished, applied: false }, fresh: null, taken: false, problem: null }),
   '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null, fresh: null, taken: false, problem: null }),
   '2-failed': checked({ pack: hollow, state: 'failed', problem: { code: 'folder-gone', detail: 'No such file or directory (os error 2)' } }),
 
-  '3-start': started({}),
+  '3-start': started({ pictures: 299 }),
   '3-start-sub': started({ offers: priced([[4, 6], [9, 14], [18, 27]], [included(0.03, 0.04), included(0.08, 0.1), included(0.22, 0.28)]) }),
   '3-start-local': started({ offers: priced([[30, 45], [60, 90], [120, 180]], [nothing, nothing, nothing]) }),
   '3-start-unpriced': started({ offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
@@ -295,6 +305,10 @@ export const flowSamples = {
   '3-start-unreadable': started({ unreadable: ['mods/broken-lib-1.2.jar', 'kubejs/client_scripts/hud.js'] }),
   '3-start-map': started({
     pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 5, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
     offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)]),
     map: {
       name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
@@ -304,6 +318,86 @@ export const flowSamples = {
         { text: 'elder_gate_key', reason: 'command', count: 3, place: 'world/functions#story/gate' },
         { text: 'boss_phase_2', reason: 'stored', count: 1, place: 'world/functions#story/boss' },
       ],
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
+  '3-start-map-all-covered': started({
+    pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 871, stays: {}, blocked: null },
+      { way: 'copy', lines: 871, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 2], [2, 3], [4, 6]], [paid(0.007, 0.01), paid(0.02, 0.03), paid(0.06, 0.09)]),
+    map: {
+      name: permafrost.name, release: '1.21.4', regions: 6, chunks: 2410,
+      sources: { resources: 871 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack_rows: 871,
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
+  '3-start-map-mixed': started({
+    pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }, { kind: 'world', files: 3, lines: 37 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 3, lines: 37 },
+    ways: [
+      { way: 'pack', lines: 871, stays: { functions: 32, signs: 3, level: 1, resources: 1 }, blocked: null },
+      { way: 'copy', lines: 908, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 2], [2, 3], [4, 6]], [paid(0.007, 0.01), paid(0.02, 0.03), paid(0.06, 0.09)]),
+    map: {
+      name: permafrost.name, release: '1.21.4', regions: 6, chunks: 2410,
+      sources: { resources: 872, functions: 32, signs: 3, level: 1 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack_rows: 871,
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
+  '3-start-map-chosen-pack': started({
+    pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }, { kind: 'world', files: 3, lines: 37 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 3, lines: 37 },
+    ways: [
+      { way: 'pack', lines: 871, stays: { functions: 32, signs: 3, level: 1, resources: 1 }, blocked: null },
+      { way: 'copy', lines: 908, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 2], [2, 3], [4, 6]], [paid(0.007, 0.01), paid(0.02, 0.03), paid(0.06, 0.09)]),
+    map: {
+      name: permafrost.name, release: '1.21.4', regions: 6, chunks: 2410,
+      sources: { resources: 872, functions: 32, signs: 3, level: 1 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack_rows: 871,
+      pack: { name: 'Permafrost-RP-1.2.zip', chosen: true, fits: true },
+    },
+  }),
+  '3-start-map-pack-mismatch': started({
+    pack: ruins, lines: 480, existing: 0, pictures: 11, kinds: [{ kind: 'language', files: 1, lines: 480 }, { kind: 'world', files: 4, lines: 184 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 4, lines: 184 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.004, 0.006), paid(0.011, 0.015), paid(0.036, 0.05)]),
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { resources: 480, functions: 87, signs: 41, book_pages: 12 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack_rows: 480,
+      pack: { name: 'Eldoria-Pack-1.20.4.zip', chosen: true, fits: false },
+    },
+  }),
+  '3-start-map-pack-empty': started({
+    pack: alpine, lines: 324, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 7, lines: 324 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 0, stays: { functions: 233, signs: 55, pictures: 31, names: 17, displays: 16, books: 3, commands: 2, level: 1 }, blocked: 'pack-empty' },
+      { way: 'copy', lines: 324, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 1], [1, 2], [2, 4]], [paid(0.003, 0.005), paid(0.009, 0.013), paid(0.03, 0.04)]),
+    map: {
+      name: alpine.name, release: '1.21.4', regions: 8, chunks: 3200,
+      sources: { functions: 233, signs: 55, pictures: 31, entity_names: 17, text_displays: 16, book_pages: 3, command_blocks: 2, level: 1 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [{ text: 'checkpoint_2', reason: 'command', count: 4, place: 'level.dat!/functions/level2#12' }],
+      pack: null,
     },
   }),
   '3-all-left-out': started({ lines: 0, blocked: 'nothing', scope: { kinds: ['language', 'quests', 'books', 'scripts'] }, leftOut: { mods: 5, files: 1420, lines: 14479 } }),
@@ -337,6 +431,19 @@ export const flowSamples = {
   '4-need-price': working(needs('approval', 'see_price', '', paid(0.12, 0.18))),
   '4-need-budget': working(needs('budget', 'resume', '', paid(0.12, 0.18))),
   '4-need-folder': working(needs('folder', 'find_folder', 'The pack folder is no longer there.')),
+  '4-need-map-pack': working({
+    ...needs('map_pack', 'find_pack', 'map-pack-gone: Permafrost-RP-1.2.zip is no longer there.'),
+    job: card({ id: 'job-permafrost', pack: permafrost, way: 'pack', status: 'needs', need: 'map_pack', progress: 0.42, lines: { done: 366, total: 871 }, minutesLeft: null }),
+    stages: stages(2).map(s => s.id === 'terms' ? { ...s, done: 38, total: 38 } : s.id === 'translate' ? { ...s, done: 366, total: 871 } : s.id === 'review' ? { ...s, total: 64 } : s),
+    fixes: 6,
+    live: [
+      { kind: 'fix', id: 2, file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.map.30_attack_speed', category: 'terminology',
+        source: '+30% Attack Speed', before: '+30% 공격 속도', text: '공격 속도 +30%', reason: '다른 능력치 표기와 맞췄어요' },
+      { kind: 'line', id: 1, file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.mob.blue_ice_creeper',
+        source: 'Blue Ice Creeper', text: '푸른얼음 크리퍼' },
+    ],
+    cost: { ...paid(0.02, 0.03), spentUsd: 0.01 },
+  }),
   '4-need-disk': working(needs('disk', 'resume', 'No space left on device (os error 28)')),
   '4-need-version': working(needs('version', 'check_again', '')),
   '4-need-trouble': working(needs('trouble', 'resume', 'HTTP 500: internal error')),
@@ -359,13 +466,30 @@ export const flowSamples = {
   '5-done-cut-short': ended({ quality: { lines: 14431, reviewed: 12031, corrected: 296, terms: 428, left: 0 }, unread: 2400,
     review: { rest: true, cost: paid(0.03, 0.05), problem: null } }),
   '5-done-map': ended({
-    job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
-    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, pictures: 8 },
+    job: { ...finished, pack: ruins, way: 'copy', applied: false }, applied: null, play: null,
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, way: 'copy' },
+    pictures: 8,
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
     samples: [
       { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', kind: 'world', source: 'North Gate — Enter at your own risk', text: '북쪽 성문 — 위험을 감수하고 들어가세요', corrected: false },
       { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', kind: 'world', source: 'The ancient seal trembles as the gate opens.', text: '성문이 열리자 고대의 봉인이 떨리기 시작해요.', corrected: false },
+    ],
+  }),
+  '5-done-map-way-pack': ended({
+    job: { ...finished, id: 'job-permafrost', pack: permafrost, way: 'pack', applied: false }, applied: null, play: null,
+    copy: { directory: 'Permafrost v1.2 (한국어 리소스팩).zip', path: 'C:\\Users\\player\\Downloads\\Permafrost v1.2 (한국어 리소스팩).zip', zip: true, way: 'pack' },
+    share: { ...followed(), url: 'https://moru.gg/ko/map/permafrost', anonymous: true },
+    quality: { lines: 871, reviewed: 871, corrected: 14, terms: 38, left: 0 },
+    expandMap: {
+      lines: 37,
+      stays: { functions: 32, signs: 3, level: 1, resources: 1 },
+      cost: paid(0.004, 0.006),
+      problem: null,
+    },
+    samples: [
+      { file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.map.30_attack_speed', kind: 'language', source: '+30% Attack Speed', text: '공격 속도 +30%', corrected: true },
+      { file: 'resources.zip!/assets/minecraft/lang/en_us.json', key: 'permafrost.i18n.mob.blue_ice_creeper', kind: 'language', source: 'Blue Ice Creeper', text: '푸른얼음 크리퍼', corrected: false },
     ],
   }),
   '5-done-taken': ended({

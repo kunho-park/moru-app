@@ -1,19 +1,19 @@
 <script lang="ts">
-  import { Check, ChevronRight, CircleAlert, Clock, LoaderCircle, Search, SlidersHorizontal, TriangleAlert, X } from '@lucide/svelte';
+  import { Check, ChevronRight, CircleAlert, Clock, LoaderCircle, Map as MapIcon, Package, Search, SlidersHorizontal, TriangleAlert, X } from '@lucide/svelte';
   import { copy as baseCopy, gameLocales } from './copy';
   import type { Flow } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
   import { price, usd } from './flowFigures';
   import { activeOfferCost, chosenOffer, formatOfferPrice, formatOfferTime, startActionInfo } from './flowView';
-  import type { Locale, SpeechLevel, TermStyle } from './ipc';
+  import type { Locale, MapWay, SpeechLevel, TermStyle } from './ipc';
   import { loaderLabel } from './launcherCopy';
   import LanguageSelects from './LanguageSelects.svelte';
-  import { mapSources, unreadableChunks } from './mapCopy';
+  import { mapSources, mapStayItems, mapStayTail, unreadableChunks } from './mapCopy';
   import { modal } from './focus';
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
   import ZipNote from './ZipNote.svelte';
-  import { kindRows, pickKind, pickPictures, pickUnit, picturesLeftOut, unitName, unitRows } from './scope';
+  import { kindRows, mapWayOf, pickKind, pickPictures, pickUnit, pickWay, picturesLeftOut, unitName, unitRows } from './scope';
   import { settingsCopy } from './settingsCopy';
 
   let { flow, locale }: { flow: Flow; locale: Locale } = $props();
@@ -27,6 +27,8 @@
 
   let detailOpen = $state(false);
   const details = modal(() => (detailOpen = false));
+  let packMenuOpen = $state(false);
+  let packMenuEl = $state<HTMLElement | null>(null);
   let scopeTab = $state<'mods' | 'kinds'>('mods');
   let modQuery = $state('');
   let modPage = $state(0);
@@ -51,8 +53,20 @@
   });
   let shownUnits = $derived(filteredUnits.slice(modPage * modPageSize, (modPage + 1) * modPageSize));
   let kinds = $derived(start ? kindRows(start.units, start.scope) : []);
-  let mapPictures = $derived(start?.map ? (start.pictures ?? 0) : 0);
+  let ways = $derived(start?.ways ?? []);
+  let activeWay = $derived<MapWay>(start ? mapWayOf(start.scope) : 'copy');
+  let mapPack = $derived(start?.map?.pack ?? null);
+  let mapPackBusy = $derived(Boolean(start?.mapPackBusy));
+  let pictureCount = $derived(start?.pictures ?? 0);
+  let showPictureSwitch = $derived(pictureCount > 0 && !(start?.map && activeWay === 'pack'));
+  let showSwitchPlate = $derived(Boolean(start && (showPictureSwitch || offer?.slow || (start.apply !== null && ways.length === 0) || start.share !== null)));
   let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
+  let picturesLabel = $derived(start?.map ? t.switchPicturesLabel : t.switchPackPicturesLabel);
+  let picturesMeta = $derived(
+    start?.map
+      ? fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(pictureCount) })
+      : fmt(picturesOn ? t.switchPackPicturesMeta : t.switchPackPicturesOffMeta, { n: num.format(pictureCount) }),
+  );
 
   function langLabel(code: string): string {
     return Object.hasOwn(gameLocales, code) ? langNames.of(gameLocales[code]!) ?? code : code;
@@ -73,24 +87,108 @@
     void flow.begin();
   }
 
+  function onWindowPointerDown(event: PointerEvent) {
+    if (!packMenuOpen) return;
+    if (packMenuEl && event.target instanceof Node && !packMenuEl.contains(event.target)) {
+      packMenuOpen = false;
+    }
+  }
+
+  function onWindowKeydown(event: KeyboardEvent) {
+    if (packMenuOpen && event.key === 'Escape') {
+      event.stopPropagation();
+      packMenuOpen = false;
+    }
+  }
+
+  function pickMapPack(zip: boolean) {
+    packMenuOpen = false;
+    void flow.chooseMapPack?.(zip);
+  }
+
   const speechLevels: SpeechLevel[] = ['auto', 'polite', 'banmal', 'hage'];
   const termStyles: TermStyle[] = ['auto', 'translate', 'transliterate'];
 </script>
 
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
+
 {#if start && actionInfo}
   <main class="stage-wrap is-centered">
     <div class="split-stage stage-enter">
-      <!-- Left column: pack identity (once), headline with fact, scan facts, single sage CTA, exact USD cap -->
+      <!-- Left column: pack identity (once), quiet map pack line, headline with fact, scan facts, single sage CTA, exact USD cap -->
       <section class="split-left">
-        <div class="pack-anchor">
-          <PackAvatar name={start.pack.name} icon={start.pack.icon} map={start.pack.map} size="lg" />
-          <div class="pack-anchor-text">
-            <span class="pack-anchor-name name-original" title={start.pack.name}>{start.pack.name}</span>
-            <span class="fact-line">
-              {#if packMeta}<span>{packMeta}</span><span class="fact-dot" aria-hidden="true"></span>{/if}
-              <span>{langLabel(start.source)} → {langLabel(start.target)}</span>
-            </span>
+        <div class="pack-head-group">
+          <div class="pack-anchor">
+            <PackAvatar name={start.pack.name} icon={start.pack.icon} map={start.pack.map} size="lg" />
+            <div class="pack-anchor-text">
+              <span class="pack-anchor-name name-original" title={start.pack.name}>{start.pack.name}</span>
+              <span class="fact-line">
+                {#if packMeta}<span>{packMeta}</span><span class="fact-dot" aria-hidden="true"></span>{/if}
+                <span>{langLabel(start.source)} → {langLabel(start.target)}</span>
+              </span>
+            </div>
           </div>
+
+          {#if start.map}
+            <div class="map-pack-line" bind:this={packMenuEl}>
+              <span class="map-pack-info">
+                {#if mapPackBusy}
+                  <LoaderCircle size={13} class="spin" aria-hidden="true" />
+                  <span>{t.mapPackChecking}</span>
+                {:else if mapPack}
+                  <Package size={13} aria-hidden="true" />
+                  <span class="map-pack-kind">{mapPack.chosen ? t.mapPackChosen : t.mapPackIncluded}</span>
+                  <span class="fact-dot" aria-hidden="true"></span>
+                  <span class="map-pack-name name-original" title={mapPack.name}>{mapPack.name}</span>
+                  {#if !mapPack.fits}
+                    <span class="map-pack-mismatch">{t.mapPackOtherVersion}</span>
+                  {/if}
+                {:else}
+                  <Package size={13} aria-hidden="true" />
+                  <span>{t.mapPackNone}</span>
+                {/if}
+              </span>
+
+              {#if !mapPackBusy}
+                <span class="map-pack-actions">
+                  <button
+                    type="button"
+                    class="quiet-link"
+                    aria-expanded={packMenuOpen}
+                    aria-haspopup="dialog"
+                    disabled={start.blocked === 'starting'}
+                    onclick={() => (packMenuOpen = !packMenuOpen)}
+                  >
+                    {mapPack ? t.mapPackReplace : t.mapPackAdd}
+                  </button>
+                  {#if mapPack?.chosen}
+                    <span class="fact-dot" aria-hidden="true"></span>
+                    <button
+                      type="button"
+                      class="quiet-link"
+                      disabled={start.blocked === 'starting'}
+                      onclick={() => { packMenuOpen = false; void flow.clearMapPack?.(); }}
+                    >
+                      {t.mapPackClear}
+                    </button>
+                  {/if}
+                </span>
+              {/if}
+
+              {#if packMenuOpen}
+                <div class="map-pack-popover" role="dialog" aria-label={t.mapPackPickTitle}>
+                  <button type="button" class="map-pack-option" onclick={() => pickMapPack(true)}>
+                    <strong>ZIP</strong>
+                    <span>{t.mapPackZipDesc}</span>
+                  </button>
+                  <button type="button" class="map-pack-option" onclick={() => pickMapPack(false)}>
+                    <strong>{t.mapPackFolder}</strong>
+                    <span>{t.mapPackFolderDesc}</span>
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         <h1 class="hero-title">{actionInfo.headline}</h1>
@@ -192,15 +290,86 @@
         </div>
       </section>
 
-      <!-- Right column: presets (carrying local price & duration once) + slow option + 2 switches -->
+      <!-- Right column: map output ways (if map) + presets (carrying local price & duration once) + switches -->
       <section class="split-right">
+        {#if ways.length > 0}
+          <div class="way-grid" role="radiogroup" aria-label={t.wayGroupLabel}>
+            {#each ways as item (item.way)}
+              {@const isPack = item.way === 'pack'}
+              {@const blocked = item.blocked !== null}
+              {@const selected = !blocked && activeWay === item.way}
+              {@const stayItems = mapStayItems(item.stays, locale)}
+              {@const shownStays = stayItems.slice(0, 4)}
+              {@const stayTail = mapStayTail(stayItems, locale, 4)}
+              {@const stayFull = stayItems.map((entry) => entry.text).join(' · ')}
+              {@const coversAll = isPack && !blocked && stayItems.length === 0}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-disabled={blocked}
+                disabled={blocked || start.blocked === 'starting'}
+                class={['way-card', { 'is-selected': selected, 'is-blocked': blocked }]}
+                onclick={() => { if (!blocked && activeWay !== item.way) void flow.setScope(pickWay(start.scope, item.way)); }}
+              >
+                <div class="way-head">
+                  <span class={['way-icon', { 'is-selected': selected }]} aria-hidden="true">
+                    {#if isPack}<Package size={16} strokeWidth={1.9} />{:else}<MapIcon size={16} strokeWidth={1.9} />{/if}
+                  </span>
+                  <div class="way-head-end">
+                    {#if coversAll}
+                      <span class="pill pill-sage">{t.wayCoversAll}</span>
+                    {/if}
+                    {#if !blocked}
+                      <span class="way-radio" aria-hidden="true"></span>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="way-identity">
+                  <strong class="way-title">{isPack ? t.wayPackTitle : t.wayCopyTitle}</strong>
+                  <span class="way-outcome">{isPack ? t.wayPackOutcome : t.wayCopyOutcome}</span>
+                </div>
+
+                <div class="way-lines">
+                  {fmt(t.wayTranslateLines, { n: num.format(item.lines) })}
+                </div>
+
+                {#if blocked}
+                  <div class="way-foot is-muted">{t.wayPackEmpty}</div>
+                {:else if stayItems.length > 0}
+                  <div class="way-stays" title={stayFull}>
+                    <span class="way-stays-head">{t.wayStaysLabel}</span>
+                    <span class="way-stays-list">
+                      {#each shownStays as entry, sIdx (entry.key)}
+                        {#if sIdx > 0}<span class="stay-sep" aria-hidden="true">·</span>{/if}
+                        <span class="stay-token">{entry.text}</span>
+                      {/each}
+                      {#if stayTail}
+                        <span class="stay-token stay-tail">{stayTail}</span>
+                      {/if}
+                    </span>
+                  </div>
+                {:else if isPack}
+                  <div class="way-foot is-ok">
+                    <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                    <span>{t.wayNoStays}</span>
+                  </div>
+                {:else}
+                  <div class="way-foot is-muted">{t.wayAllMap}</div>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
         {#if start.offers === null}
           <div class="plate plate-pad loading-offers" role="status">
             <LoaderCircle size={18} class="spin" aria-hidden="true" />
             <span>{t.detailLoadingOffers}</span>
           </div>
         {:else if start.offers.length > 0}
-          <div class="choice-stack" role="radiogroup" aria-label={t.startCtaFresh}>
+          <div class={['choice-stack', { 'is-recounting': start.blocked === 'counting' }]} role="radiogroup" aria-label={t.startCtaFresh}>
             {#each start.offers as item (item.preset)}
               {@const selected = start.chosen === item.preset}
               {@const activeItem = activeOfferCost(item, start.slow && selected)}
@@ -240,57 +409,57 @@
           </div>
         {/if}
 
-        <div class="plate-list">
-          {#if mapPictures > 0}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{t.switchPicturesLabel}</span>
-                <span class="switch-meta">
-                  {fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(mapPictures) })}
-                </span>
+        {#if showSwitchPlate}
+          <div class="plate-list">
+            {#if showPictureSwitch}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{picturesLabel}</span>
+                  <span class="switch-meta">{picturesMeta}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={picturesLabel}
+                  aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
+                  onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={t.switchPicturesLabel}
-                aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
-                onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
-            </div>
-          {/if}
+            {/if}
 
-          {#if offer?.slow}
-            {@const slowPrice = formatOfferPrice(offer.slow.cost, locale, t).primary}
-            {@const slowTime = formatOfferTime(offer.slow.minutes, locale, t)}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{t.slowToggle}</span>
-                <span class="switch-meta">{fmt(t.slowMeta, { price: slowPrice, time: slowTime })}</span>
+            {#if offer?.slow}
+              {@const slowPrice = formatOfferPrice(offer.slow.cost, locale, t).primary}
+              {@const slowTime = formatOfferTime(offer.slow.minutes, locale, t)}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{t.slowToggle}</span>
+                  <span class="switch-meta">{fmt(t.slowMeta, { price: slowPrice, time: slowTime })}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={t.slowToggle}
+                  aria-checked={start.slow} onclick={() => flow.setSlow(!start.slow)}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={t.slowToggle}
-                aria-checked={start.slow} onclick={() => flow.setSlow(!start.slow)}></button>
-            </div>
-          {/if}
+            {/if}
 
-          {#if start.apply !== null}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
-                <span class="switch-meta">{start.map ? t.switchApplyMapMeta : t.switchApplyMeta}</span>
+            {#if start.apply !== null && ways.length === 0}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{start.map ? t.switchApplyMapLabel : t.switchApply}</span>
+                  <span class="switch-meta">{start.map ? t.switchApplyMapMeta : t.switchApplyMeta}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={start.map ? t.switchApplyMapLabel : t.switchApply}
+                  aria-checked={start.map ? true : start.apply} disabled={Boolean(start.map)}
+                  onclick={() => flow.setApply(!start.apply)}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={start.map ? t.switchApplyMapLabel : t.switchApply}
-                aria-checked={start.map ? true : start.apply} disabled={Boolean(start.map)}
-                onclick={() => flow.setApply(!start.apply)}></button>
-            </div>
-          {/if}
+            {/if}
 
-          {#if start.share !== null}
-            <div class="switch-row">
-              <div class="switch-info">
-                <span class="switch-label">{t.switchShare}</span>
-                <span class="switch-meta">{t.switchShareMeta}</span>
+            {#if start.share !== null}
+              <div class="switch-row">
+                <div class="switch-info">
+                  <span class="switch-label">{t.switchShare}</span>
+                  <span class="switch-meta">{t.switchShareMeta}</span>
+                </div>
+                <button type="button" class="switch-btn" role="switch" aria-label={t.switchShare}
+                  aria-checked={start.share} onclick={() => flow.setShare(!start.share)}></button>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={t.switchShare}
-                aria-checked={start.share} onclick={() => flow.setShare(!start.share)}></button>
-            </div>
-          {/if}
-        </div>
+            {/if}
+          </div>
+        {/if}
       </section>
     </div>
   </main>
@@ -430,9 +599,97 @@
 {/if}
 
 <style>
+  .pack-head-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   .pack-anchor { display: flex; align-items: center; gap: 14px; min-width: 0; }
   .pack-anchor-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .map-pack-line {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    font-size: var(--fs-xs);
+    color: var(--fg-muted);
+    min-width: 0;
+  }
+  .map-pack-info {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .map-pack-info :global(svg) { flex: none; color: var(--fg-subtle); }
+  .map-pack-kind { color: var(--fg-muted); white-space: nowrap; }
+  .map-pack-name {
+    color: var(--fg-2);
+    font-weight: 560;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 24ch;
+  }
+  .map-pack-mismatch {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--radius-control);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .map-pack-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+  .quiet-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 0 4px;
+    border-radius: var(--radius-control);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    color: var(--fg-2);
+    text-decoration: underline;
+    text-decoration-color: var(--line-strong);
+    text-underline-offset: 3px;
+    transition: color 140ms ease, background-color 140ms ease;
+  }
+  .quiet-link:hover:not(:disabled) { color: var(--fg); background: var(--surface); }
+  .map-pack-popover {
+    position: absolute;
+    inset: calc(100% + 6px) auto auto 0;
+    z-index: 20;
+    width: 240px;
+    padding: 6px;
+    border-radius: var(--radius-pop);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transform-origin: top left;
+    animation: popIn 160ms var(--ease-ui) both;
+  }
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(0.96) translateY(-2px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
+  }
+  .map-pack-option {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 12px;
+    border-radius: var(--radius-control);
+    min-height: 44px;
+    transition: background-color 140ms ease;
+  }
+  .map-pack-option:hover { background: var(--surface-2); }
+  .map-pack-option strong { font-size: var(--fs-sm); color: var(--fg); }
+  .map-pack-option span { font-size: var(--fs-xs); color: var(--fg-muted); }
   .fact-stack { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .fact-stack li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-sm); color: var(--fg-2); font-variant-numeric: tabular-nums; }
   .kind-summary { color: var(--fg-muted); font-size: var(--fs-xs); gap: 6px 8px; }
@@ -452,4 +709,126 @@
   .scope-row:hover { background: var(--surface-2); }
   .scope-name { font-size: var(--fs-sm); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .scope-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  /* Map output way cards — distinct outcome picker above presets, ready for 2 or 3 ways */
+  .way-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+  }
+  .way-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 15px;
+    border-radius: var(--radius-stage);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    text-align: start;
+    transition: background-color 160ms ease, border-color 160ms ease, transform 160ms var(--ease-ui);
+  }
+  .way-card:hover:not(:disabled) {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+  }
+  .way-card:active:not(:disabled) { transform: scale(0.985); }
+  .way-card.is-selected {
+    background: var(--sage-soft);
+    border-color: var(--sage);
+  }
+  .way-card.is-selected :global(.pill-sage) {
+    background: var(--surface);
+    border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  }
+  .way-card.is-blocked {
+    border-style: dashed;
+    border-color: var(--line);
+    background: var(--bg-deep);
+    cursor: not-allowed;
+  }
+  .way-card.is-blocked .way-icon { opacity: 0.65; }
+  .way-card.is-blocked .way-title { color: var(--fg-2); }
+  .way-card.is-blocked .way-outcome { color: var(--fg-muted); }
+  .way-card.is-blocked .way-foot { color: var(--fg-2); }
+  .way-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .way-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-control);
+    display: grid;
+    place-items: center;
+    background: var(--surface-2);
+    color: var(--fg-2);
+    flex: none;
+  }
+  .way-icon.is-selected {
+    background: var(--sage);
+    color: var(--on-sage);
+  }
+  .way-head-end { display: inline-flex; align-items: center; gap: 8px; }
+  .way-radio {
+    width: 18px;
+    height: 18px;
+    border-radius: var(--radius-full);
+    border: 2px solid var(--line-strong);
+    display: grid;
+    place-items: center;
+    flex: none;
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+  .way-card.is-selected .way-radio { border-color: var(--sage); background: var(--sage); }
+  .way-card.is-selected .way-radio::after {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: var(--radius-full);
+    background: var(--on-sage);
+  }
+  .way-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .way-title { font-size: var(--fs-md); font-weight: 700; color: var(--fg); line-height: 1.25; }
+  .way-outcome { font-size: var(--fs-xs); color: var(--fg-2); line-height: 1.35; }
+  .way-lines {
+    font-size: var(--fs-base);
+    font-weight: 700;
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  .way-card.is-blocked .way-lines { color: var(--fg-muted); font-weight: 600; }
+  .way-stays {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: auto;
+    padding: 7px 9px;
+    border-radius: var(--radius-control);
+    background: var(--bg-deep);
+    border: 1px solid var(--line-soft);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .way-card.is-selected .way-stays {
+    background: color-mix(in srgb, var(--bg-deep) 82%, var(--surface));
+    border-color: color-mix(in srgb, var(--sage) 28%, var(--line));
+  }
+  .way-stays-head { font-weight: 650; color: var(--warn); line-height: 1.25; }
+  .way-stays-list { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 5px; row-gap: 2px; color: var(--fg-2); line-height: 1.35; }
+  .stay-token { white-space: nowrap; }
+  .stay-sep { color: var(--fg-faint); }
+  .stay-tail { color: var(--fg-muted); }
+  .way-foot {
+    margin-top: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+  }
+  .way-foot.is-ok { color: var(--ok); font-weight: 600; }
+  .way-foot.is-muted { color: var(--fg-muted); }
+  .choice-stack.is-recounting { opacity: 0.65; transition: opacity 150ms ease; }
+  @media (prefers-reduced-motion: reduce) {
+    .way-card:active:not(:disabled) { transform: none; }
+    .map-pack-popover { animation: none; }
+  }
 </style>

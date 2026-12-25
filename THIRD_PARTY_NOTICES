@@ -48,6 +48,15 @@ that repository's mirror of the game assets. The vanilla glossary is derived
 from them. Minecraft and its translations are © Mojang AB / Microsoft.
 
 ================================================================================
+Galmuri (https://github.com/quiple/galmuri)
+--------------------------------------------------------------------------------
+Used in app/src/assets/fonts/Galmuri9.woff2: a subset of Galmuri9 2.40.3 with
+Latin, Hangul, Kana, punctuation and symbols, for signs and books as the game
+shows them. Under the SIL Open Font License 1.1, which follows the fonts below.
+
+Copyright (c) 2019-2025 Lee Minseo (quiple@quiple.dev)
+
+================================================================================
 Fonts for the lettering in pictures
 --------------------------------------------------------------------------------
 moru does not contain these. crates/moru-runtime/src/lettering fetches each of

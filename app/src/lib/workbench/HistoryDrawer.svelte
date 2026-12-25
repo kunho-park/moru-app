@@ -90,6 +90,10 @@
                 </div>
                 <div class="fact-line">
                   <span>{formatRelativeTime(job.changedAt, now, t)}</span>
+                  {#if job.pack.map && job.way}
+                    <span class="fact-dot" aria-hidden="true"></span>
+                    <span>{job.way === 'pack' ? t.wayPackTitle : t.wayCopyTitle}</span>
+                  {/if}
                   {#if job.applied}
                     <span class="fact-dot" aria-hidden="true"></span>
                     <span class="ok-text">{t.stateApplied}</span>

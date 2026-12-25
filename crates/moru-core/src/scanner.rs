@@ -34,7 +34,8 @@ pub(crate) use crate::progress::{Inventory, Observer};
 use crate::scene::Scene;
 use crate::structured::RowRule;
 use crate::text;
-use crate::world::{self, MapInfo};
+use crate::textures::{self, Texture};
+use crate::world::{self, MapInfo, MapSource};
 use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
 
@@ -236,7 +237,7 @@ pub struct LanguageFilePair {
     target_index: Option<usize>,
 }
 
-/// A mod jar with files a handler claimed.
+/// A mod jar with files a handler claimed, or pictures with words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModJar {
     /// The archive's path, as in [`TranslationFile::input_path`].
@@ -279,6 +280,9 @@ pub struct ScanResult {
     /// Mod jars whose classes hold display text no language file reaches,
     /// in scan order. Empty unless the scanner looked at classes.
     pub hardcoded: Vec<HardcodedMod>,
+    /// Pictures the game shows that may have words in them. Empty unless the
+    /// scanner looked for them.
+    pub textures: Vec<Texture>,
     /// What was scanned, when it is a map and not a modpack.
     pub map: Option<MapInfo>,
     /// What a map knows of where its rows show; empty for a modpack.
@@ -650,6 +654,58 @@ fn locale_at(bytes: &[u8], at: usize) -> bool {
     })
 }
 
+/// What to look at in the loose file `rel`, one of the pack's own files or
+/// of an enabled resource pack.
+fn shown(rel: &str, own: bool) -> Option<Source> {
+    let rel = rel.to_owned();
+    if textures::may_be_read(&rel, own) {
+        Some(Source::Texture { rel, own })
+    } else {
+        is_font(&rel).then_some(Source::Font { rel })
+    }
+}
+
+fn is_font(path: &str) -> bool {
+    let below = path.rfind("assets/").map(|at| &path[at..]);
+    below.is_some_and(|asset| asset.split('/').nth(2) == Some("font")) && path.ends_with(".json")
+}
+
+/// The pictures in `zip` that may have words in them. One that moves or is
+/// stretched by a file beside it stays out: the game looks for that file in
+/// the pack the picture is from.
+fn pictures_in<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    observer: &impl Observer,
+) -> Result<Vec<Texture>, ControlledScanError> {
+    let mut candidates = Vec::new();
+    let mut without = HashSet::new();
+    let mut bytes = Vec::new();
+    for index in 0..zip.member_count() {
+        let Some(name) = zip.member_name(index).map(|name| name.into_owned()) else {
+            continue;
+        };
+        if textures::may_be_read(&name, false) {
+            candidates.push((index, name));
+        } else if let Some(picture) = name.strip_suffix(".mcmeta") {
+            without.insert(picture.to_owned());
+        } else if is_font(&name) && zip.read_index_into(index, &mut bytes, 1 << 20).is_ok() {
+            without.extend(textures::glyphs(&bytes));
+        }
+    }
+    let mut found = Vec::new();
+    for (index, name) in candidates {
+        observer.check()?;
+        if !without.contains(&name)
+            && zip
+                .read_index_into(index, &mut bytes, textures::MAX_BYTES)
+                .is_ok()
+        {
+            found.extend(textures::look(&name, &bytes, false));
+        }
+    }
+    Ok(found)
+}
+
 /// Queue the loose files a handler claims.
 fn push_loose(
     sources: &mut Vec<Source>,
@@ -812,7 +868,16 @@ enum Source {
     Archive {
         rel: String,
         kind: ArchiveKind,
+        /// Whether the game shows its pictures.
+        shown: bool,
     },
+    Texture {
+        rel: String,
+        /// Whether the pack's maker put it there.
+        own: bool,
+    },
+    /// A font definition: the pictures it names are letters, not words.
+    Font { rel: String },
 }
 
 /// What reading one source produced.
@@ -826,6 +891,8 @@ struct Outcome {
     cached: bool,
     members_read: usize,
     hardcoded: Option<HardcodedMod>,
+    textures: Vec<Texture>,
+    glyphs: Vec<String>,
 }
 
 pub(crate) fn entries_for(
@@ -856,6 +923,8 @@ pub struct Scanner {
     target_locale: String,
     mod_blacklist: BTreeSet<String>,
     hardcoded: bool,
+    map_pack: Option<PathBuf>,
+    pictures: bool,
 }
 
 impl Scanner {
@@ -869,7 +938,16 @@ impl Scanner {
                 .map(|entry| normalize_mod_id(entry))
                 .collect(),
             hardcoded: false,
+            map_pack: None,
+            pictures: false,
         }
+    }
+
+    /// Read a map with the resource pack at `pack`, a zip or a folder, instead
+    /// of the one it has.
+    pub fn with_map_pack(mut self, pack: Option<&Path>) -> Self {
+        self.map_pack = pack.map(Path::to_owned);
+        self
     }
 
     /// Also read mod jars' classes for display text no language file
@@ -877,6 +955,14 @@ impl Scanner {
     /// archive's cache record, so an unchanged jar is read once.
     pub fn with_hardcoded_text(mut self, on: bool) -> Self {
         self.hardcoded = on;
+        self
+    }
+
+    /// Also look for pictures that may have words in them
+    /// ([`ScanResult::textures`]). Those of an archive are kept with its
+    /// cache record.
+    pub fn with_pictures(mut self, on: bool) -> Self {
+        self.pictures = on;
         self
     }
 
@@ -992,7 +1078,7 @@ impl Scanner {
 
         let mark = Instant::now();
         let enabled_packs = overrides::enabled_packs(modpack, overlay, observer)?;
-        let sources = Self::sources(modpack, &enabled_packs, observer)?;
+        let sources = self.sources(modpack, &enabled_packs, observer)?;
         timings.walk = mark.elapsed();
 
         let mark = Instant::now();
@@ -1011,11 +1097,13 @@ impl Scanner {
         timings.read = mark.elapsed();
 
         let mut keep = HashSet::new();
+        let mut glyphs = HashSet::new();
         for (source, read) in sources.iter().zip(reads) {
             observer.check()?;
             match source {
                 Source::Loose { .. } => timings.loose_files += read.files.len(),
                 Source::Archive { .. } => timings.archives += 1,
+                Source::Texture { .. } | Source::Font { .. } => {}
             }
             timings.archives_cached += usize::from(read.cached);
             timings.members_read += read.members_read;
@@ -1023,8 +1111,11 @@ impl Scanner {
             result.mods.extend(read.jar);
             result.excluded_mods.extend(read.excluded);
             result.hardcoded.extend(read.hardcoded);
+            result.textures.extend(read.textures);
+            glyphs.extend(read.glyphs);
             keep.extend(read.cache_key);
         }
+        result.textures = overrides::on_top(result.textures, &glyphs, &enabled_packs);
 
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
@@ -1071,6 +1162,7 @@ impl Scanner {
             total_target_files: 0,
             total_paired: 0,
             hardcoded: Vec::new(),
+            textures: Vec::new(),
             map: None,
             scenes: Vec::new(),
             language_resolution: HashMap::new(),
@@ -1084,7 +1176,11 @@ impl Scanner {
         observer: &O,
     ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
         let started = Instant::now();
-        let scan = world::scan(root, observer)?;
+        let source = MapSource {
+            save: root,
+            pack: self.map_pack.as_deref(),
+        };
+        let scan = world::scan(source, observer)?;
         let mut timings = ScanTimings {
             read: started.elapsed(),
             loose_files: scan.documents,
@@ -1128,11 +1224,26 @@ impl Scanner {
                 .translation_files
                 .push(file(path, Handler::Language, xxh3_64(&bytes), read));
         }
-        result.map = Some(scan.info);
         result.scenes = scan.scenes;
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
         self.build_file_pairs(&mut result, &overrides::EnabledPacks::new(), observer)?;
+        let mut info = scan.info;
+        let chosen = info.pack.as_ref().is_some_and(|pack| pack.chosen);
+        for pair in result.all_translation_pairs() {
+            let path = pair.source_path.as_str();
+            let own = result.paired_target(pair);
+            for (key, text) in result.source_file(pair).entries.iter().flatten() {
+                let own = own.and_then(|own| own.get(key)).map(String::as_str);
+                if world::needs_copy(path, text, own, chosen) {
+                    let list = world::list_of(path).to_owned();
+                    *info.map_rows.entry(list).or_default() += 1;
+                } else {
+                    info.pack_rows += 1;
+                }
+            }
+        }
+        result.map = Some(info);
         timings.pairing = mark.elapsed();
         timings.total = started.elapsed();
         Ok((result, timings))
@@ -1142,6 +1253,7 @@ impl Scanner {
     /// Patchouli, loose packs, zipped resource packs, the resources
     /// overlay, then mod jars.
     fn sources(
+        &self,
         root: &Path,
         enabled_packs: &overrides::EnabledPacks,
         observer: &impl Observer,
@@ -1149,14 +1261,27 @@ impl Scanner {
         let below = |rel: &str, pattern| walk::files_below_with(root, rel, pattern, observer);
         let immediate = |rel: &str, pattern| walk::files_in_with(root, rel, pattern, observer);
         let mut sources = Vec::new();
-        let config = below("config", NamePattern::AnyDotted)?
-            .into_iter()
-            .filter(|path| {
-                let lowered = path.to_lowercase();
-                !(lowered.contains("ftbquests")
-                    || lowered.contains("the_vault/quest")
-                    || lowered.contains("the_vault\\quest"))
-            });
+        let mut pictures = Vec::new();
+        let mut look = |files: &[String], own: bool| {
+            if self.pictures {
+                let with_more: HashSet<&str> = files
+                    .iter()
+                    .filter_map(|rel| rel.strip_suffix(".mcmeta"))
+                    .collect();
+                let alone = files.iter().filter(|rel| !with_more.contains(rel.as_str()));
+                pictures.extend(alone.filter_map(|rel| shown(rel, own)));
+            }
+        };
+        let loader_pack = |rel: &str| overrides::always_mounted(rel);
+        let mounted = |pack: &str| enabled_packs.contains_key(pack) || loader_pack(pack);
+        let config = below("config", NamePattern::AnyDotted)?;
+        look(&config, true);
+        let config = config.into_iter().filter(|path| {
+            let lowered = path.to_lowercase();
+            !(lowered.contains("ftbquests")
+                || lowered.contains("the_vault/quest")
+                || lowered.contains("the_vault\\quest"))
+        });
         push_loose(&mut sources, config, "config", "Configuration", observer)?;
         let vault = below("config/the_vault/quest", NamePattern::EndsWith(".json"))?;
         push_loose(
@@ -1178,6 +1303,7 @@ impl Scanner {
             }
         }
         let kubejs = below("kubejs", NamePattern::AnyDotted)?;
+        look(&kubejs, true);
         push_loose(&mut sources, kubejs, "kubejs", "KubeJS", observer)?;
         let books = below("patchouli_books", NamePattern::AnyDotted)?;
         push_loose(
@@ -1198,6 +1324,17 @@ impl Scanner {
         }
         for (rel_root, file_type) in PACK_ROOTS {
             let files = below(rel_root, NamePattern::AnyDotted)?;
+            if self.pictures && file_type == "resourcepacks" {
+                let shown: Vec<String> = files
+                    .iter()
+                    .filter(|rel| {
+                        let below = rel[rel_root.len() + 1..].find('/');
+                        below.is_some_and(|at| mounted(&rel[..rel_root.len() + 1 + at]))
+                    })
+                    .cloned()
+                    .collect();
+                look(&shown, false);
+            }
             push_loose(
                 &mut sources,
                 files,
@@ -1215,9 +1352,11 @@ impl Scanner {
         ]) {
             for rel in immediate(rel_root, NamePattern::EndsWith(".zip"))? {
                 observer.check()?;
+                let pack = file_type == "resourcepacks";
                 sources.push(Source::Archive {
+                    shown: pack && mounted(&rel),
                     rel,
-                    kind: if file_type == "resourcepacks" {
+                    kind: if pack {
                         ArchiveKind::ResourcePack
                     } else {
                         ArchiveKind::DataPack
@@ -1233,9 +1372,11 @@ impl Scanner {
                 .rsplit_once('/')
                 .is_some_and(|(parent, _)| overrides::is_pack_root(parent));
             if folder && !already_scanned {
+                let files = below(pack, NamePattern::AnyDotted)?;
+                look(&files, false);
                 push_loose(
                     &mut sources,
-                    below(pack, NamePattern::AnyDotted)?,
+                    files,
                     "resourcepacks",
                     "Resource/Data Packs",
                     observer,
@@ -1244,10 +1385,12 @@ impl Scanner {
                 sources.push(Source::Archive {
                     rel: pack.clone(),
                     kind: ArchiveKind::ResourcePack,
+                    shown: true,
                 });
             }
         }
         let overlay = below("resources", NamePattern::AnyDotted)?;
+        look(&overlay, true);
         push_loose(
             &mut sources,
             overlay,
@@ -1260,8 +1403,10 @@ impl Scanner {
             sources.push(Source::Archive {
                 rel,
                 kind: ArchiveKind::ModJar,
+                shown: true,
             });
         }
+        sources.extend(pictures);
         Ok(sources)
     }
 
@@ -1306,11 +1451,28 @@ impl Scanner {
                     ..Outcome::default()
                 })
             }
+            Source::Texture { rel, .. } | Source::Font { rel } => {
+                let read = match overlay.and_then(|overlay| overlay.read(rel)) {
+                    Some(read) => read,
+                    None => archive::confined_path(root, &root.join(rel)).and_then(std::fs::read),
+                };
+                let bytes = read.unwrap_or_default();
+                let mut read = Outcome::default();
+                match source {
+                    Source::Texture { own, .. } => {
+                        read.textures.extend(textures::look(rel, &bytes, *own));
+                    }
+                    _ => read.glyphs = textures::glyphs(&bytes),
+                }
+                Ok(read)
+            }
             // A pack the app added (its own resource pack) was not there before.
             Source::Archive { rel, .. } if overlay.is_some_and(|overlay| overlay.absent(rel)) => {
                 Ok(Outcome::default())
             }
-            Source::Archive { rel, kind } => self.read_archive(root, rel, *kind, cache, observer),
+            Source::Archive { rel, kind, shown } => {
+                self.read_archive(root, rel, *kind, *shown, cache, observer)
+            }
         }
     }
 
@@ -1359,6 +1521,7 @@ impl Scanner {
         root: &Path,
         rel: &str,
         kind: ArchiveKind,
+        shown: bool,
         cache: &ScanCache,
         observer: &O,
     ) -> Result<Outcome, ControlledScanError> {
@@ -1409,24 +1572,32 @@ impl Scanner {
         let wants_classes = |record: &ArchiveRecord| {
             self.hardcoded && kind == ArchiveKind::ModJar && blacklisted(record).is_none()
         };
+        let lacks_verdict = |record: &ArchiveRecord| {
+            let verdict = record.hardcoded.as_ref();
+            wants_classes(record)
+                && verdict.is_none_or(|verdict| verdict.locale != self.source_locale)
+        };
+        let lacks_pictures = |record: &ArchiveRecord| {
+            self.pictures && shown && record.textures.is_none() && blacklisted(record).is_none()
+        };
         let mut record = match cached {
             // A record from a scan that did not read classes, or read them
-            // for another source language, gains a verdict now.
-            Some(mut record)
-                if wants_classes(&record)
-                    && record
-                        .hardcoded
-                        .as_ref()
-                        .is_none_or(|verdict| verdict.locale != self.source_locale) =>
-            {
+            // for another source language, gains a verdict now; one from a
+            // scan that did not look at pictures gains those.
+            Some(mut record) if lacks_verdict(&record) || lacks_pictures(&record) => {
                 read.cached = true;
                 let opened = match checked {
                     Some((_, file)) => Archive::new(std::io::BufReader::new(file)),
                     None => Archive::open(&path),
                 };
                 if let Ok(mut zip) = opened {
-                    record.hardcoded =
-                        Some(self.hardcoded_verdict(&mut zip, &record, &jar_name, observer)?);
+                    if lacks_verdict(&record) {
+                        record.hardcoded =
+                            Some(self.hardcoded_verdict(&mut zip, &record, &jar_name, observer)?);
+                    }
+                    if lacks_pictures(&record) {
+                        record.textures = Some(pictures_in(&mut zip, observer)?);
+                    }
                     observer.check()?;
                     cache.put_with(&record, fingerprint, observer)?;
                 }
@@ -1452,6 +1623,7 @@ impl Scanner {
                     namespaces: Vec::new(),
                     members: None,
                     hardcoded: None,
+                    textures: None,
                 };
                 if kind == ArchiveKind::ModJar {
                     let mut names = Vec::new();
@@ -1523,6 +1695,9 @@ impl Scanner {
                         record.hardcoded =
                             Some(self.hardcoded_verdict(&mut zip, &record, &jar_name, observer)?);
                     }
+                    if lacks_pictures(&record) {
+                        record.textures = Some(pictures_in(&mut zip, observer)?);
+                    }
                 }
                 observer.check()?;
                 cache.put_with(&record, fingerprint, observer)?;
@@ -1536,6 +1711,15 @@ impl Scanner {
         if let Some(mod_id) = blacklisted(&record) {
             read.excluded = Some(ExcludedMod { mod_id, jar_name });
             return Ok(read);
+        }
+        if self.pictures && shown {
+            let textures = record.textures.take().into_iter().flatten();
+            read.textures = textures
+                .map(|texture| Texture {
+                    path: archive::member_path(rel, &texture.path),
+                    ..texture
+                })
+                .collect();
         }
         if let Some(verdict) = record.hardcoded.take().filter(|verdict| {
             self.hardcoded
@@ -1551,7 +1735,8 @@ impl Scanner {
                 count: verdict.count,
             });
         }
-        if kind == ArchiveKind::ModJar && record.members.as_ref().is_some_and(|m| !m.is_empty()) {
+        let has_files = record.members.as_ref().is_some_and(|m| !m.is_empty());
+        if kind == ArchiveKind::ModJar && (has_files || !read.textures.is_empty()) {
             read.jar = Some(ModJar {
                 path: rel.to_owned(),
                 ids: record.ids().to_vec(),
@@ -1679,7 +1864,8 @@ impl Scanner {
             .translation_files
             .iter()
             .filter(|file| {
-                file.handler == Handler::Guide && overrides::mounted(file, enabled_packs).is_some()
+                file.handler == Handler::Guide
+                    && overrides::mounted(&file.input_path, enabled_packs).is_some()
             })
             .filter_map(|file| crate::structured::guide::locale_slot(&file.input_path))
             .filter(|(_, locale)| *locale == self.target_locale)
@@ -1733,7 +1919,8 @@ impl Scanner {
                 } else if code == self.target_locale {
                     file.lang_type = LangType::Target;
                     if file.handler != Handler::Language
-                        && let Some((layer, asset)) = overrides::mounted(file, enabled_packs)
+                        && let Some((layer, asset)) =
+                            overrides::mounted(&file.input_path, enabled_packs)
                     {
                         let top = translated_assets
                             .entry(base_path(asset))
@@ -1794,7 +1981,7 @@ impl Scanner {
             let file = &result.translation_files[index];
             let (namespace, mod_id) = extract_namespace(file);
             let over = (file.handler != Handler::Language && !translated_assets.is_empty())
-                .then(|| overrides::mounted(file, enabled_packs))
+                .then(|| overrides::mounted(&file.input_path, enabled_packs))
                 .flatten()
                 .and_then(|(layer, asset)| {
                     let &(top, target) = translated_assets.get(&base_path(asset))?;

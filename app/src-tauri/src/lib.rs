@@ -13,7 +13,6 @@ mod logs;
 mod maps;
 mod models;
 mod opening;
-mod picture_models;
 mod pictures;
 mod play;
 mod preferences;
@@ -36,6 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use moru_core::world::MapSource;
 use moru_llm::Effort;
 use moru_translate::{
     JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Preset, Quality, ReviewDepth, Scope,
@@ -60,13 +60,15 @@ pub use jobs::{
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use maps::{MapCopy, MapPicture, SharedMap};
+pub use maps::{MapCopy, MapPack, SharedMap};
 pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
 };
+pub use moru_core::world::look::RowLook;
+pub use moru_runtime::looks::Draft;
 pub use opening::{DropEvent, FromZip};
-pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
+pub use pictures::Picture;
 pub use play::Play;
 use preferences::Preferences;
 pub use storage::Storage;
@@ -109,6 +111,10 @@ pub enum FolderPurpose {
     Export,
     /// Where the translated copy of a map goes.
     MapCopy,
+    /// Where the resource pack of its lines goes.
+    MapPack,
+    /// The resource pack a map is played with.
+    ResourcePack,
     LauncherRoot(LauncherId),
 }
 
@@ -295,6 +301,10 @@ pub struct Settings {
     pub target: String,
     /// Tell a person who looks elsewhere that a job is done or needs them.
     pub notify: bool,
+    /// What the window shows once and has shown: `intro`, `first_setup`,
+    /// `older_jobs`. Its own storage has these too, but no other window can
+    /// read that.
+    pub seen: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -329,6 +339,7 @@ impl Default for Settings {
             theme: None,
             target: String::new(),
             notify: true,
+            seen: BTreeSet::new(),
         }
     }
 }
@@ -336,9 +347,20 @@ impl Default for Settings {
 #[derive(Clone)]
 struct Selection {
     path: PathBuf,
+    /// The resource pack the person chose for the map.
+    map_pack: Option<PathBuf>,
     is_example: bool,
     grant: locations::DirectoryGrant,
     metadata: InstanceMetadata,
+}
+
+impl Selection {
+    fn source(&self) -> MapSource<'_> {
+        MapSource {
+            save: &self.path,
+            pack: self.map_pack.as_deref(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -434,7 +456,8 @@ struct Inner {
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
     map_patch: maps::KeptPatch,
-    gallery: maps::KeptGallery,
+    gallery: pictures::Kept,
+    looks: maps::KeptLooks,
     keeper: jobs::Keeper,
     finishing: jobs::Finishing,
     logs: logs::Logs,
@@ -444,7 +467,6 @@ struct Inner {
     unpacking: Mutex<()>,
     drops: opening::Drops,
     launcher_gate: Mutex<launchers::MetadataCache>,
-    pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
     operations: Mutex<Operations>,
@@ -532,13 +554,13 @@ impl Workbench {
             scanned: Mutex::new(None),
             map_patch: Mutex::default(),
             gallery: Mutex::default(),
+            looks: Mutex::default(),
             keeper: Default::default(),
             finishing: Default::default(),
             starting: Mutex::new(()),
             unpacking: Mutex::new(()),
             drops: Default::default(),
             launcher_gate: Mutex::new(Default::default()),
-            pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
@@ -805,11 +827,11 @@ impl Workbench {
         };
         *lock(&self.0.selected) = Some(Selection {
             path,
+            map_pack: None,
             is_example,
             grant,
             metadata,
         });
-        *lock(&self.0.pictures) = Default::default();
         *lock(&self.0.scanned) = None;
         Ok(visible)
     }
@@ -1264,6 +1286,18 @@ impl Workbench {
                 "Choose where to save the translated map",
                 "翻訳したマップの保存先を選択",
                 "选择译后地图的保存位置",
+            ],
+            FolderPurpose::MapPack => [
+                "리소스팩을 저장할 폴더 선택",
+                "Choose where to save the resource pack",
+                "リソースパックの保存先を選択",
+                "选择资源包的保存位置",
+            ],
+            FolderPurpose::ResourcePack => [
+                "맵의 리소스팩 폴더 선택",
+                "Choose the folder of the map's resource pack",
+                "マップのリソースパックのフォルダーを選択",
+                "选择地图资源包的文件夹",
             ],
             FolderPurpose::LauncherRoot(_) => [
                 "런처의 인스턴스 폴더 선택",

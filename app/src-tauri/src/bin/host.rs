@@ -7,11 +7,10 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
+use moru_desktop::{Draft, LauncherId};
 use moru_desktop::{Environment, FolderPurpose, Shell, Workbench, loopback_origin};
 use moru_desktop::{FinishStep, Order, SeenPrice};
-use moru_desktop::{PictureMode, PictureRegion};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
 use moru_translate::Scope;
@@ -38,7 +37,13 @@ impl Shell for FixtureShell {
     fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         let path = match purpose {
             FolderPurpose::Modpack | FolderPurpose::Map => &self.fixture,
-            FolderPurpose::Export | FolderPurpose::MapCopy => &self.exports,
+            FolderPurpose::Export | FolderPurpose::MapCopy | FolderPurpose::MapPack => {
+                &self.exports
+            }
+            FolderPurpose::ResourcePack => {
+                let pack = self.fixture.join("resource-pack");
+                return Ok(pack.is_dir().then_some(pack));
+            }
             FolderPurpose::LauncherRoot(id) => {
                 let root = self.fixture.join("launchers/custom").join(id.as_str());
                 return Ok(root.is_dir().then_some(root));
@@ -209,31 +214,16 @@ enum Command {
         source: String,
         target: String,
     },
-    PictureList {},
-    PictureOpen {
-        path: String,
-    },
-    PictureAnalyze {
-        id: Uuid,
-        model: String,
-        source: String,
-        target: String,
-    },
-    PicturePreview {
-        id: Uuid,
-        regions: Vec<PictureRegion>,
-        mode: PictureMode,
-        model: String,
-        target: String,
-        overlay: Option<String>,
-    },
-    PictureSave {
-        id: Uuid,
-        token: Uuid,
-    },
     ChooseMap {
         zip: bool,
     },
+    ChooseMapPack {
+        zip: bool,
+    },
+    ChooseDroppedMapPack {
+        token: Uuid,
+    },
+    ClearMapPack {},
     OpenDropped {
         token: Uuid,
     },
@@ -241,9 +231,18 @@ enum Command {
         id: String,
         zip: bool,
     },
-    MapPicture {
+    ExportMapPack {
+        id: String,
+    },
+    Picture {
         id: String,
         picture: String,
+    },
+    MapLook {
+        id: String,
+        file: String,
+        key: String,
+        texts: Vec<Draft>,
     },
     PatchSettings {
         patch: serde_json::Map<String, serde_json::Value>,
@@ -638,31 +637,22 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                     .await,
             )
         }
-        PictureList {} => reply.finish(backend.picture_list().await),
-        PictureOpen { path } => reply.finish(backend.picture_open(path).await),
-        PictureAnalyze {
-            id,
-            model,
-            source,
-            target,
-        } => reply.finish(backend.picture_analyze(id, model, source, target).await),
-        PicturePreview {
-            id,
-            regions,
-            mode,
-            model,
-            target,
-            overlay,
-        } => reply.finish(
-            backend
-                .picture_preview(id, regions, mode, model, target, overlay)
-                .await,
-        ),
-        PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
+        ChooseMapPack { zip } => reply.finish(backend.choose_map_pack(zip).await),
+        ChooseDroppedMapPack { token } => {
+            reply.finish(backend.choose_dropped_map_pack(token).await)
+        }
+        ClearMapPack {} => reply.finish(backend.clear_map_pack().await),
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
-        MapPicture { id, picture } => reply.finish(backend.map_picture(id, picture).await),
+        ExportMapPack { id } => reply.finish(backend.export_map_pack(id).await),
+        Picture { id, picture } => reply.finish(backend.picture(id, picture).await),
+        MapLook {
+            id,
+            file,
+            key,
+            texts,
+        } => reply.finish(backend.map_look(id, file, key, texts).await),
         PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)

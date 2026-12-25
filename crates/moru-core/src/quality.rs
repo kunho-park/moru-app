@@ -8,6 +8,7 @@ mod korean;
 mod left_out;
 mod letters;
 mod names;
+mod order;
 mod spacing;
 #[cfg(test)]
 mod tests;
@@ -112,6 +113,12 @@ pub fn flaws(pair: &LangPair, source: &str, translated: &str, terms: &[TermRule]
         });
     }
     if pair.target == "ko_kr" {
+        if let Some(turned) = order::turned_round(source, translated) {
+            flaws.push(Flaw {
+                kind: FlawKind::Value,
+                about: format!("{turned} (the values stand the wrong way round)"),
+            });
+        }
         for (range, _) in korean::particles(translated) {
             let word = translated[..range.end].rsplit(char::is_whitespace).next();
             flaws.push(Flaw {

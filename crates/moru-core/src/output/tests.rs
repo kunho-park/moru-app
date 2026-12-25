@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use serde_json::Value;
+
 use super::*;
 use crate::archive::{Archive, NewMember};
 
@@ -119,9 +121,11 @@ fn pack_formats_follow_the_release_table() {
         ("26.1", 84),
         ("26.1.2", 84),
         ("26.2", 88),
+        ("26.3", 97),
+        ("26.4", 104),
         ("Minecraft 1.11.2 Forge", 3),
         ("v1.20.1", 15),
-        ("27.1", 88),
+        ("27.1", 104),
         ("1.5.2", 15),
         ("not-a-version", 15),
         ("", 15),
@@ -762,6 +766,62 @@ fn export_with_source_text_writes_a_lock() {
         override_lock.source_hash(),
         lock::hash(override_text.as_bytes())
     );
+}
+
+/// The words of a picture are in the picture: nothing makes a file of their
+/// rows, and the lock has them with the rest.
+#[test]
+fn pictures_go_where_the_game_looks_for_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let screen = "mods/m.jar!/assets/m/textures/gui/en_us/title.png";
+    let button = "config/fancymenu/assets/exit_en_us.png";
+    let own = "kubejs/assets/m/textures/gui/logo.png";
+    jar(
+        tmp.path(),
+        "m.jar",
+        &[("assets/m/textures/gui/en_us/title.png", "old")],
+    );
+    write(&tmp.path().join("modpack").join(button), "old");
+    write(&tmp.path().join("modpack").join(own), "old");
+    let mut config = config(tmp.path());
+    let new = |path: &str| (path.to_owned(), format!("new {path}").into_bytes());
+    config.pictures = vec![new(screen), new(button), new(own)];
+    let files = [
+        locked_file(
+            screen,
+            &[("1f.0_text", "설정")],
+            &[("1f.0_text", "OPTIONS")],
+            "",
+        ),
+        locked_file(
+            button,
+            &[("2e.0_text", "나가기")],
+            &[("2e.0_text", "EXIT")],
+            "",
+        ),
+    ];
+    let result = generate(&config, &files).unwrap();
+    assert!(result.left_out.is_empty() && result.refused.is_empty());
+    let written = [
+        (
+            screen,
+            config.resourcepack_dir(),
+            "assets/m/textures/gui/en_us/title.png",
+        ),
+        (button, config.overrides_dir(), button),
+        (own, config.overrides_dir(), own),
+    ];
+    for (path, tree, relative) in written {
+        let found = fs::read_to_string(Path::new(&tree).join(relative)).unwrap();
+        assert_eq!(found, format!("new {path}"));
+    }
+    assert_eq!(
+        (result.resourcepack_files.len(), result.override_files.len()),
+        (1, 2)
+    );
+    let lock = result.lock.unwrap();
+    let locked = &lock.files()["overrides/config/fancymenu/assets/exit_en_us.png"];
+    assert_eq!(locked.entries()["2e.0_text"].translation(), "나가기");
 }
 
 #[test]

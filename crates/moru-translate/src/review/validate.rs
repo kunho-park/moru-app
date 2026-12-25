@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 use moru_core::glossary::{TermOrigin, TermRule, store::RunGlossary, vanilla};
 use moru_core::lines;
-use moru_core::placeholder::{self, Kind, ProtectedText};
+use moru_core::placeholder;
 use moru_core::validator::{self, Severity, Validator};
 
 use super::storage::{BaseFiles, State};
@@ -116,7 +116,7 @@ pub(crate) fn check(validator: &Validator, row: Row<'_>, after: &str) -> Vec<Rev
         return refusals().collect();
     };
     let (source, said) = (source.into_owned(), said.into_owned());
-    let same = preserves_literals(&placeholder::protect(&source), &placeholder::protect(&said));
+    let same = placeholder::has_same_codes(&source, &said, !row.lines.is_empty());
     let report = validator.validate(
         &IndexMap::from([(row.key.to_owned(), source)]),
         &IndexMap::from([(row.key.to_owned(), said)]),
@@ -136,7 +136,7 @@ pub(crate) fn check(validator: &Validator, row: Row<'_>, after: &str) -> Vec<Rev
     if report.errors_count == 0 && !same {
         issues.push(ReviewIssue {
             code: "placeholder_literal".to_owned(),
-            message: "Keep the source placeholder values and unnumbered argument order".to_owned(),
+            message: "Keep the source placeholder values, and number those that change places: %2$s … %1$s".to_owned(),
             blocking: true,
         });
     }
@@ -153,51 +153,6 @@ pub(crate) fn refused(message: String) -> ReviewIssue {
         message,
         blocking: true,
     }
-}
-
-fn positional_args(text: &ProtectedText) -> impl Iterator<Item = &str> {
-    text.placeholders.iter().rev().filter_map(|placeholder| {
-        let literal = placeholder.original.as_str();
-        (placeholder.kind == Kind::Arg && literal.len() == 2 && literal != "%%" && literal != "%n")
-            .then_some(literal)
-    })
-}
-
-fn literals(text: &ProtectedText) -> Vec<&str> {
-    let mut values: Vec<_> = text
-        .placeholders
-        .iter()
-        .map(|p| p.original.as_str())
-        .collect();
-    values.sort_unstable();
-    values
-}
-
-/// The lane sends labels that bind to exact literals, not just a regex
-/// category. A manual edit has no labels, so compare the literals directly.
-pub(crate) fn preserves_literals(source: &ProtectedText, candidate: &ProtectedText) -> bool {
-    if source.placeholders.len() != candidate.placeholders.len() {
-        return false;
-    }
-    let mut expected = literals(source);
-    let actual = literals(candidate);
-    if expected == actual {
-        return positional_args(source).eq(positional_args(candidate));
-    }
-
-    // The v1 restorer permits repeated unnumbered copies of one argument
-    // type to become explicit %1$s, %2$s, … so languages can reorder them.
-    let Some(collapsed) = source.collapsed_positional_arg() else {
-        return false;
-    };
-    let conversion = &collapsed.literal[1..];
-    let numbered: Vec<_> = (1..=collapsed.occurrences)
-        .map(|index| format!("%{index}${conversion}"))
-        .collect();
-    expected.retain(|literal| *literal != collapsed.literal);
-    expected.extend(numbered.iter().map(String::as_str));
-    expected.sort_unstable();
-    expected == actual
 }
 
 #[cfg(test)]

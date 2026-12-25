@@ -1,4 +1,5 @@
-import type { Locale, MapPicture, ReviewRow, RowId } from './ipc';
+import { basename, type Locale, type MapPicture, type ReviewPlaces, type ReviewRow, type RowId } from './ipc';
+import { laneName } from './laneFiles.svelte';
 import { mapCause } from './mapCopy';
 import { MAP_PICTURES_FILE } from './scope';
 
@@ -24,17 +25,24 @@ const leftReasons: Record<string, Words> = {
 
 /** As moru-runtime's `lettering.rs` says it; why comes behind it. */
 const missingFont = /^the font (.+) could not be fetched: /;
+const imagePath = /\.(?:png|webp|jpe?g)$/i;
+const pictureKeyPattern = /^(.+)\.\d+_text$/;
 
 const words = {
   fontMissing: ['{font} 글꼴을 받지 못했어요', 'Could not download the font {font}', 'フォント {font} を取得できませんでした', '未能下载字体 {font}'],
   notDrawnFallback: ['그림에 그려 넣지 못했어요', 'Could not draw into the picture', '画像に描き込めませんでした', '未能绘制到图片中'],
-  pictureGone: ['맵에서 이 그림을 찾을 수 없어요', 'This picture is no longer in the map', 'マップにこの画像が見つかりません', '地图中已找不到这张图片'],
+  pictureGone: ['이 그림을 찾을 수 없어요', 'This picture is no longer available', 'この画像が見つかりません', '找不到这张图片'],
   pictureBusy: ['다른 작업이 끝난 뒤 다시 불러와요', 'Busy with another task', '他の処理が終わってから再読み込みします', '正在等待其他操作完成'],
   pictureError: ['그림을 불러오지 못했어요', 'Could not load the picture', '画像を読み込めませんでした', '无法加载图片'],
+  originMenu: ['메뉴', 'Menu', 'メニュー', '菜单'],
 } satisfies Record<string, Words>;
+
+export type PicturePlaceMap = ReadonlyMap<string, ReviewPlaces['files'][number]>;
 
 export type PictureGroup = {
   picture: string;
+  /** The scan file holding this picture (`level.dat!/pictures` for maps, or the image path for modpacks). */
+  file: string;
   rows: ReviewRow[];
   /** Changes whenever any row of this picture changes, so previews redraw. */
   revision: string;
@@ -43,15 +51,23 @@ export type PictureGroup = {
   edited: number;
 };
 
-/** The picture id behind a `level.dat!/pictures` row (`<picture id>.<number>_text`), else null. */
-export function pictureIdOf(id: Pick<RowId, 'file' | 'key'>): string | null {
-  if (id.file !== MAP_PICTURES_FILE) return null;
-  const match = /^(.+)\.\d+_text$/.exec(id.key);
+/** Whether `file` belongs to pictures (a map's wall pictures, or a modpack image with `kind: 'pictures'`). */
+export function isPictureFile(file: string, places?: PicturePlaceMap): boolean {
+  if (file === MAP_PICTURES_FILE) return true;
+  const place = places?.get(file);
+  if (place) return place.kind === 'pictures';
+  return imagePath.test(file);
+}
+
+/** The picture id behind a map or modpack picture row (`<picture id>.<number>_text`), else null. */
+export function pictureIdOf(id: Pick<RowId, 'file' | 'key'>, places?: PicturePlaceMap): string | null {
+  if (!isPictureFile(id.file, places)) return null;
+  const match = pictureKeyPattern.exec(id.key);
   return match?.[1] ?? null;
 }
 
-export function isPictureRow(row: Pick<ReviewRow, 'id'>): boolean {
-  return pictureIdOf(row.id) !== null;
+export function isPictureRow(row: Pick<ReviewRow, 'id'>, places?: PicturePlaceMap): boolean {
+  return pictureIdOf(row.id, places) !== null;
 }
 
 /** Fingerprint of a picture's lines so any edit, commit, undo or retranslation asks for a fresh image. */
@@ -59,18 +75,18 @@ export function pictureRevision(rows: readonly ReviewRow[]): string {
   return rows.map(row => `${row.id.key}\0${row.revision}\0${row.status}\0${row.translated_text ?? ''}`).join('\n');
 }
 
-/** Group `level.dat!/pictures` rows by picture id, keeping picture and reading order intact. */
-export function groupPictureRows(rows: readonly ReviewRow[]): PictureGroup[] {
-  const byPicture = new Map<string, ReviewRow[]>();
+/** Group picture rows by picture id, keeping picture and reading order intact. */
+export function groupPictureRows(rows: readonly ReviewRow[], places?: PicturePlaceMap): PictureGroup[] {
+  const byPicture = new Map<string, { file: string; rows: ReviewRow[] }>();
   for (const row of rows) {
-    const picture = pictureIdOf(row.id);
+    const picture = pictureIdOf(row.id, places);
     if (!picture) continue;
-    const list = byPicture.get(picture);
-    if (list) list.push(row);
-    else byPicture.set(picture, [row]);
+    const entry = byPicture.get(picture);
+    if (entry) entry.rows.push(row);
+    else byPicture.set(picture, { file: row.id.file, rows: [row] });
   }
   const groups: PictureGroup[] = [];
-  for (const [picture, list] of byPicture) {
+  for (const [picture, { file, rows: list }] of byPicture) {
     let translated = 0;
     let issues = 0;
     let edited = 0;
@@ -79,17 +95,17 @@ export function groupPictureRows(rows: readonly ReviewRow[]): PictureGroup[] {
       if (row.status === 'failed' || row.status === 'warning') issues++;
       if (row.changed) edited++;
     }
-    groups.push({ picture, rows: list, revision: pictureRevision(list), translated, issues, edited });
+    groups.push({ picture, file, rows: list, revision: pictureRevision(list), translated, issues, edited });
   }
   return groups;
 }
 
 /** Distinct picture ids that have at least one translated row, in reading order. */
-export function translatedPictureIds(rows: readonly ReviewRow[]): string[] {
+export function translatedPictureIds(rows: readonly ReviewRow[], places?: PicturePlaceMap): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
-    const picture = pictureIdOf(row.id);
+    const picture = pictureIdOf(row.id, places);
     if (!picture || seen.has(picture)) continue;
     if (row.translated_text === null || row.status === 'failed') continue;
     seen.add(picture);
@@ -98,18 +114,51 @@ export function translatedPictureIds(rows: readonly ReviewRow[]): string[] {
   return ids;
 }
 
-/** Display size in CSS pixels: enlarged by whole integer steps when small, or scaled proportionally to fit. */
+/** Where a picture comes from: `그림 N` for map wall pictures, or the mod / menu name + filename for modpack pictures. */
+export function pictureOrigin(
+  group: Pick<PictureGroup, 'file'>,
+  indexNum: number,
+  places: PicturePlaceMap | undefined,
+  locale: Locale,
+  numberedTitle: (n: number) => string,
+): { title: string; file: string | null } {
+  if (group.file === MAP_PICTURES_FILE) {
+    return { title: numberedTitle(indexNum + 1), file: null };
+  }
+  const fileName = basename(group.file);
+  const modName = places?.get(group.file)?.name;
+  if (modName) {
+    return { title: modName, file: fileName };
+  }
+  const lower = group.file.toLowerCase();
+  if (lower.includes('fancymenu') || lower.includes('/menu') || lower.startsWith('config/')) {
+    return { title: words.originMenu[index[locale]], file: fileName };
+  }
+  const friendly = laneName(group.file, locale);
+  return { title: friendly || fileName, file: friendly && friendly !== fileName ? fileName : null };
+}
+
+/** Display size in CSS pixels: enlarged by whole integer steps when coarse pixel art, or scaled smoothly when soft-edged. */
 export function pixelDisplaySize(
   width: number,
   height: number,
   maxWidth: number,
   maxHeight: number,
   maxZoom = 4,
+  coarse = true,
 ): { width: number; height: number; zoom: number } {
   if (width <= 0 || height <= 0 || maxWidth <= 0 || maxHeight <= 0) {
     return { width: Math.max(0, width), height: Math.max(0, height), zoom: 1 };
   }
   const fit = Math.min(maxWidth / width, maxHeight / height);
+  if (!coarse) {
+    const scale = Math.min(1, fit);
+    return {
+      width: Math.max(1, Math.round(width * scale)),
+      height: Math.max(1, Math.round(height * scale)),
+      zoom: scale,
+    };
+  }
   if (fit >= 1) {
     const zoom = Math.max(1, Math.min(maxZoom, Math.floor(fit)));
     return { width: width * zoom, height: height * zoom, zoom };

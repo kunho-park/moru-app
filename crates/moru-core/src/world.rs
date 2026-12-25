@@ -9,6 +9,8 @@ mod copy;
 mod document;
 mod flow;
 mod graph;
+mod lines;
+pub mod look;
 pub(crate) mod nbt;
 pub mod patch;
 pub mod pictures;
@@ -43,12 +45,16 @@ use crate::{
     translated::FileOutput,
 };
 #[cfg(feature = "native")]
-use {copy::Changes, pictures::MapTile, resources::Resources, save::Save};
+use {copy::Changes, pictures::MapTile, resources::Resources, save::Save, scan::Asked};
 
 pub use copy::Copied;
-pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
 #[cfg(feature = "native")]
-pub use save::disk::{Cover, cover, holds_save, release};
+pub use lines::{LinePack, pack};
+pub use lines::{MapWay, list_of, needs_copy};
+pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
+pub use resources::MapPack;
+#[cfg(feature = "native")]
+pub use save::disk::{Cover, MapSource, check_pack, cover, holds_save, release};
 pub use save::{Storage, Stream};
 pub use scan::Unreadable;
 #[cfg(feature = "native")]
@@ -66,6 +72,15 @@ pub struct MapInfo {
     pub chunks: usize,
     /// Places with text, by what holds it.
     pub sources: BTreeMap<&'static str, usize>,
+    /// Rows whose translation a resource pack alone shows: lines of the map's
+    /// language files.
+    pub pack_rows: usize,
+    /// All others, which need a copy of the map ([`needs_copy`]), by the list
+    /// they are in ([`list_of`]).
+    pub map_rows: BTreeMap<String, usize>,
+    /// The resource pack it is read with, when it has one or somebody chose
+    /// one for it.
+    pub pack: Option<MapPack>,
     pub unreadable: Unreadable,
     /// Text that stays in the source language whatever is translated.
     pub left: Vec<Left>,
@@ -85,9 +100,12 @@ pub(crate) struct MapScan {
 }
 
 #[cfg(feature = "native")]
-pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, ControlledScanError> {
-    let save = Save::open(path).map_err(ScanError)?;
-    let scanned = scan::scan(&save, Resources::of(&save)?, true, observer)?;
+pub(crate) fn scan<O: Observer>(
+    source: MapSource<'_>,
+    observer: &O,
+) -> Result<MapScan, ControlledScanError> {
+    let save = Save::of(source).map_err(ScanError)?;
+    let scanned = scan::scan(&save, Resources::of(&save)?, Asked::Scenes, observer)?;
     Ok(MapScan {
         info: MapInfo {
             name: save.name.clone(),
@@ -95,6 +113,10 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             regions: scanned.regions,
             chunks: scanned.chunks,
             sources: scanned.plan.counts.clone(),
+            // Which of the lines are the game's own is up to the scanner.
+            pack_rows: 0,
+            map_rows: BTreeMap::new(),
+            pack: scanned.resources.pack.clone(),
             fingerprint: scanned.fingerprint(),
             unreadable: scanned.unreadable,
             left: scanned.plan.left,
@@ -105,10 +127,20 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             .into_iter()
             .map(|lane| (lane.path, lane.rows))
             .collect(),
-        languages: scanned.resources.languages,
+        languages: [scanned.resources.languages, scanned.resources.beside].concat(),
         scenes: scanned.scenes,
         documents: scanned.documents,
     })
+}
+
+/// The resource pack that the map at `source` is read with: the one chosen for
+/// it, or its own.
+#[cfg(feature = "native")]
+pub fn map_pack(source: MapSource<'_>) -> Result<Option<MapPack>, String> {
+    let resources = Resources::of(&Save::of(source)?);
+    resources
+        .map(|resources| resources.pack)
+        .map_err(|error| error.0)
 }
 
 /// Write the map at `source` with `files`' translations and `tiles` on its
@@ -118,8 +150,8 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
 /// tiles for one map item the later is in the copy. `wrote` is told each file
 /// that has its translation.
 #[cfg(feature = "native")]
-pub fn translate(
-    source: &Path,
+pub fn translate<'m>(
+    source: impl Into<MapSource<'m>>,
     files: &[FileOutput],
     tiles: &[MapTile],
     destination: &Path,
@@ -127,11 +159,11 @@ pub fn translate(
     target_locale: &str,
     wrote: &(dyn Fn(&str) + Sync),
 ) -> Result<Copied, String> {
-    let save = Save::open(source)?;
+    let save = Save::of(source.into())?;
     let destination = copy::disk::place(&save, destination)?;
     let resources = Resources::of(&save).map_err(|error| error.0)?;
     let scanned =
-        scan::scan(&save, resources, false, &Inventory).map_err(|error| error.to_string())?;
+        scan::scan(&save, resources, Asked::Rows, &Inventory).map_err(|error| error.to_string())?;
     let changes = Changes {
         files,
         tiles,

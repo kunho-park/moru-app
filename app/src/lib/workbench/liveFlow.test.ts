@@ -3,7 +3,7 @@ import { plugin } from 'bun';
 import { compileModule } from 'svelte/compiler';
 import { flowCopy, problemText } from './flowCopy';
 import { donePrimaryAction, planUseLine, workRecoveryAction } from './flowView';
-import type { AiConnection, DesktopClient, DropEvent, Job, JobAi, JobEvent, JobsEvent, Order, Quote, RunResult, Scan, Settings } from './ipc';
+import type { AiConnection, DesktopClient, DropEvent, Job, JobAi, JobEvent, JobsEvent, MapWayOption, Order, Quote, RunResult, Scan, Scope, Settings } from './ipc';
 import { translationDefaults } from './translationDefaults';
 
 // Compile runes modules (`*.svelte.ts`) so the real flow runs here.
@@ -753,30 +753,227 @@ test('a map with wall pictures reports their count on start and shows the pictur
   expect(flow.work?.job.progress).toBeCloseTo(0.04, 2);
 });
 
-test('a finished map with translated pictures keeps their count and loads one translated picture for the done screen', async () => {
+test('a finished map or modpack with translated pictures keeps After.pictures and loads one preview via picture', async () => {
   const picRow = {
     id: { file: 'level.dat!/pictures', key: 'wall2.0_text', source_digest: 'p0' },
     source_text: 'LEVEL 1', translated_text: '레벨 1', status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
   };
   const drawn = {
     width: 512, height: 128, about: 'level banner',
-    before: 'data:image/png;base64,before', after: 'data:image/png;base64,after', left: [],
+    before: 'data:image/png;base64,before', after: 'data:image/png;base64,after', left: [], coarse: true,
   };
   const mapDone: Job = {
     ...ended,
     is_map: true,
     after: {
       files: step('off'), place: step('done'), share: step('off'),
-      copy: { directory: '/saves/Alpine 한글패치', path: '/saves/Alpine 한글패치', zip: false, pictures: 8, behind: false },
+      copy: { directory: '/saves/Alpine 한글패치', path: '/saves/Alpine 한글패치', zip: false, behind: false },
+      pictures: 8,
+      pack_rows: 664,
     },
   };
   const { flow, orders } = await opened([mapDone], {
     review_rows: ({ filter }) => filter === 'all' ? [picRow] : [],
-    map_picture: () => drawn,
+    picture: () => drawn,
+    export_map_pack: () => ({ directory: '/out', path: '/out/Alpine.zip', translated: 664, of: 664, withheld: { rows: [], files: [] }, open_error: null }),
   });
   flow.openJob(job.id);
   await Bun.sleep(5);
-  expect(flow.done?.copy?.pictures).toBe(8);
+  expect(flow.done?.pictures).toBe(8);
   expect(flow.done?.picture).toEqual(drawn);
-  expect(orders('map_picture')).toEqual([{ id: job.id, picture: 'wall2' }]);
+  expect(flow.done?.packOnly).toEqual({ covered: 664, total: 664, full: true });
+  expect(orders('picture')).toEqual([{ id: job.id, picture: 'wall2' }]);
+  expect(await flow.savePack()).toBe(true);
+  expect(orders('export_map_pack')).toEqual([{ id: job.id }]);
+});
+
+test('a map exposes pack-vs-copy ways on start, updates prices on switch, and offers expanding a pack-only job to a map copy', async () => {
+  const instance = { name: 'Permafrost', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const map = { name: 'Permafrost', release: '1.21.4', regions: 6, chunks: 2410, sources: { resources: 871, functions: 32, signs: 3 }, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
+  const ways = [
+    { way: 'pack' as const, lines: 871, stays: { functions: 32, signs: 3 }, blocked: null },
+    { way: 'copy' as const, lines: 906, stays: {}, blocked: null },
+  ];
+  const { flow, orders } = await opened([], {
+    choose_map: () => folder,
+    selected_instance: () => instance,
+    scan_selected: () => ({ ...scan, entries: 871, existing: 0, pending: 871, map, scope: { way: 'pack' }, ways }),
+    scope_preview: ({ scope }: Record<string, unknown>) => ({
+      scope, files: 4, entries: 906, existing: 0, pending: 906, left_out: { files: 0, lines: 0 }, previous: null,
+      offers: [{ ...scan.offers[0]!, quote: { ...quote, lines: 906, expected_usd: 0.03, cap_usd: 0.05 } }],
+      ways,
+    }),
+    start_job: ({ order }: Record<string, unknown>) => ({ ...running, is_map: true, scope: (order as { scope?: Scope }).scope ?? null }),
+  });
+
+  await flow.pickMap(true);
+  expect([flow.step, flow.start?.scope.way, flow.start?.ways?.length, flow.start?.lines]).toEqual(['start', 'pack', 2, 871]);
+
+  await flow.setScope({});
+  expect([flow.start?.scope.way, flow.start?.lines, flow.start?.offers?.[0]?.cost.capUsd]).toEqual([undefined, 906, 0.05]);
+  expect(orders('scope_preview')).toEqual([{ source: 'en_us', target: 'ko_kr', scope: {}, shared: null }]);
+
+  await flow.setScope({ way: 'pack' });
+  await flow.begin();
+  expect(orders('start_job')[0]).toMatchObject({ order: { scope: { way: 'pack' } } });
+
+  const packDone: Job = {
+    ...ended,
+    id: 'job-pack-done',
+    is_map: true,
+    scope: { way: 'pack' },
+    after: {
+      files: step('off'), place: step('done'), share: step('off'),
+      copy: { directory: '/out/Permafrost-ko.zip', path: '/out/Permafrost-ko.zip', zip: true, way: 'pack', behind: false },
+      pictures: 0,
+    },
+  };
+  const doneFlow = await opened([packDone], {
+    job_scope: () => ({ scope: { way: 'pack' }, units: [], left_out: { files: 2, lines: 35 }, pending: 0, ways }),
+    job_quote: ({ scope }: Record<string, unknown>) => ({
+      ...quote, lines: (scope as Scope | null)?.way === 'pack' ? 0 : 35, expected_usd: 0.004, cap_usd: 0.006,
+    }),
+    resume_job: () => ({ ...running, id: packDone.id, is_map: true, scope: {} }),
+  });
+  doneFlow.flow.openJob(packDone.id);
+  await Bun.sleep(5);
+  expect(doneFlow.flow.done?.job.way).toBe('pack');
+  expect(doneFlow.flow.done?.packOnly).toBeNull();
+  expect(doneFlow.flow.done?.expandMap).toMatchObject({ lines: 35, stays: { functions: 32, signs: 3 } });
+  expect(doneFlow.flow.done?.expandMap?.cost?.capUsd).toBe(0.006);
+
+  await doneFlow.flow.expandToCopy();
+  expect(doneFlow.orders('resume_job')).toEqual([{ id: packDone.id, order: { scope: {}, capUsd: 0.006, unpriced: false } }]);
+});
+
+test('choosing or clearing a map resource pack rescans the map, surfaces errors, and relocates a missing pack on a job', async () => {
+  const instance = { name: 'Permafrost', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  let pack: { name: string; chosen: boolean; fits: boolean } | null = null;
+  let scanCount = 0;
+  const { flow, orders } = await opened([], {
+    choose_map: () => folder,
+    selected_instance: () => instance,
+    scan_selected: () => {
+      scanCount++;
+      const ways = pack
+        ? [{ way: 'pack' as const, lines: 871, stays: {}, blocked: null }, { way: 'copy' as const, lines: 871, stays: {}, blocked: null }]
+        : [{ way: 'pack' as const, lines: 0, stays: { signs: 10 }, blocked: 'pack-empty' as const }, { way: 'copy' as const, lines: 10, stays: {}, blocked: null }];
+      return {
+        ...scan, entries: pack ? 871 : 10, existing: 0, pending: pack ? 871 : 10,
+        scope: pack ? { way: 'pack' } : {}, ways,
+        map: { name: 'Permafrost', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
+      };
+    },
+    choose_map_pack: ({ zip }: Record<string, unknown>) => {
+      if (zip === false) throw new Error('map-pack-invalid: missing pack.mcmeta');
+      pack = { name: 'Permafrost-RP.zip', chosen: true, fits: false };
+      return pack;
+    },
+    clear_map_pack: () => { pack = null; return null; },
+  });
+
+  await flow.pickMap(true);
+  expect([scanCount, flow.start?.map?.pack, flow.start?.lines]).toEqual([1, null, 10]);
+
+  await flow.chooseMapPack(false);
+  expect([scanCount, flow.start?.problem?.code]).toEqual([1, 'map-pack-invalid']);
+
+  await flow.chooseMapPack(true);
+  expect([scanCount, flow.start?.problem, flow.start?.map?.pack, flow.start?.lines, flow.start?.scope.way]).toEqual([
+    2, null, { name: 'Permafrost-RP.zip', chosen: true, fits: false }, 871, 'pack',
+  ]);
+  expect(orders('choose_map_pack')).toEqual([{ zip: false }, { zip: true }]);
+
+  await flow.clearMapPack();
+  expect([scanCount, flow.start?.map?.pack, flow.start?.lines]).toEqual([3, null, 10]);
+  expect(orders('clear_map_pack')).toEqual([{}]);
+
+  // A job standing still on a missing chosen resource pack relocates via relocate_job.
+  const stuckPackJob: Job = {
+    ...job, id: 'job-pack-gone', is_map: true, state: 'paused',
+    now: { state: 'needs', what: 'map_pack', error: 'map-pack-gone: missing' },
+  };
+  const stuck = await opened([stuckPackJob], {
+    relocate_job: () => ({ ...running, id: stuckPackJob.id, is_map: true }),
+  });
+  stuck.flow.openJob(stuckPackJob.id);
+  expect(stuck.flow.work?.need).toMatchObject({ what: 'map_pack', fix: 'find_pack' });
+  await stuck.flow.fix();
+  expect(stuck.orders('relocate_job')).toEqual([{ id: stuckPackJob.id }]);
+});
+
+test('dropping a resource pack onto an open map attaches and rescans it; other drops fall back to open_dropped', async () => {
+  const mapInstance = { name: 'Alpine', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const otherInstance = { name: 'Trail', version: '1.0', minecraft_version: '1.21.1', loader: 'Fabric', icon: null };
+  let pack: { name: string; chosen: boolean; fits: boolean } | null = null;
+  let current: 'map' | 'other' = 'map';
+  let scans = 0;
+  const { flow, orders, drag } = await opened([], {
+    choose_map: () => { current = 'map'; return '/maps/Alpine'; },
+    selected_instance: () => current === 'map' ? mapInstance : otherInstance,
+    scan_selected: () => {
+      scans++;
+      if (current === 'other') return { ...scan, folder: '/packs/Trail', pending: 50 };
+      return {
+        ...scan, folder: '/maps/Alpine', pending: pack ? 400 : 20,
+        map: { name: 'Alpine', release: '1.21.4', regions: 1, chunks: 2, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
+      };
+    },
+    choose_dropped_map_pack: ({ token }: Record<string, unknown>) => {
+      if (token === 'bad-pack') throw new Error('map-pack-invalid: no pack.mcmeta');
+      if (token === 'rp-zip') {
+        pack = { name: 'Alpine-RP.zip', chosen: true, fits: true };
+        return pack;
+      }
+      return null;
+    },
+    open_dropped: () => { current = 'other'; return '/packs/Trail'; },
+  });
+
+  await flow.pickMap(true);
+  expect([flow.step, flow.start?.map?.pack, scans]).toEqual(['start', null, 1]);
+
+  // Invalid resource pack stays on Start and shows the error.
+  drag({ event: 'dropped', token: 'bad-pack' });
+  await Bun.sleep(10);
+  expect([flow.step, flow.start?.problem?.code, orders('open_dropped').length]).toEqual(['start', 'map-pack-invalid', 0]);
+
+  // Valid resource pack attaches and rescans the open map without calling open_dropped.
+  drag({ event: 'dropped', token: 'rp-zip' });
+  await Bun.sleep(10);
+  expect([flow.step, flow.start?.problem, flow.start?.map?.pack?.name, flow.start?.lines, scans, orders('open_dropped').length]).toEqual([
+    'start', null, 'Alpine-RP.zip', 400, 2, 0,
+  ]);
+
+  // Dropping something else returns null from choose_dropped_map_pack and falls through to open_dropped.
+  drag({ event: 'dropped', token: 'other-modpack' });
+  await Bun.sleep(10);
+  expect([flow.step, flow.start?.pack.name, orders('open_dropped')]).toEqual(['start', 'Trail', [{ token: 'other-modpack' }]]);
+  expect(orders('choose_dropped_map_pack')).toEqual([{ token: 'bad-pack' }, { token: 'rp-zip' }, { token: 'other-modpack' }]);
+});
+
+test('ScopePreview ways update both map way cards when toggling a kind', async () => {
+  const instance = { name: 'Eldoria', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  const map = { name: 'Eldoria', release: '1.21.4', regions: 2, chunks: 8, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [] };
+  const initialWays: MapWayOption[] = [
+    { way: 'pack', lines: 480, stays: { signs: 41, pictures: 11 }, blocked: null },
+    { way: 'copy', lines: 664, stays: {}, blocked: null },
+  ];
+  const updatedWays: MapWayOption[] = [
+    { way: 'pack', lines: 480, stays: { signs: 41 }, blocked: null },
+    { way: 'copy', lines: 630, stays: {}, blocked: null },
+  ];
+  const { flow } = await opened([], {
+    choose_map: () => folder,
+    selected_instance: () => instance,
+    scan_selected: () => ({ ...scan, pending: 664, pictures: 11, map, ways: initialWays }),
+    scope_preview: ({ scope }: Record<string, unknown>) => ({
+      scope, files: 4, entries: 630, existing: 0, pending: 630, left_out: { files: 1, lines: 34 }, previous: null,
+      offers: scan.offers, ways: updatedWays,
+    }),
+  });
+  await flow.pickMap(false);
+  expect(flow.start?.ways).toEqual(initialWays);
+  await flow.setScope({ kinds: ['pictures'] });
+  expect(flow.start?.ways).toEqual(updatedWays);
 });

@@ -9,7 +9,6 @@ export const gameLocales: Readonly<Record<string, string>> = {
 const index = { ko: 0, en: 1, ja: 2, 'zh-CN': 3 } as const;
 
 const words = {
-  pictures: ['이미지 번역 · 베타', 'Image translation · Beta', '画像翻訳 · ベータ', '图片翻译 · 测试版'],
   map: ['맵 번역', 'Translate a map', 'マップを翻訳', '翻译地图'],
   toolbox: ['도구 모음', 'Toolbox', 'ツールボックス', '工具箱'],
   newJob: ['새 번역', 'New translation', '新しい翻訳', '新建翻译'],
@@ -300,6 +299,7 @@ const words = {
   kindMenus: ['메뉴', 'Menus', 'メニュー', '菜单'],
   kindData: ['발전 과제 · 데이터', 'Advancements and data', '進捗・データ', '进度与数据'],
   kindWorld: ['맵 속 글', 'Text in the map', 'マップ内の文', '地图内的文本'],
+  kindPictures: ['그림', 'Pictures', '画像', '图片'],
   leftOut: ['뺀 {n}줄', '{n} {n|line|lines} left out', '除外 {n} 行', '已排除 {n} 行'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 

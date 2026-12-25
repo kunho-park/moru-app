@@ -10,8 +10,8 @@ use regex::Regex;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::text::{
-    Answer, Board, Class, Refusal, Unit, check, fit_sign, hangul, same_lines, speaker, unspaced,
-    worded,
+    Answer, Board, Class, Refusal, Unit, check, fit_sign, hangul, picture, same_lines, speaker,
+    spill_sign, unspaced, worded,
 };
 use super::typed;
 
@@ -901,21 +901,44 @@ impl Sentence {
         self.said.as_ref().map(|said| said.name.as_str())
     }
 
-    /// Put `target` where `source`, its row's text, was.
+    /// The pieces of `unit` it is made of: their lines, and where in those.
+    pub fn pieces(&self, unit: &Unit) -> Vec<(usize, usize)> {
+        match &self.form {
+            Form::Face(face) => face.places.iter().copied().enumerate().collect(),
+            Form::Lines(lines) => {
+                let own = |line: &Line| {
+                    let pieces = line.places.concat().into_iter().chain(line.values.clone());
+                    let index = line.index;
+                    pieces.map(move |piece| (index, piece)).collect::<Vec<_>>()
+                };
+                lines.iter().flat_map(own).collect()
+            }
+            Form::Typed(typed) => {
+                let runs = typed.runs.iter();
+                runs.flat_map(|run| (0..unit.lines[*run].len()).map(|piece| (*run, piece)))
+                    .collect()
+            }
+        }
+    }
+
+    /// Put `target` where `source`, its row's text, was. With `loose` also one
+    /// that is too long there.
     pub fn fill(
         &self,
         unit: &Unit,
         source: &str,
         target: &str,
+        loose: bool,
         answer: &mut Answer,
     ) -> Result<(), Refusal> {
         let (source, target) = (&*self.own(source), &*self.own(target));
-        if let Some(refusal) = refuse(unit.class, self.styled, self.fixed, source, target) {
+        let refusal = refuse(unit.class, self.styled, self.fixed, source, target);
+        if let Some(refusal) = refusal.filter(|why| !(loose && why.is_length())) {
             return Err(refusal);
         }
         let mut new = Vec::new();
         match &self.form {
-            Form::Face(face) => face.fill(unit, target, &mut new)?,
+            Form::Face(face) => face.fill(unit, target, loose, &mut new)?,
             Form::Typed(typed) => return typed.fill(unit, source, target, answer),
             Form::Lines(lines) => {
                 let split = |text| -> Vec<&str> {
@@ -1026,6 +1049,9 @@ pub(super) fn refuse(
     if source.contains(':') && ids.any(|id| is_file(id) && !text.contains(id)) {
         return Some(Refusal::Id);
     }
+    if let Some(letter) = picture(source, text) {
+        return Some(Refusal::Picture(letter));
+    }
     if !styled {
         return match class {
             Class::Sign(board) => check_face(board, source, text),
@@ -1121,6 +1147,7 @@ impl Face {
         &self,
         unit: &Unit,
         target: &str,
+        loose: bool,
         new: &mut Vec<(usize, usize, String)>,
     ) -> Result<(), Refusal> {
         let Class::Sign(board) = unit.class else {
@@ -1129,7 +1156,11 @@ impl Face {
         let sources: Vec<&str> = (self.first..=self.last)
             .map(|index| self.line(unit, index))
             .collect();
-        let lines = fit_sign(board, &sources, target).ok_or(board.too_long())?;
+        let lines = match fit_sign(board, &sources, target) {
+            Some(lines) => lines,
+            None if loose => spill_sign(board, target),
+            None => return Err(board.too_long()),
+        };
         let slots = unit.lines.len();
         let first = self.first.min(slots - lines.len());
         for index in 0..slots {

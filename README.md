@@ -110,8 +110,9 @@ a [`moru.lock`](docs/moru-lock.md) that says which line came from which original
 loader go along as the launcher records them. Each mod's own translation is shared too, for packs that use the mod elsewhere. A
 folder without a pack name stays private until you name it, and a job you switched it off for sends nothing.
 
-Of a map only the translated lines go up, never the map and never its original text. Whoever has the same map gets a
-translated copy at once, in the app or on the map's page; with another version, moru says how many lines fit and translates the rest.
+Of a map only the translated lines and the pictures with new lettering go up, never the map and never its original text.
+Whoever has the same map gets a translated copy at once, in the app or on the map's page; with another version, moru says how
+many lines fit and translates the rest.
 
 ## Text in a modpack
 
@@ -143,18 +144,26 @@ copied first, and nothing is written while the game runs.
 moru follows which command block calls which function, so a dialogue is translated as one, in the order it is heard, and review
 shows where in the map a line belongs. A sentence in several colours is one line, with a mark where each piece begins
 (`Find the <2>Golden Key`). A line the map types out letter by letter is one line too, and the translation is typed out with the
-map's own pauses and sounds. A translation too long for its sign or page is shortened by the model.
+map's own pauses and sounds. A translation too long for its sign or page is shortened by the model, and whoever edits a line in
+review sees the sign, book page or chat line as the game will show it, with what would be cut off.
 
 A name that commands look for, as in `@e[name="Guide"]`, is changed in the commands as well; when one of them can't follow, it
 stays in the original language and is listed with the reason. Selectors, scores, coordinates and IDs never change.
+
+For a map that keeps its text in language files, *Resource pack only* is enough: it goes over the untouched map, on a server too.
 
 The copy is named after the map, and every chunk without translated text is byte for byte the original. The map itself is only
 read. It has to be closed in Minecraft and last saved by 1.2 or later; Bedrock worlds can't be read.
 
 ## Pictures
 
-*Picture text* (beta) translates letters painted into textures: draw the boxes yourself or let a vision model find them, and
-save the result as a ZIP of its own that goes above the original resource pack. Size and every pixel outside the boxes stay.
+Words painted into pictures are translated too: what hangs on a map's walls, a modpack's menu buttons, the drawings in guide
+books. A model that sees reads them, they are translated and proofread with the other lines, and the new words are set where the
+old ones were taken out, in a similar font, colour and slant. Logos, numbers and every other pixel stay. The fonts for a language
+are fetched when they are first needed.
+
+For a map they are in the copy, for a modpack in the resource pack and the files for its folders. Pictures of a modpack are mostly
+somebody else's work, so they never go to moru.gg. The start screen can leave pictures out.
 
 ## Command line
 

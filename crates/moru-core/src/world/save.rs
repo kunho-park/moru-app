@@ -12,7 +12,11 @@ use std::{
 
 use flate2::read::MultiGzDecoder;
 
-use super::{nbt::Tag, region};
+use super::{
+    nbt::Tag,
+    region,
+    scan::{self, RESOURCES},
+};
 use crate::archive::is_safe_name;
 
 #[cfg(feature = "native")]
@@ -127,6 +131,7 @@ impl dyn Storage + '_ {
 }
 
 /// The zip with a save in it.
+#[derive(Clone)]
 struct Zipped {
     zip: Arc<dyn Storage>,
     /// The folder the save lies in, with its slash; empty at the top.
@@ -135,6 +140,7 @@ struct Zipped {
     outer: Option<Outer>,
 }
 
+#[derive(Clone)]
 struct Outer {
     zip: Arc<dyn Storage>,
     /// The number and the name of the save's own zip in it.
@@ -148,8 +154,19 @@ enum Origin {
     Zip(Zipped),
 }
 
+/// A resource pack a person chose for the save.
+struct Chosen {
+    name: String,
+    zip: Held,
+    /// Which of `files` it is.
+    at: usize,
+    /// The save's own, which it stands in for.
+    own: Option<SaveFile>,
+}
+
 pub(super) struct Save {
     origin: Origin,
+    chosen: Option<Chosen>,
     pub files: Vec<SaveFile>,
     /// The save's folder name, or the zip's when it has no folder.
     pub name: String,
@@ -161,6 +178,40 @@ pub(super) struct Save {
     pub disabled_packs: Vec<String>,
     /// Members of the zip whose names would lead out of a folder.
     pub unsafe_names: Vec<String>,
+}
+
+/// The way back to a save someone looks into now and then. A world folder is
+/// let go of in between: Minecraft can't open one that is held, and neither
+/// can anyone here.
+pub(super) struct Resting(Left);
+
+enum Left {
+    #[cfg(feature = "native")]
+    Folder(disk::Left),
+    Zip(Zipped),
+}
+
+impl Resting {
+    pub fn new(save: Save) -> Self {
+        Resting(match save.origin {
+            #[cfg(feature = "native")]
+            Origin::Folder(folder) => Left::Folder(folder.leave()),
+            Origin::Zip(zipped) => Left::Zip(zipped),
+        })
+    }
+
+    /// The save, as long as it is still what it was.
+    pub fn open(&self) -> Result<Save> {
+        match &self.0 {
+            #[cfg(feature = "native")]
+            Left::Folder(folder) => folder.open(),
+            Left::Zip(zipped) => {
+                let save = Save::open_zip(zipped.clone(), Path::new(""))?;
+                save.verify()?;
+                Ok(save)
+            }
+        }
+    }
 }
 
 impl Zipped {
@@ -424,6 +475,7 @@ impl Save {
     ) -> Result<Self> {
         let mut save = Save {
             origin,
+            chosen: None,
             files,
             name,
             version: 0,
@@ -473,6 +525,73 @@ impl Save {
             .filter_map(|name| Some(name.strip_prefix("file/")?.to_owned()))
             .collect();
         Ok(save)
+    }
+
+    /// Have the resource pack in `zip` where the game looks for the save's
+    /// own, instead of that one.
+    fn choose(&mut self, name: String, zip: Held) {
+        let own = scan::resources(self).map(|at| self.files.remove(at));
+        let path = scan::resources_path(self.version);
+        let at = self.files.partition_point(|file| file.path.as_str() < path);
+        let size = zip.0.len() as u64;
+        let file = SaveFile {
+            path: path.to_owned(),
+            size,
+            packed: size,
+            from: 0,
+        };
+        self.files.insert(at, file);
+        self.chosen = Some(Chosen { name, zip, at, own });
+    }
+
+    /// What the resource pack is called that was chosen for the save.
+    pub fn chosen_pack(&self) -> Option<&str> {
+        self.chosen.as_ref().map(|chosen| chosen.name.as_str())
+    }
+
+    /// The zips that were shared with the save, by their names: beside its
+    /// folder, or in it where the game doesn't look. One can be the resource
+    /// pack a player is to put into the game, unless they chose another.
+    pub fn beside(&self) -> Vec<(String, Archive)> {
+        if self.chosen.is_some() {
+            return Vec::new();
+        }
+        let loose = |path: &str| is_zip(Path::new(path)) && !path.contains('/');
+        let inside = self.files.iter().enumerate();
+        let inside = inside.filter(|(_, file)| loose(&file.path) && file.path != RESOURCES[0]);
+        let mut reader = self.reader();
+        let mut found: Vec<(String, Archive)> = inside
+            .take(MAX_INNER)
+            .filter_map(|(index, file)| {
+                let zip = Held::from(reader.read(index).ok()?);
+                Some((file.path.clone(), (&zip as &dyn Storage).archive().ok()?))
+            })
+            .collect();
+        let (shared, own, folder) = match &self.origin {
+            #[cfg(feature = "native")]
+            Origin::Folder(_) => return found,
+            Origin::Zip(Zipped { zip, prefix, outer }) => match outer {
+                Some(outer) => (&outer.zip, Some(outer.member), None),
+                None if prefix.is_empty() => return found,
+                None => (zip, None, Some(prefix.as_str())),
+            },
+        };
+        let Ok(mut archive) = shared.archive() else {
+            return found;
+        };
+        let names = (0..archive.len()).filter(|member| Some(*member) != own);
+        let names = names.filter_map(|member| {
+            let name = archive.name_for_index(member)?.ok()?;
+            let own = folder.is_some_and(|folder| name.starts_with(folder));
+            let pack = !own && is_zip(Path::new(&*name)) && is_safe_name(&name);
+            pack.then(|| (member, name.into_owned()))
+        });
+        let names: Vec<(usize, String)> = names.take(MAX_INNER).collect();
+        found.extend(names.into_iter().filter_map(|(member, name)| {
+            let zip = unpack(&**shared, &mut archive, member).ok()?;
+            Some((name, zip.archive().ok()?))
+        }));
+        found
     }
 
     pub fn reader(&self) -> Reader<'_> {
@@ -546,20 +665,54 @@ impl<'s> Reader<'s> {
     }
 
     pub fn read(&mut self, index: usize) -> io::Result<Vec<u8>> {
-        let SaveFile { size, packed, .. } = self.save.files[index];
+        match self.chosen(index) {
+            Some(chosen) => Ok(chosen.zip.0.to_vec()),
+            None => self.read_file(&self.save.files[index]),
+        }
+    }
+
+    /// The bytes of a resource pack, which can be large.
+    pub fn pack(&mut self, index: usize) -> io::Result<Held> {
+        match self.chosen(index) {
+            Some(chosen) => Ok(chosen.zip.clone()),
+            None => self.read(index).map(Held::from),
+        }
+    }
+
+    /// Those of the save's own, where another was chosen instead.
+    pub fn own_pack(&mut self) -> Option<io::Result<Held>> {
+        let own = self.save.chosen.as_ref()?.own.as_ref()?;
+        Some(self.read_file(own).map(Held::from))
+    }
+
+    fn chosen(&self, index: usize) -> Option<&'s Chosen> {
+        self.save
+            .chosen
+            .as_ref()
+            .filter(|chosen| chosen.at == index)
+    }
+
+    fn read_file(&mut self, file: &SaveFile) -> io::Result<Vec<u8>> {
+        let SaveFile { size, packed, .. } = *file;
         if size > MAX_FILE {
             return Err(io::Error::other("the file is too large"));
         }
         let reserved = MAX_RESERVED.max(packed.saturating_mul(RESERVED_RATIO));
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size.min(reserved) as usize)?;
-        self.copy(index, &mut bytes)?;
+        self.copy_file(file, &mut bytes)?;
         Ok(bytes)
     }
 
     /// A file's bytes to `out`, exactly as many as it was listed with.
     pub fn copy(&mut self, index: usize, out: &mut impl Write) -> io::Result<()> {
-        let file = &self.save.files[index];
+        match self.chosen(index) {
+            Some(chosen) => out.write_all(chosen.zip.as_ref()),
+            None => self.copy_file(&self.save.files[index], out),
+        }
+    }
+
+    fn copy_file(&mut self, file: &SaveFile, out: &mut impl Write) -> io::Result<()> {
         let written = match &self.save.origin {
             #[cfg(feature = "native")]
             Origin::Folder(folder) => folder.copy(file, out)?,

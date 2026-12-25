@@ -176,7 +176,7 @@ impl Workbench {
                 pack_id,
                 url: offered.url,
             };
-            this.keep_taken(&selection, pair, &scan, &rows, from)
+            this.keep_taken(&selection, pair, &scan, Scope::default(), &rows, from)
         })
         .await?;
         self.finish_job(id.clone(), now_ms()).await;
@@ -184,12 +184,13 @@ impl Workbench {
     }
 
     /// Keep `rows`, moru.gg's translation of `selection`, as a finished job
-    /// and return its id.
+    /// that leaves out what `scope` does of `scan`, and return its id.
     pub(crate) fn keep_taken(
         &self,
         selection: &Selection,
         pair: LangPair,
         scan: &Scan,
+        scope: Scope,
         rows: &Previous,
         from: Taken,
     ) -> Result<String, String> {
@@ -212,9 +213,11 @@ impl Workbench {
                 model: format!("moru.gg/{}", from.pack_id),
                 options: JobOptions {
                     minecraft_version: scan.version.clone(),
-                    scope: Some(Scope::default()),
+                    scope: Some(scope),
+                    left_out: scan.left_out.clone(),
                     map,
-                    // All a map's translation comes to is its copy.
+                    map_pack: selection.map_pack.as_deref().map(path_text),
+                    // All a map's translation comes to is its copy or pack.
                     apply: map || (game && self.settings().auto_apply),
                     ..JobOptions::default()
                 },

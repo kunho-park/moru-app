@@ -23,6 +23,7 @@ fn metadata() -> MapMetadata {
         target_lang: "ko_kr".into(),
         fingerprint: PRINT.into(),
         rows: 412,
+        pictures: std::num::NonZeroUsize::new(3),
         model: Some(PublicModel::new("claude-code/haiku").unwrap()),
         cost_usd: Some(0.42),
         ..MapMetadata::default()
@@ -68,7 +69,7 @@ async fn a_patch_goes_up_on_its_own_and_says_what_map_text_it_is_for() {
             json!({
                 "map_name": "Ruins of Ember", "minecraft_version": "1.20.1",
                 "source_lang": "en_us", "target_lang": "ko_kr", "fingerprint": PRINT,
-                "rows": 412, "model": "anthropic/haiku", "cost_usd": 0.42,
+                "rows": 412, "pictures": 3, "model": "anthropic/haiku", "cost_usd": 0.42,
                 "files": [{"kind": "map_patch", "object_key": key}],
             })
         );

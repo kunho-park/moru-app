@@ -110,6 +110,14 @@ describe('Step 3 start screen facts, CTA and cap', () => {
     const mapPicOnly = startActionInfo({ ...flowSamples['3-start-map'].start!, lines: 0, pictures: 4 }, 'ko', ko);
     expect(mapPicOnly.headline).toContain('4');
     expect(mapPicOnly.ctaKind).toBe('begin');
+
+    const packPicOnly = startActionInfo({ ...flowSamples['3-start'].start!, lines: 0, pictures: 312 }, 'ko', ko);
+    expect(packPicOnly.headline).toContain('312');
+    expect(packPicOnly.ctaKind).toBe('begin');
+
+    const mapPackWay = startActionInfo(flowSamples['3-start-map-all-covered'].start!, 'ko', ko);
+    expect(mapPackWay.headline).toContain('871');
+    expect(mapPackWay.ctaLabel).toBe(ko.startCtaMapPack);
   });
 
   test('never invents a price for an unpriced preset and states exact USD cap for priced presets', () => {
@@ -149,6 +157,7 @@ describe('Step 4 working progress and recovery buttons', () => {
     expect(workRecoveryAction(flowSamples['4-wait-limit'].work!, 'ko', ko).kind).toBe('resume-other');
     expect(workRecoveryAction(flowSamples['4-wait-network'].work!, 'ko', ko).kind).toBe('check-now');
     expect(workRecoveryAction(flowSamples['4-need-credit'].work!, 'ko', ko)).toMatchObject({ kind: 'fix', label: ko.fix_top_up });
+    expect(workRecoveryAction(flowSamples['4-need-map-pack'].work!, 'ko', ko)).toMatchObject({ kind: 'fix', tone: 'danger', label: ko.fix_find_pack });
     expect(workRecoveryAction(flowSamples['4-paused'].work!, 'ko', ko).kind).toBe('resume');
   });
 });
@@ -192,6 +201,20 @@ describe('Step 5 done CTA variants', () => {
     // Taken out of the game, it can still be behind on the site.
     const out = { ...flowSamples['5-done-taken-out'].done!, behind: { place: false, share: true } };
     expect(donePrimaryAction(out, 'ko', ko)).toMatchObject({ kind: 'apply-now', secondaryKind: 'send-fixes' });
+  });
+
+  test('recommends resource-pack-only save first when it covers every row of a map', () => {
+    const baseMap = flowSamples['5-done-map'].done!;
+    expect(donePrimaryAction(baseMap, 'ko', ko).kind).toBe('open-map-folder');
+    expect(donePrimaryAction({ ...baseMap, packOnly: { covered: 871, total: 871, full: true } }, 'ko', ko))
+      .toMatchObject({ kind: 'save-pack', secondaryKind: 'open-map-folder' });
+    expect(donePrimaryAction({ ...baseMap, packOnly: { covered: 620, total: 871, full: false } }, 'ko', ko).kind)
+      .toBe('open-map-folder');
+  });
+
+  test('shows pack-specific headline and folder CTA for a job that ran as pack-only', () => {
+    const packDone = donePrimaryAction(flowSamples['5-done-map-way-pack'].done!, 'ko', ko);
+    expect(packDone).toMatchObject({ kind: 'open-map-folder', label: ko.ctaOpenPackFolder, headline: ko.doneMapPackTitle });
   });
 
   test('says what the last step waits for', () => {

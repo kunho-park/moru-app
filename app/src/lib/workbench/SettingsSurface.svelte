@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { BookOpen, Cable, Cpu, FolderOpen, Globe, HardDrive, Image as ImageIcon, Keyboard, Languages, Share2, SlidersHorizontal, Wrench } from '@lucide/svelte';
+  import { BookOpen, Cable, Cpu, FolderOpen, Globe, HardDrive, Keyboard, Languages, Share2, SlidersHorizontal, Wrench } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { actions, shortcuts } from './commands';
   import DiscordAccount from './DiscordAccount.svelte';
@@ -22,7 +22,6 @@
     initialTab = 'general',
     settingsOverride = null,
     onOpenExport,
-    onOpenPictures,
     onOpenToolbox,
     onOpenSetup,
   }: {
@@ -31,7 +30,6 @@
     initialTab?: SettingsTab;
     settingsOverride?: Settings | null;
     onOpenExport?: () => void;
-    onOpenPictures?: () => void;
     onOpenToolbox?: () => void;
     onOpenSetup?: () => void;
   } = $props();
@@ -224,9 +222,6 @@
           <div class="action-bar">
             <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenToolbox ? onOpenToolbox() : wb.open('toolbox')}>
               <Wrench size={15} aria-hidden="true" />{f.setOpenToolbox}
-            </button>
-            <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenPictures ? onOpenPictures() : wb.open('pictures')}>
-              <ImageIcon size={15} aria-hidden="true" />{f.setOpenPictures}
             </button>
             {#if wb.job?.state === 'completed'}
               <button type="button" class="btn btn-sm btn-secondary" onclick={() => onOpenExport ? onOpenExport() : wb.open('export')}>

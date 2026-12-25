@@ -99,6 +99,7 @@ test('what a map can not take is named without the raw message', () => {
     ['there are words beside a value where the source has none; move them to where the source has words', t.mapPlace],
     ['a piece that can be clicked is empty; keep words in it', t.mapEvent],
     ['target selectors (@p, @a) changed; keep them exactly as in the source', t.mapSelector],
+    ["a picture letter of the map's font (U+E001) is missing or new; keep each of them exactly as in the source", t.mapPicture],
     ['another name in this map has the same translation, and a command tells them apart; use a different one', t.mapSameName],
     ["text can't be written in every place its source stands in", t.mapUnwritable],
   ] as const) expect(diagnostic(message, t)).toBe(line);

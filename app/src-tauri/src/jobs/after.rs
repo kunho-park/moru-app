@@ -18,7 +18,7 @@ use super::*;
 use crate::apply::{ApplyOutcome, Before, UndoOutcome};
 use crate::locations::REVOKED;
 use crate::web::Unshared;
-use crate::{MapCopy, read_json, write_json};
+use crate::{read_json, write_json};
 
 const AFTER_FILE: &str = "after.json";
 /// The mods and texts one report names at most.
@@ -31,7 +31,7 @@ const REPORTED_TEXTS: usize = 10;
 pub enum FinishStep {
     /// The files a person can open.
     Files,
-    /// Into the game, or for a map its translated copy.
+    /// Into the game, or for a map its translated copy or resource pack.
     Place,
     /// To moru.gg.
     Share,
@@ -107,22 +107,24 @@ struct After {
     share: Step,
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<Found>,
-    /// A map's copy that was written beside it.
+    /// What was written beside a map: its copy, or its resource pack.
     #[serde(skip_serializing_if = "Option::is_none")]
     copy: Option<Copied>,
+    /// Pictures with their words translated in what was written.
+    pictures: usize,
     /// The person was told that it is done.
     told: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Copied {
+    /// Which of the two it is.
+    #[serde(default)]
+    way: MapWay,
     /// The folder that opens: the copy itself, or the one its zip is in.
     directory: String,
     path: String,
     zip: bool,
-    /// Pictures with their words translated.
-    #[serde(default)]
-    pictures: usize,
     /// What the job delivered then.
     #[serde(default)]
     stamp: Option<String>,
@@ -130,10 +132,10 @@ pub(crate) struct Copied {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct CopyView {
+    way: MapWay,
     directory: String,
     path: String,
     zip: bool,
-    pictures: usize,
     /// Lines of the job changed since.
     behind: bool,
 }
@@ -155,12 +157,15 @@ pub(crate) struct AfterView {
     pub(super) place: StepView,
     pub(super) share: StepView,
     copy: Option<CopyView>,
+    pictures: usize,
 }
 
 /// What a step came to.
 pub(crate) enum Taken {
     Done,
-    Copied(Copied),
+    /// The files, and how many pictures in them have their words translated.
+    Made(usize),
+    Copied(Copied, usize),
     Wait(Hold, Option<String>, Option<Duration>),
     Failed(String),
 }
@@ -185,7 +190,7 @@ impl Step {
 
     fn settle(&mut self, taken: Taken, now: u64) {
         *self = match taken {
-            Taken::Done | Taken::Copied(_) => Step {
+            Taken::Done | Taken::Made(_) | Taken::Copied(..) => Step {
                 state: StepState::Done,
                 ..Step::default()
             },
@@ -369,6 +374,7 @@ impl Workbench {
                     hardcoded,
                 }),
                 copy: None,
+                pictures: 0,
                 told: false,
             },
         )
@@ -454,11 +460,12 @@ impl Workbench {
             files: view(&after.files, FinishStep::Files),
             place: view(&after.place, FinishStep::Place),
             share: view(&after.share, FinishStep::Share),
+            pictures: after.pictures,
             copy: after.copy.as_ref().map(|copy| CopyView {
+                way: copy.way,
                 directory: copy.directory.clone(),
                 path: copy.path.clone(),
                 zip: copy.zip,
-                pictures: copy.pictures,
                 behind: copy.stamp.is_some() && stamp(job).is_ok_and(|now| now != copy.stamp),
             }),
         })
@@ -652,8 +659,13 @@ impl Workbench {
             ));
         }
         let kept = After::load(&job.dir).map_or(Ok(()), |mut after| {
-            if let Taken::Copied(copy) = &taken {
-                after.copy = Some(copy.clone());
+            match &taken {
+                Taken::Made(pictures) => after.pictures = *pictures,
+                Taken::Copied(copy, pictures) => {
+                    after.copy = Some(copy.clone());
+                    after.pictures = *pictures;
+                }
+                _ => {}
             }
             after.step(kind).settle(taken, now);
             after.save(&job.dir)
@@ -689,7 +701,7 @@ impl Workbench {
             this.export_into(&job, &job.dir.join("exports"))
         })
         .await
-        .map_or_else(folder_or_failed, |_| Taken::Done)
+        .map_or_else(folder_or_failed, |files| Taken::Made(files.pictures))
     }
 
     async fn place(&self, id: String, game_closed: bool) -> Taken {
@@ -697,20 +709,25 @@ impl Workbench {
         blocking(move || {
             let job = this.open_job(&id)?;
             if job.record.options.map {
-                let MapCopy {
+                let way = job.record.options.map_way();
+                let (directory, path, zip, pictures) = match way {
+                    MapWay::Pack => {
+                        let pack = this.pack_map_beside(&job)?;
+                        (pack.directory, pack.path, true, 0)
+                    }
+                    MapWay::Copy => {
+                        let copy = this.copy_map_beside(&job)?;
+                        (copy.directory, copy.path, copy.zip, copy.pictures)
+                    }
+                };
+                let copy = Copied {
+                    way,
                     directory,
                     path,
                     zip,
-                    pictures,
-                    ..
-                } = this.copy_map_beside(&job)?;
-                return Ok(Taken::Copied(Copied {
-                    directory,
-                    path,
-                    zip,
-                    pictures,
                     stamp: stamp(&job)?,
-                }));
+                };
+                return Ok(Taken::Copied(copy, pictures));
             }
             this.put_into_game(&job, game_closed)
         })

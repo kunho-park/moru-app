@@ -2,16 +2,17 @@ export type ThemeMode = 'dark' | 'light' | 'system';
 
 const storageKey = 'moru:theme';
 
-function readTheme(): ThemeMode {
+/** The theme the person picked in this window. */
+export function readTheme(): ThemeMode | null {
   try {
     const raw = localStorage.getItem(storageKey);
     if (raw === 'dark' || raw === 'light' || raw === 'system') return raw;
   } catch { /* localStorage may be unavailable in tests */ }
-  return 'dark';
+  return null;
 }
 
 export class ThemePreference {
-  mode = $state<ThemeMode>(readTheme());
+  mode = $state<ThemeMode>(readTheme() ?? 'dark');
   #systemLight = $state(false);
   resolved = $derived<'dark' | 'light'>(this.mode === 'system' ? (this.#systemLight ? 'light' : 'dark') : this.mode);
 

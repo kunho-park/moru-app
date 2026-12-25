@@ -26,11 +26,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::copy::{self, Changes, Copied};
+use super::lines::MapWay;
 use super::pictures::{self, CELLS, COLORS, MapTile};
 use super::plan::{PICTURES, holds, is_rows, place_key};
 use super::resources::Resources;
+#[cfg(feature = "native")]
+use super::save::disk::MapSource;
 use super::save::{Save, Storage};
-use super::scan::{self, Scanned};
+use super::scan::{self, Asked, Scanned};
 use crate::archive::{is_safe_name, split_member};
 #[cfg(feature = "native")]
 use crate::glossary::vanilla;
@@ -286,6 +289,14 @@ impl Patch {
         Ok((painted.tiles, painted.unmatched))
     }
 
+    /// Whether a resource pack alone can show all of it.
+    pub fn way(&self) -> MapWay {
+        match self.pictures.is_empty() && !self.rows.iter().any(|row| is_rows(&row.file)) {
+            true => MapWay::Pack,
+            false => MapWay::Copy,
+        }
+    }
+
     /// Rows that say something else than their source.
     pub fn translated(&self) -> usize {
         self.rows.iter().filter(|row| row.text.is_some()).count()
@@ -344,11 +355,17 @@ impl Patch {
     /// Where its rows stand in the `files` of a map with `fingerprint`, each
     /// file its path and its texts.
     pub fn fit(&self, files: &[(&str, &Entries)], fingerprint: &str) -> Fit<'_> {
+        // A pack is in the map, beside it or somewhere else, by version and by
+        // whoever has it. What is in it tells its files.
+        fn named(path: &str) -> &str {
+            let member = split_member(path).filter(|_| !is_rows(path));
+            member.map_or(path, |(_, member)| member)
+        }
         let mut places: HashMap<Place<'_>, VecDeque<(usize, usize)>> = HashMap::new();
         for (file, (path, texts)) in files.iter().enumerate() {
             for (at, (key, text)) in texts.iter().enumerate() {
                 places
-                    .entry((path, place_key(path, key), digest(text)))
+                    .entry((named(path), place_key(path, key), digest(text)))
                     .or_default()
                     .push_back((file, at));
             }
@@ -358,7 +375,7 @@ impl Patch {
         let mut used = vec![false; self.rows.len()];
         for (row, used) in self.rows.iter().zip(&mut used) {
             let key = Cow::Borrowed(row.key.as_str());
-            let place = (row.file.as_str(), key, row.digest.clone());
+            let place = (named(&row.file), key, row.digest.clone());
             if let Some((file, at)) = places.get_mut(&place).and_then(VecDeque::pop_front) {
                 rows.push((file, at, row));
                 *used = true;
@@ -557,8 +574,8 @@ struct Open {
 impl Open {
     fn new(save: Save, observer: &impl Observer) -> Result<Self> {
         let resources = Resources::of(&save).map_err(|error| error.0)?;
-        let scanned =
-            scan::scan(&save, resources, false, observer).map_err(|error| error.to_string())?;
+        let scanned = scan::scan(&save, resources, Asked::Rows, observer)
+            .map_err(|error| error.to_string())?;
         Ok(Open { save, scanned })
     }
 
@@ -575,8 +592,8 @@ impl Open {
         // What the map's own resource pack or the game says in the other
         // language stays.
         let mut said: Vec<Entries> = vec![Entries::new(); files.len()];
-        let languages = &self.scanned.resources.languages;
-        for (path, bytes) in languages {
+        let languages = || self.scanned.resources.all_languages();
+        for (path, bytes) in languages() {
             let locale = lang_filename_locale(path).map(|at| &path[at]);
             if !locale.is_some_and(|locale| locale.eq_ignore_ascii_case(&patch.source)) {
                 continue;
@@ -588,7 +605,7 @@ impl Open {
                 continue;
             };
             let other = replace_locale_in_path(path, &patch.source, &patch.target, true);
-            let own = languages.iter().find(|(path, _)| *path == other);
+            let own = languages().find(|(path, _)| *path == other);
             let own = own.and_then(|(path, bytes)| entries(path, bytes));
             let mut own = own.unwrap_or_default();
             let mut work = source.clone();
@@ -694,8 +711,12 @@ const MISMATCH: &str =
 /// Write a copy of the map at `source` with a patch's translations to
 /// `destination`, as [`super::translate`] does.
 #[cfg(feature = "native")]
-pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied> {
-    let open = Open::new(Save::open(source)?, &Inventory)?;
+pub fn apply<'m>(
+    source: impl Into<MapSource<'m>>,
+    patch: &Patch,
+    destination: &Path,
+) -> Result<Applied> {
+    let open = Open::new(Save::of(source.into())?, &Inventory)?;
     let destination = copy::disk::place(&open.save, destination)?;
     let fit = open.fit(patch, &vanilla::lang_file)?;
     let (save, scanned) = (&open.save, &open.scanned);
@@ -780,7 +801,9 @@ impl Scanned {
     /// a digest of its functions, commands and signs and of its resource
     /// pack's languages. A map with nothing of that is known by all it says.
     pub fn fingerprint(&self) -> String {
+        // A pack somebody chose says nothing about which map it is.
         let languages = &self.resources.languages;
+        let languages = self.resources.replaced.as_ref().unwrap_or(languages);
         let mut marks = self.marks.clone();
         marks.extend(languages.iter().map(|(_, bytes)| mark(b"lang", bytes)));
         if marks.is_empty() {

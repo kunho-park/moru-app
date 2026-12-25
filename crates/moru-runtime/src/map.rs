@@ -1,16 +1,17 @@
-//! A map's delivery: a translated copy of the whole save, never a pack, and
-//! the translation alone for whoever has the map themselves.
+//! A map's delivery: a translated copy of the whole save, a resource pack of
+//! the lines that need none, and the translation alone for whoever has the map
+//! themselves.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use moru_core::output::{FileOutput, RefusedRow};
-use moru_core::scanner::Scanner;
 use moru_core::world::patch::{self, Applied, Patch};
 use moru_core::world::pictures::MapTile;
-use moru_core::world::{self, Copied, Left, MapInfo, PICTURES};
+use moru_core::world::{self, Copied, Left, MapInfo, MapSource, PICTURES};
 use moru_translate::pictures::Readings;
 use moru_translate::review::{Review, ReviewFilter, ReviewRow, Withheld};
 use moru_translate::{JobDir, LaneFile, lane_files, scope};
@@ -20,7 +21,7 @@ use moru_web_client::{
 use serde::Serialize;
 
 use crate::deliver::{Names, PackName, PublishError, listed_cost, still_approved};
-use crate::pictures::{self, FontShelf, Gallery};
+use crate::pictures::{self, FontShelf, Gallery, Now};
 
 /// A translated copy of a job's map.
 #[derive(Debug, Serialize)]
@@ -38,6 +39,18 @@ pub struct MapExport {
     pub left: Vec<Left>,
     /// Files of the map's zip whose names lead out of it; the copy has none.
     pub dropped: Vec<String>,
+}
+
+/// The lines of a job's map that a resource pack alone translates, as one.
+#[derive(Debug, Serialize)]
+pub struct MapPackExport {
+    pub path: PathBuf,
+    /// How many of those lines are translated with it.
+    pub translated: usize,
+    /// [`MapInfo::pack_rows`]: how many there are.
+    pub of: usize,
+    /// Those it goes without, to fix in review.
+    pub withheld: Withheld,
 }
 
 /// A job's translation of a map, to share without the map.
@@ -85,8 +98,19 @@ pub struct MapPatched {
 pub fn map_copy_path(target: &str, map: &PackName, folder: &Path, zip: bool) -> PathBuf {
     let names = Names::new(target, map);
     let extension = if zip { ".zip" } else { "" };
+    free(folder, |n| names.folder(n) + extension)
+}
+
+/// [`map_copy_path`] for the resource pack of a map's lines.
+pub fn map_pack_path(target: &str, map: &PackName, folder: &Path) -> PathBuf {
+    let names = Names::new(target, map);
+    free(folder, |n| names.line_pack(n))
+}
+
+/// The first of these names that `folder` has nothing by.
+fn free(folder: &Path, name: impl Fn(usize) -> String) -> PathBuf {
     (1..)
-        .map(|n| folder.join(names.folder(n) + extension))
+        .map(|n| folder.join(name(n)))
         .find(|path| path.symlink_metadata().is_err())
         .expect("a free name")
 }
@@ -112,9 +136,10 @@ pub fn export_map(
     wrote: &(dyn Fn(&str) + Sync),
 ) -> Result<MapExport, String> {
     let record = &job.record;
-    let source = Path::new(&record.modpack);
+    let source = record.map_source();
     let name = PackName::folder(job);
-    let destination = placed(destination, &record.target, &name, source.is_file());
+    let zip = source.save.is_file();
+    let destination = placed(destination, &record.target, &name, zip);
     let Translated {
         files,
         mut withheld,
@@ -152,6 +177,54 @@ pub fn export_map(
         left,
         dropped,
     })
+}
+
+/// Write what a resource pack alone can translate of the job's map to the new
+/// zip `destination`, or into that folder. The map stays as it is, and so does
+/// every text that stands in the map itself.
+pub fn export_map_pack(job: &JobDir, destination: &Path) -> Result<MapPackExport, String> {
+    let record = &job.record;
+    let Translated {
+        info,
+        files,
+        mut withheld,
+        ..
+    } = Translated::read(job)?;
+    let locales = (record.source.as_str(), record.target.as_str());
+    let pack = world::pack(record.map_source(), &files, locales)?;
+    let path = if destination.is_dir() {
+        map_pack_path(&record.target, &PackName::folder(job), destination)
+    } else {
+        destination.to_owned()
+    };
+    write_new(&path, &pack.bytes)?;
+    withheld.rows.retain(|row| !world::is_rows(&row.id.file));
+    withheld.files.retain(|file| !world::is_rows(&file.file));
+    Ok(MapPackExport {
+        path,
+        translated: pack.translated,
+        of: info.pack_rows,
+        withheld,
+    })
+}
+
+/// Put `bytes` where nothing is yet, whole or not at all.
+fn write_new(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |error| format!("world-destination: {}: {error}", destination.display());
+    let folder = match destination.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix(".moru-map-")
+        .tempfile_in(folder)
+        .map_err(failed)?;
+    file.write_all(bytes)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(failed)?;
+    file.persist_noclobber(destination)
+        .map_err(|error| failed(error.error))?;
+    Ok(())
 }
 
 /// What moru.gg made of a map's translation.
@@ -201,6 +274,7 @@ pub async fn publish_map(
             target_lang: record.target.clone(),
             fingerprint: patch.fingerprint,
             rows: patch.rows,
+            pictures: NonZeroUsize::new(patch.pictures),
             model: PublicModel::new(&record.model).ok(),
             cost_usd: listed_cost(&job)?,
         };
@@ -276,20 +350,7 @@ fn write_patch(
         }
         bytes => bytes?,
     };
-    let failed = |error| format!("world-destination: {}: {error}", destination.display());
-    let folder = match destination.parent() {
-        Some(folder) if !folder.as_os_str().is_empty() => folder,
-        _ => Path::new("."),
-    };
-    let mut file = tempfile::Builder::new()
-        .prefix(".moru-map-")
-        .tempfile_in(folder)
-        .map_err(failed)?;
-    file.write_all(&bytes)
-        .and_then(|()| file.as_file().sync_all())
-        .map_err(failed)?;
-    file.persist_noclobber(destination)
-        .map_err(|error| failed(error.error))?;
+    write_new(destination, &bytes)?;
     Ok(MapPatch {
         path: destination.to_owned(),
         rows: patch.translated(),
@@ -343,7 +404,12 @@ fn take_refused(files: &mut [FileOutput]) -> Vec<RefusedRow> {
 
 /// Write a copy of `map` with the translation in the file `patch` to
 /// `destination`, as [`export_map`] does with a job's.
-pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<MapPatched, String> {
+pub fn apply_map_patch<'m>(
+    map: impl Into<MapSource<'m>>,
+    patch: &Path,
+    destination: &Path,
+) -> Result<MapPatched, String> {
+    let map = map.into();
     let failed = |error| format!("patch-invalid: {}: {error}", patch.display());
     let mut bytes = Vec::new();
     File::open(patch)
@@ -355,8 +421,8 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
     let destination = placed(
         destination,
         &patch.target,
-        &PackName::map(map),
-        map.is_file(),
+        &PackName::map(map.save),
+        map.save.is_file(),
     );
     let Applied {
         copied,
@@ -391,7 +457,8 @@ struct Translated {
 impl Translated {
     fn read(job: &JobDir) -> Result<Self, String> {
         let record = &job.record;
-        let scan = Scanner::new(&record.source, &record.target, &[])
+        let scan = record
+            .scanner()
             .scan(Path::new(&record.modpack))
             .map_err(|error| error.to_string())?;
         let (mut lanes, unsupported) =
@@ -449,8 +516,10 @@ impl Drawings {
         };
         let text = |key: &str| rows.fresh.get(key).map(String::as_str);
         for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
-            drawings.count += usize::from(!drawn.tiles.is_empty());
-            drawings.tiles.extend(drawn.tiles);
+            if let Now::OnMaps(_, tiles) = drawn.now {
+                drawings.count += usize::from(!tiles.is_empty());
+                drawings.tiles.extend(tiles);
+            }
             drawings.undrawn.extend(drawn.left);
         }
         Ok(drawings)

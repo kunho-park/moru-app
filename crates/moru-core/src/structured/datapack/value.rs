@@ -16,6 +16,8 @@ const MAX_DEPTH: usize = 128;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Syntax {
     Json,
+    /// JSON as people write it by hand.
+    Lenient,
     Command,
 }
 
@@ -48,6 +50,18 @@ pub(crate) fn parse_command(source: &str, base: usize) -> Parse<Value<'_>> {
     Ok(value)
 }
 
+/// JSON with all that the game's old reader took: comments, words and names
+/// without quotes or in single ones, line breaks in strings, and anything at
+/// all after the value.
+pub(crate) fn parse_lenient(source: &str, base: usize) -> Parse<Value<'_>> {
+    Reader {
+        rest: source,
+        at: base,
+        syntax: Syntax::Lenient,
+    }
+    .value(0)
+}
+
 /// Any JSON value, spanned from its first byte in `source` (after `base`).
 pub(crate) fn parse_json(source: &str, base: usize) -> Result<Value<'_>, serde_json::Error> {
     let raw = serde_json::from_str::<&RawValue>(source)?.get();
@@ -78,7 +92,7 @@ pub(crate) fn parse_advancement(source: &str, base: usize) -> Result<Value<'_>, 
 /// How a quoted token escapes the text inside it.
 #[derive(Clone, Copy)]
 enum Quote {
-    Json,
+    Json(char),
     Snbt(char),
 }
 
@@ -89,20 +103,17 @@ impl Quote {
         let mut output = String::with_capacity(text.len() + 2);
         for ch in text.chars() {
             match (self, ch) {
-                (Quote::Json, '"' | '\\') | (Quote::Snbt(_), '\\') => {
+                (_, '\\') => output.push_str("\\\\"),
+                (Quote::Json(quote) | Quote::Snbt(quote), _) if ch == quote => {
                     output.push('\\');
                     output.push(ch);
                 }
-                (Quote::Snbt(quote), _) if ch == quote => {
-                    output.push('\\');
-                    output.push(ch);
-                }
-                (Quote::Json, '\u{8}') => output.push_str("\\b"),
-                (Quote::Json, '\u{c}') => output.push_str("\\f"),
-                (Quote::Json, '\n') => output.push_str("\\n"),
-                (Quote::Json, '\r') => output.push_str("\\r"),
-                (Quote::Json, '\t') => output.push_str("\\t"),
-                (Quote::Json, _) if ch <= '\u{1f}' => {
+                (Quote::Json(_), '\u{8}') => output.push_str("\\b"),
+                (Quote::Json(_), '\u{c}') => output.push_str("\\f"),
+                (Quote::Json(_), '\n') => output.push_str("\\n"),
+                (Quote::Json(_), '\r') => output.push_str("\\r"),
+                (Quote::Json(_), '\t') => output.push_str("\\t"),
+                (Quote::Json(_), _) if ch <= '\u{1f}' => {
                     write!(output, "\\u{:04x}", ch as u32).expect("writing to a String");
                 }
                 _ => output.push(ch),
@@ -257,7 +268,7 @@ impl<'a> Value<'a> {
     /// SNBT as the reader before Java 1.21.5 takes it: in this token's quotes,
     /// or double quotes for a bare word that `text` can't stay.
     pub(crate) fn write_token(self, output: &mut String, text: &str) {
-        if self.syntax == Syntax::Json {
+        if self.syntax != Syntax::Command {
             let last = self.write_head(output, text);
             output.push(last);
             return;
@@ -279,7 +290,7 @@ impl<'a> Value<'a> {
     /// `text` as a new string in a list this value is in.
     pub(crate) fn write_beside(self, output: &mut String, text: &str) {
         let quote = match self.syntax {
-            Syntax::Json => Quote::Json,
+            Syntax::Json | Syntax::Lenient => Quote::Json('"'),
             Syntax::Command => Quote::Snbt('"'),
         };
         output.push('"');
@@ -292,10 +303,10 @@ impl<'a> Value<'a> {
     /// value, or an escape this reader leaves alone.
     pub(crate) fn layer<'m>(self, parent: SourceMap<'m>) -> Option<Layer<'m>> {
         let quote = match (self.kind, self.syntax, self.raw.as_bytes()[0]) {
-            (Kind::String, Syntax::Json, _) => Quote::Json,
             (Kind::String, Syntax::Command, quote @ (b'"' | b'\'')) => {
                 Quote::Snbt(char::from(quote))
             }
+            (Kind::String, _, quote @ (b'"' | b'\'')) => Quote::Json(char::from(quote)),
             _ => return None,
         };
         let body = &self.raw[1..self.raw.len() - 1];
@@ -342,7 +353,7 @@ fn unescape(chars: &mut CharIndices<'_>, quote: Quote) -> Option<char> {
     }
     let (_, code) = chars.next()?;
     Some(match (quote, code) {
-        (_, '"' | '\\') | (Quote::Json, '/') | (Quote::Snbt(_), '\'') => code,
+        (_, '"' | '\'' | '\\') | (Quote::Json(_), '/' | '\n') => code,
         (_, 'b') => '\u{8}',
         (_, 'f') => '\u{c}',
         (_, 'n') => '\n',
@@ -352,7 +363,7 @@ fn unescape(chars: &mut CharIndices<'_>, quote: Quote) -> Option<char> {
         (Quote::Snbt(_), 'x') => char::from_u32(hex(chars, 2)?)?,
         (Quote::Snbt(_), 'u') => char::from_u32(hex(chars, 4)?)?,
         (Quote::Snbt(_), 'U') => char::from_u32(hex(chars, 8)?)?,
-        (Quote::Json, 'u') => {
+        (Quote::Json(_), 'u') => {
             let unit = hex(chars, 4)?;
             if (0xD800..0xDC00).contains(&unit) {
                 let (_, '\\') = chars.next()? else {
@@ -389,9 +400,18 @@ impl<'a> Reader<'a> {
     }
 
     fn space(&mut self) {
-        let trimmed = self.rest.trim_ascii_start();
-        self.at += self.rest.len() - trimmed.len();
-        self.rest = trimmed;
+        loop {
+            let trimmed = self.rest.trim_ascii_start();
+            let comment = match self.syntax {
+                Syntax::Lenient => comment_len(trimmed),
+                _ => 0,
+            };
+            self.at += self.rest.len() - trimmed.len() + comment;
+            self.rest = &trimmed[comment..];
+            if comment == 0 {
+                return;
+            }
+        }
     }
 
     fn eat(&mut self, byte: u8) -> bool {
@@ -413,10 +433,10 @@ impl<'a> Reader<'a> {
             if self.eat(end) {
                 return Ok(());
             }
-            if !self.eat(b',') {
+            if !(self.eat(b',') || (self.syntax == Syntax::Lenient && self.eat(b';'))) {
                 return Err("expected a comma or closing delimiter");
             }
-            if self.syntax == Syntax::Command && self.eat(end) {
+            if self.syntax != Syntax::Json && self.eat(end) {
                 return Ok(());
             }
         }
@@ -426,10 +446,10 @@ impl<'a> Reader<'a> {
         self.space();
         let key = match self.rest.as_bytes().first() {
             Some(b'"' | b'\'') => self.quoted()?,
-            _ if self.syntax == Syntax::Command => self.word()?,
+            _ if self.syntax != Syntax::Json => self.word()?,
             _ => return Err("expected a JSON field name"),
         };
-        if !self.eat(b':') {
+        if !(self.eat(b':') || (self.syntax == Syntax::Lenient && self.eat(b'='))) {
             return Err("expected a colon after a field name");
         }
         Ok((key, self.value(depth)?))
@@ -480,7 +500,11 @@ impl<'a> Reader<'a> {
                         return Err("expected the end of an SNBT operation");
                     }
                     Kind::Other
-                } else if self.syntax == Syntax::Command && is_bare_string(word) {
+                } else if match self.syntax {
+                    Syntax::Json => false,
+                    Syntax::Lenient => !is_literal(word),
+                    Syntax::Command => is_bare_string(word),
+                } {
                     Kind::String
                 } else {
                     Kind::Other
@@ -504,7 +528,11 @@ impl<'a> Reader<'a> {
         let bytes = self.rest.as_bytes();
         let mut len = 0;
         while let Some(&byte) = bytes.get(len) {
-            if word_byte(byte) {
+            let inside = match self.syntax {
+                Syntax::Lenient => !byte.is_ascii_whitespace() && !br"/\;#={}[]:,".contains(&byte),
+                Syntax::Json | Syntax::Command => word_byte(byte),
+            };
+            if inside {
                 len += 1;
             } else if self.syntax == Syntax::Command && bytes[len..].starts_with(b"$(") {
                 let argument = bytes[len..].iter().position(|byte| *byte == b')');
@@ -519,6 +547,23 @@ impl<'a> Reader<'a> {
             Ok(self.take(len))
         }
     }
+}
+
+/// The length of the comment that `text` begins with.
+fn comment_len(text: &str) -> usize {
+    if let Some(comment) = text.strip_prefix("/*") {
+        comment.find("*/").map_or(text.len(), |end| end + 4)
+    } else if text.starts_with("//") || text.starts_with('#') {
+        text.find('\n').unwrap_or(text.len())
+    } else {
+        0
+    }
+}
+
+/// Whether a JSON word without quotes is no string.
+fn is_literal(word: &str) -> bool {
+    let is = |literal: &str| word.eq_ignore_ascii_case(literal);
+    is("true") || is("false") || is("null") || word.parse::<f64>().is_ok()
 }
 
 fn word_byte(byte: u8) -> bool {
@@ -557,6 +602,19 @@ fn string(raw: &str, syntax: Syntax) -> Parse<Option<Cow<'_, str>>> {
     let Some((before, _)) = body.split_once('\\') else {
         return Ok(Some(Cow::Borrowed(body)));
     };
+    if syntax == Syntax::Lenient {
+        let mut decoded = String::with_capacity(body.len());
+        let mut chars = body.char_indices();
+        while let Some((_, ch)) = chars.next() {
+            decoded.push(if ch == '\\' {
+                unescape(&mut chars, Quote::Json(char::from(quote)))
+                    .ok_or("invalid JSON string escape")?
+            } else {
+                ch
+            });
+        }
+        return Ok(Some(Cow::Owned(decoded)));
+    }
     if quote == b'"' {
         // This also decodes JSON surrogate pairs in older commands.
         match serde_json::from_str::<String>(raw) {

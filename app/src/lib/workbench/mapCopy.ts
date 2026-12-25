@@ -13,6 +13,12 @@ const words = {
   places: ['{n}곳', '{n} places', '{n} か所', '{n} 处'],
   saveFolder: ['월드 폴더로 저장', 'Save as a world folder', 'ワールドフォルダーとして保存', '保存为世界文件夹'],
   saveZip: ['ZIP으로 저장', 'Save as a ZIP', 'ZIP として保存', '保存为 ZIP'],
+  savePack: ['리소스팩만 저장', 'Save resource pack only', 'リソースパックだけ保存', '仅保存资源包'],
+  packOnlyTitle: ['리소스팩만', 'Resource pack only', 'リソースパックのみ', '仅资源包'],
+  wayCopyTitle: ['맵 수정', 'Change the map', 'マップを修正', '修改地图'],
+  packOnlyLabel: ['원본 맵 그대로 · 서버에서도', 'Untouched map · works on servers', '元のマップのまま・サーバーでも', '不改原地图 · 服务器可用'],
+  packOnlyCoverage: ['{total}줄 중 {covered}줄', '{covered} of {total} {total|line|lines}', '{total} 行中 {covered} 行', '共 {total} 行中 {covered} 行'],
+  recommended: ['추천', 'Recommended', 'おすすめ', '推荐'],
   saving: ['번역한 맵 저장 중', 'Saving the translated map', '翻訳したマップを保存中', '正在保存译后地图'],
   saved: ['번역한 맵을 저장했어요', 'Translated map saved', '翻訳したマップを保存しました', '译后地图已保存'],
   translatedLines: ['번역한 줄', 'Translated lines', '翻訳した行', '已译行数'],
@@ -67,6 +73,9 @@ export const mapCauses = {
   'world-changed': ['읽는 동안 맵 파일이 바뀌었어요. 마인크래프트를 닫고 다시 시도해 주세요.', 'The map changed while it was read. Close Minecraft and try again.', '読み込み中にマップのファイルが変わりました。Minecraft を閉じて再試行してください。', '读取期间地图文件发生了变化。请关闭 Minecraft 后重试。'],
   'world-limit': ['맵이 너무 커요. 파일 20만 개, 64GB까지 읽을 수 있어요.', 'The map is too large: up to 200,000 files and 64 GB can be read.', 'マップが大きすぎます。読み込めるのは 20 万ファイル、64 GB までです。', '地图过大。最多可读取 20 万个文件、64 GB。'],
   'world-destination': ['여기에는 저장할 수 없어요. 맵 밖에 있는 다른 폴더를 골라 주세요.', 'The copy can’t be saved here. Choose another folder outside the map.', 'ここには保存できません。マップの外にある別のフォルダーを選んでください。', '无法保存到此处。请选择地图之外的其他文件夹。'],
+  'map-pack-gone': ['고른 리소스팩을 찾지 못했어요. 파일이 옮겨졌거나 지워진 것 같아요. 다시 골라 주세요.', 'The chosen resource pack could not be found. It may have moved or been deleted.', '選んだリソースパックが見つかりません。移動または削除されたようです。', '找不到所选的资源包。文件可能已被移动或删除。'],
+  'map-pack-invalid': ['리소스팩이 아니에요. pack.mcmeta가 든 폴더나 ZIP을 골라 주세요.', 'This is not a resource pack. Choose a folder or ZIP that has pack.mcmeta.', 'リソースパックではありません。pack.mcmeta のあるフォルダーか ZIP を選んでください。', '这不是资源包。请选择包含 pack.mcmeta 的文件夹或 ZIP。'],
+  'map-pack-large': ['리소스팩이 너무 크거나 손상된 것 같아요. 파일 크기를 확인해 주세요.', 'This resource pack is too large or looks damaged.', 'リソースパックが大きすぎるか、壊れているようです。', '资源包过大或似乎已损坏。'],
 } satisfies Record<string, Words>;
 
 /** Lists of a map's rows, by the first part of their path. */
@@ -85,7 +94,29 @@ const lists: Record<string, Words> = {
   dialogs: sources.dialogs!,
   descriptions: sources.descriptions!,
   pictures: sources.pictures!,
+  languages: ['언어 파일', 'Language files', '言語ファイル', '语言文件'],
 };
+
+/** Compact kind names for `ways[].stays` summaries (e.g. 「표지판 41 · 책 12쪽 · 명령 87」). */
+const stayNames: Record<string, Words> = {
+  signs: ['표지판', 'Signs', '看板', '告示牌'],
+  books: ['책', 'Books', '本', '书'],
+  names: ['이름', 'Names', '名前', '名称'],
+  items: ['아이템', 'Items', 'アイテム', '物品'],
+  commands: ['명령', 'Commands', 'コマンド', '命令'],
+  functions: ['함수', 'Functions', '関数', '函数'],
+  displays: ['글자 표시', 'Displays', 'テキスト表示', '文本展示'],
+  dialogs: ['대화 상자', 'Dialogs', 'ダイアログ', '对话框'],
+  advancements: ['발전 과제', 'Advancements', '進捗', '进度'],
+  descriptions: ['설명', 'Descriptions', '説明', '说明'],
+  level: ['점수판·보스바', 'Level UI', 'スコア・ボスバー', '记分板·Boss栏'],
+  storage: ['저장소', 'Storage', 'ストレージ', '命令存储'],
+  resources: ['리소스팩', 'Resource pack', 'リソースパック', '资源包'],
+  pictures: ['그림', 'Pictures', '画像', '图片'],
+  languages: ['언어 파일', 'Language files', '言語ファイル', '语言文件'],
+};
+
+const stayMore: Words = ['외 {n}줄', '+{n} more', 'ほか {n} 行', '其余 {n} 行'];
 
 const dimensions: Record<string, Words> = {
   overworld: ['오버월드', 'Overworld', 'オーバーワールド', '主世界'],
@@ -116,6 +147,44 @@ export function mapSources(map: Pick<MapInfo, 'sources'>, locale: Locale): { lab
     .sort((a, b) => b.count - a.count);
 }
 
+/** Rows that stay in the source language, sorted largest first, formatted as concise kind + count pairs. */
+export function mapStayItems(stays: Record<string, number>, locale: Locale): { key: string; label: string; count: number; text: string }[] {
+  const num = new Intl.NumberFormat(locale);
+  const col = index[locale];
+  return Object.entries(stays)
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([key, count]) => {
+      const label = Object.hasOwn(stayNames, key)
+        ? stayNames[key]![col]
+        : Object.hasOwn(lists, key) ? lists[key]![col] : key;
+      const formatted = num.format(count);
+      const text = key === 'books' && locale === 'ko' ? `${label} ${formatted}쪽` : `${label} ${formatted}`;
+      return { key, label, count, text };
+    });
+}
+
+/** Trailing "+N more" count when `items` exceeds `limit`, else empty string. */
+export function mapStayTail(items: readonly { count: number }[], locale: Locale, limit = 4): string {
+  if (items.length <= limit) return '';
+  const rest = items.slice(limit).reduce((sum, item) => sum + item.count, 0);
+  return stayMore[index[locale]].replace('{n}', new Intl.NumberFormat(locale).format(rest));
+}
+
+/** One concise line for `stays`, capped to `limit` kinds with a remaining-lines tail. */
+export function mapStayLine(stays: Record<string, number>, locale: Locale, limit = 4): string {
+  const items = mapStayItems(stays, locale);
+  if (!items.length) return '';
+  if (items.length <= limit) return items.map(item => item.text).join(' · ');
+  return `${items.slice(0, limit).map(item => item.text).join(' · ')} ${mapStayTail(items, locale, limit)}`;
+}
+
+/** Top two untranslated kind labels joined by a middot (e.g. 「표지판·책」) for upgrade prompts. */
+export function mapStayKinds(stays: Record<string, number>, locale: Locale): string {
+  const items = mapStayItems(stays, locale);
+  return items.slice(0, 2).map(item => item.label).join(locale === 'en' ? ' & ' : '·');
+}
+
 export function unreadableChunks(map: Pick<MapInfo, 'unreadable'>): number {
   return Object.values(map.unreadable.compressions).reduce((sum, count) => sum + count, map.unreadable.damaged_chunks);
 }
@@ -126,7 +195,7 @@ export function mapReason(reason: MapReason, locale: Locale): string {
 
 /** An error's cause and way out, in the person's language; null when it is not about a map. */
 export function mapCause(detail: string, locale: Locale): string | null {
-  const code = /^(world-[a-z]+):/.exec(detail)?.[1];
+  const code = /^((?:world|map-pack)-[a-z]+):/.exec(detail)?.[1];
   return code && Object.hasOwn(mapCauses, code) ? mapCauses[code as keyof typeof mapCauses][index[locale]] : null;
 }
 

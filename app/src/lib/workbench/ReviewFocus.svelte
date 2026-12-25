@@ -10,7 +10,8 @@
   import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewLook from './ReviewLook.svelte';
   import { reviewCopy } from './reviewCopy';
-  import { rowLook } from './reviewLook';
+  import { placeRowIndex, rowLook } from './reviewLook';
+  import { overflowSummaryFor } from './mapLooks';
   import { leftByKey, pictureIdOf, pictureLeftReason } from './mapPictures';
   import { blocked, changeMessages, issueLines, placeholderParts, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
@@ -80,8 +81,8 @@
     if (!row) return { prev: null as ReviewRow | null, next: null as ReviewRow | null };
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
-    const pic = pictureIdOf(row.id);
-    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
+    const pic = pictureIdOf(row.id, d.places);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id, d.places) === pic) : list;
     const idx = scope.findIndex((item) => rowKey(item.id) === rowIdKey);
     if (idx < 0) return { prev: null, next: null };
     return { prev: scope[idx - 1] ?? null, next: scope[idx + 1] ?? null };
@@ -90,15 +91,29 @@
   let reasons = $derived(
     row ? issueLines(row.errors, t, row.source_text, wb.text[row.status]) : []
   );
-  let look = $derived(rowLook(row, d, wb.locale));
+  let liveTexts = $derived(
+    row && editing && draft !== (shownText(row) ?? '')
+      ? [{ file: row.id.file, key: row.id.key, text: draft }]
+      : []
+  );
+  let look = $derived(rowLook(row, d, wb.locale, { isMap: Boolean(job.is_map), texts: liveTexts }));
+  let gamePlace = $derived(look?.kind === 'game' ? look.entry?.data?.places[0] ?? null : null);
+  let gameRowIdx = $derived(row ? placeRowIndex(gamePlace, row.id.file, row.id.key) : null);
+  let lookOverflow = $derived(gamePlace ? overflowSummaryFor(gamePlace, wb.locale, gameRowIdx) : null);
   let pictureUndrawn = $derived(
     row && look?.kind === 'picture' ? leftByKey(look.entry?.data).get(row.id.key) ?? null : null
   );
 
   $effect(() => {
-    if (look?.kind === 'picture') {
-      void d.pictures.ensure(look.picture, look.revision);
-    }
+    const current = look;
+    const texts = liveTexts;
+    untrack(() => {
+      if (current?.kind === 'picture') {
+        void d.pictures.ensure(current.picture, current.revision);
+      } else if (current?.kind === 'game') {
+        void d.looks.ensure(current.file, current.key, current.revision, texts);
+      }
+    });
   });
 
   let canKeepAsIs = $derived(Boolean(row && row.status !== 'failed' && shownText(row) !== null));
@@ -261,7 +276,14 @@
       <div class={['focus-content', { 'has-look': Boolean(look) }]}>
         {#if look}
           <div class="focus-look-col">
-            <ReviewLook {look} locale={wb.locale} maxHeight={300} deskBusy={!!d.busy} showLeftSummary={false} />
+            <ReviewLook
+              {look}
+              locale={wb.locale}
+              maxHeight={340}
+              deskBusy={!!d.busy}
+              showLeftSummary={false}
+              activeRow={gameRowIdx}
+            />
           </div>
         {/if}
 
@@ -290,9 +312,14 @@
           </div>
 
           <!-- Translation / inline edit -->
-          <div class="text-block is-dst">
+          <div class={['text-block is-dst', { 'is-overflow': Boolean(lookOverflow) }]}>
             <div class="block-meta">
               <span class="block-label">{wb.text.target}</span>
+              {#if lookOverflow}
+                <span class={['pill', lookOverflow.tone === 'danger' ? 'pill-danger' : 'pill-warn']}>
+                  {lookOverflow.label}
+                </span>
+              {/if}
             </div>
             {#if editing}
               <textarea
@@ -402,11 +429,12 @@
   .ctx-tag { font-weight: 650; color: var(--fg-muted); flex: none; }
 
   .focus-content { display: flex; flex-direction: column; gap: 14px; }
-  .focus-content.has-look { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(240px, 1fr); gap: 16px; align-items: start; }
+  .focus-content.has-look { display: grid; grid-template-columns: minmax(0, 1.38fr) minmax(220px, 0.88fr); gap: 16px; align-items: start; }
   .focus-look-col, .focus-fields-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
   .text-block { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: var(--radius-card); background: var(--bg-deep); border: 1px solid var(--line-soft); }
   .text-block.is-dst { background: var(--bg); border-color: var(--line); }
+  .text-block.is-dst.is-overflow { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
   .block-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .block-label { font-size: var(--fs-xs); font-weight: 650; color: var(--fg-muted); }
   .row-key { font-size: var(--fs-xs); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

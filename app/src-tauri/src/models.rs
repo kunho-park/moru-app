@@ -21,7 +21,7 @@ use moru_agent::ModelClient;
 use moru_agent::model::EventBoxStream;
 use moru_llm::auth::is_claude_token;
 use moru_llm::auth::secret::{KeyringBackend, SecretBackend};
-use moru_llm::catalog::{InputKind, Thinking};
+use moru_llm::catalog::Thinking;
 use moru_llm::{AssistantMessage, Block, Client, Effort, Event, Model, Protocol, Request, catalog};
 use moru_translate::TranslationModel;
 use moru_translate::model::BoxFuture;
@@ -447,26 +447,6 @@ impl Workbench {
             .await
     }
 
-    pub(crate) async fn load_vision_model(&self, id: &str) -> Result<ApprovedClient, String> {
-        if self.0.environment.portable() && !id.starts_with("lm-studio/") {
-            return Err("Choose lm-studio/<model> for portable picture analysis.".into());
-        }
-        let mut model = self.resolve_model(id)?;
-        if reads_only_text(&model) {
-            return Err("요금제 연결은 텍스트만 지원해요. 이미지용 모델을 선택해요.".into());
-        }
-        if is_local_provider(&model.provider) {
-            // An unlisted loopback model has no capability metadata. Here the
-            // user selected it specifically for vision, so send the real image.
-            model.input.push(InputKind::Image);
-        } else if !model.accepts_images() {
-            return Err("Choose a model that accepts images.".into());
-        }
-        // Picture analysis explicitly disables reasoning; a stale text setting
-        // is irrelevant and should not even trigger a capability lookup here.
-        self.connect_model_with_effort(model, None).await
-    }
-
     pub(crate) async fn connect_model(&self, model: Model) -> Result<ApprovedClient, String> {
         let id = format!("{}/{}", model.provider, model.id);
         let level = lock(&self.0.preferences)
@@ -733,11 +713,6 @@ impl ApprovedClient {
             Self::Codex(client) => client.model(),
         }
     }
-}
-
-/// An account's models read no pictures here.
-pub(crate) fn reads_only_text(model: &Model) -> bool {
-    is_plan_provider(&model.provider) || model.provider == claude_code::PROVIDER
 }
 
 pub(crate) fn rated(model: &Model) -> bool {

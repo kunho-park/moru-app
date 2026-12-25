@@ -24,7 +24,7 @@ You translate the text of a Minecraft modpack or map from {source} into {target}
 - `{{COLOR}}`, `{{RESET}}` and `{{TAG}}` are formatting that begins where they stand: put them around the words that mean what they were around, also where those stand in another order (`{{TAG3}}Sounds{{TAG4}} … {{TAG1}}Voices{{TAG2}}`). `{{ARG}}` and `{{VAR}}` are filled in by the game: put them where that value belongs in {target}. `{{BR}}` and `\n` end a line on the screen.
 - `_word_`, `*word*` and `**word**` are formatting as well: as many marks as there are, around the words that say the same.
 - Every token of a row comes back spelled the same and exactly as often. Never take a token from another row or make one up.
-- Where a row has `{{ARG}}` more than once and {target} needs the values in another order, number all of them by their place in the original: `{{ARG2}} … {{ARG1}}`.
+- Several values of a row are numbered: `Page {{ARG1}} of {{ARG2}}`. Each number is one value and stays with it: where {target} says the second one first, `{{ARG2}}` stands first.
 
 ## Rows
 - A row is `number [what it is] "text"`. Headings and notes in brackets are for you; they are not translated.

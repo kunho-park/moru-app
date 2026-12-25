@@ -248,6 +248,25 @@ pub struct Placeholder {
     pub kind: Kind,
     /// Start of the literal in the source, in scalar values.
     pub position: usize,
+    /// Of a format specifier a model sees by its number.
+    value: Option<Value>,
+}
+
+/// Which value the game puts at a format specifier: the lines of a text are
+/// filled in one by one, and what has no number takes the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Value {
+    line: usize,
+    place: usize,
+    /// What is made of it: `s`, `d`, `.1f`.
+    form: String,
+    is_numbered: bool,
+}
+
+impl Value {
+    fn is_same(&self, other: &Value) -> bool {
+        (self.line, self.place, &self.form) == (other.line, other.place, &other.form)
+    }
 }
 
 /// Restoration found a missing, surplus or unknown token.
@@ -400,6 +419,13 @@ impl ProtectedText {
             tokens.retain(|(t, _, _)| *t != consumed);
         }
 
+        let moved = self.moved_values(&result);
+        for (token, literal, _) in &mut tokens {
+            if let Some((_, numbered)) = moved.iter().find(|(moved, _)| moved == token) {
+                *literal = numbered;
+            }
+        }
+
         // Longest token first so a numbered form is never corrupted by
         // replacing a shorter one; equal lengths keep their order.
         tokens.sort_by_key(|(token, _, _)| std::cmp::Reverse(token.chars().count()));
@@ -416,6 +442,74 @@ impl ProtectedText {
             return Err(broken());
         }
         Ok(result)
+    }
+
+    /// The tokens of values without a number that stand in another order in
+    /// `translated` than the game counts them, each with a literal that says
+    /// which it is.
+    fn moved_values(&self, translated: &str) -> Vec<(&str, String)> {
+        let values: Vec<(&Placeholder, &Value)> = self
+            .placeholders
+            .iter()
+            .rev()
+            .filter_map(|code| Some((code, code.value.as_ref()?)))
+            .filter(|(_, value)| !value.is_numbered)
+            .collect();
+        let of_one_line = values.chunk_by(|(_, one), (_, next)| one.line == next.line);
+        let moved = of_one_line.filter(|line| {
+            let places = line.iter().map(|(code, _)| translated.find(&code.token));
+            !places.is_sorted()
+        });
+        moved
+            .flatten()
+            .map(|(code, value)| {
+                let Value { place, form, .. } = value;
+                (code.token.as_str(), format!("%{place}${form}"))
+            })
+            .collect()
+    }
+
+    /// `text`, a translation as its file has it, the way a model sees this
+    /// one: the codes the two share as this one's tokens, and of a value the
+    /// token of the one the game puts there. A code this one does not have
+    /// stays as it is.
+    pub fn told(&self, text: &str) -> String {
+        if TOKEN_RE.is_match(text) {
+            return text.to_owned();
+        }
+        let by_line = self.frame.is_some();
+        let mut own = shielded(text, by_line);
+        if own.placeholders.is_empty() && !self.placeholders.is_empty() {
+            // Coloured letter by letter, unlike its source.
+            own = tokenized(
+                text,
+                &wide_spans(text),
+                Shown::Tokens,
+                Values::Each { by_line },
+            );
+        }
+        let mut left: Vec<&Placeholder> = self.placeholders.iter().rev().collect();
+        let mut out = String::with_capacity(own.protected.len());
+        let mut rest = own.protected.as_str();
+        for code in own.placeholders.iter().rev() {
+            let Some((before, after)) = rest.split_once(code.token.as_str()) else {
+                break;
+            };
+            out.push_str(before);
+            let known = left
+                .iter()
+                .position(|known| match (&known.value, &code.value) {
+                    (Some(known), Some(value)) => known.is_same(value),
+                    _ => known.original == code.original,
+                });
+            match known {
+                Some(at) => out.push_str(&left.remove(at).token),
+                None => out.push_str(&code.original),
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        out
     }
 
     /// How many lines the text has as rows of its file.
@@ -457,9 +551,34 @@ impl ProtectedText {
 
 /// Every literal to protect as `(byte start, literal, kind)`, in order.
 fn spans(text: &str) -> Vec<(usize, &str, Kind)> {
+    spans_by(|pattern| pattern.matches(text))
+}
+
+/// [`spans`], with the specifiers that say how a number is written.
+fn wide_spans(text: &str) -> Vec<(usize, &str, Kind)> {
+    static WIDE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        let written = r"(?:[+#,]|[-0]?\d+)?(?:\.\d+)?";
+        Regex::new(&format!(r"%(?:\d+\$)?(?:{written}[{JAVA_CONVERSIONS}]|%)"))
+            .expect("wide format pattern compiles")
+    });
+    let mut spans = spans_by(|pattern| match pattern {
+        Pattern::JavaFormat => WIDE_RE.find_iter(text),
+        _ => pattern.matches(text),
+    });
+    // "+10%,decreases" is prose.
+    spans.retain(|(start, literal, _)| {
+        let next = text[start + literal.len()..].chars().next();
+        !literal.starts_with("%,") || !next.is_some_and(char::is_lowercase)
+    });
+    spans
+}
+
+fn spans_by<'t>(
+    find: impl Fn(Pattern) -> regex::Matches<'static, 't>,
+) -> Vec<(usize, &'t str, Kind)> {
     let mut matches: Vec<(usize, &str, Kind)> = Vec::new();
     for pattern in Pattern::ALL {
-        for found in pattern.matches(text) {
+        for found in find(pattern) {
             let (start, end) = (found.start(), found.end());
             if matches
                 .iter()
@@ -643,8 +762,14 @@ fn spread(source: &str, translated: &str) -> String {
 }
 
 /// How a row goes to a model: [`protect`]ed, but with the percent signs its
-/// reader sees and without codes that colour it letter by letter.
+/// reader sees, with a number for each of several values, so that it can put
+/// them where they belong, and without codes that colour it letter by letter.
 pub fn shield(text: &str) -> ProtectedText {
+    shielded(text, false)
+}
+
+/// [`shield`]. `by_line`: the game fills in each line for itself.
+fn shielded(text: &str, by_line: bool) -> ProtectedText {
     if let Some(protected) = letterwise(text) {
         return ProtectedText {
             original: text.to_owned(),
@@ -654,7 +779,7 @@ pub fn shield(text: &str) -> ProtectedText {
             frame: None,
         };
     }
-    signed(text)
+    signed(text, by_line)
 }
 
 /// `text`, the lines of `original` as one, with what is around them.
@@ -662,23 +787,24 @@ pub(crate) fn framed(original: String, text: &str, frame: Frame) -> ProtectedTex
     ProtectedText {
         original,
         frame: Some(Box::new(frame)),
-        ..signed(text)
+        ..signed(text, true)
     }
 }
 
-/// [`protect`], but with percent signs as they show.
-fn signed(text: &str) -> ProtectedText {
-    let mut spans = spans(text);
+/// [`shielded`] for a text that is not coloured letter by letter.
+fn signed(text: &str, by_line: bool) -> ProtectedText {
+    let each = Values::Each { by_line };
+    let mut spans = wide_spans(text);
     let percents = spans.iter().filter(|span| span.1 == PERCENT).count();
     // A `%` on its own beside a `%%` could not be told from it on the way
     // back.
     let signs = text.matches('%').count();
     let in_spans: usize = spans.iter().map(|span| span.1.matches('%').count()).sum();
     if percents == 0 || signs != in_spans {
-        return tokenized(text, &spans, Shown::Tokens);
+        return tokenized(text, &spans, Shown::Tokens, each);
     }
     spans.retain(|span| span.1 != PERCENT);
-    let mut text = tokenized(text, &spans, Shown::Percents);
+    let mut text = tokenized(text, &spans, Shown::Percents, each);
     text.protected = text.protected.replace(PERCENT, "%");
     text
 }
@@ -689,16 +815,89 @@ fn signed(text: &str) -> ProtectedText {
 /// distinct literals of that kind; the number then identifies the literal,
 /// in first-appearance order, and repeats of one literal share one token.
 pub fn protect(text: &str) -> ProtectedText {
-    tokenized(text, &spans(text), Shown::Tokens)
+    tokenized(text, &spans(text), Shown::Tokens, Values::ByLiteral)
 }
 
-fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> ProtectedText {
-    let mut literals_by_kind: Vec<(Kind, Vec<&str>)> = Vec::new();
-    for &(_, original, kind) in matches {
+/// Which format specifiers have a token in common.
+#[derive(Clone, Copy)]
+enum Values {
+    /// Those that are written the same.
+    ByLiteral,
+    /// Those that show the same value.
+    Each { by_line: bool },
+}
+
+/// What the game puts at each of `spans`; `None` where that is no value.
+fn values_of(text: &str, spans: &[(usize, &str, Kind)], by_line: bool) -> Vec<Option<Value>> {
+    let (mut line, mut next, mut read) = (0, 0, 0);
+    let value = |&(start, literal, kind): &(usize, &str, Kind)| {
+        if by_line {
+            let breaks = text[read..start].matches('\n').count();
+            if breaks > 0 {
+                (line, next) = (line + breaks, 0);
+            }
+            read = start;
+        }
+        let form = literal.strip_prefix('%')?;
+        if kind != Kind::Arg || matches!(form, "%" | "n") {
+            return None;
+        }
+        let numbered = form.split_once('$');
+        let numbered = numbered.and_then(|(place, form)| Some((place.parse().ok()?, form)));
+        let (place, form) = numbered.unwrap_or_else(|| {
+            next += 1;
+            (next, form)
+        });
+        Some(Value {
+            line,
+            place,
+            form: form.to_owned(),
+            is_numbered: numbered.is_some(),
+        })
+    };
+    spans.iter().map(value).collect()
+}
+
+/// Whether `candidate` has the codes of `source`, and each value as often and
+/// written the same, in whatever order they stand. `by_line`: the game fills
+/// in each line for itself.
+pub fn has_same_codes(source: &str, candidate: &str, by_line: bool) -> bool {
+    let codes = |text: &str| {
+        let spans = wide_spans(text);
+        let values = values_of(text, &spans, by_line).into_iter();
+        let code = |(value, span): (Option<Value>, &(usize, &str, Kind))| match value {
+            Some(value) => format!("{}:%{}${}", value.line, value.place, value.form),
+            None => span.1.to_owned(),
+        };
+        let mut codes: Vec<String> = values.zip(&spans).map(code).collect();
+        codes.sort_unstable();
+        codes
+    };
+    codes(source) == codes(candidate)
+}
+
+fn tokenized(
+    text: &str,
+    matches: &[(usize, &str, Kind)],
+    shown: Shown,
+    values: Values,
+) -> ProtectedText {
+    let values = match values {
+        Values::ByLiteral => vec![None; matches.len()],
+        Values::Each { by_line } => values_of(text, matches, by_line),
+    };
+    // A value is told from others by its place, all else by how it is written.
+    let known = |at: usize| match &values[at] {
+        Some(value) => ("", value.line, value.place),
+        None => (matches[at].1, 0, 0),
+    };
+    let mut literals_by_kind: Vec<(Kind, Vec<_>)> = Vec::new();
+    for (at, &(_, _, kind)) in matches.iter().enumerate() {
+        let known = known(at);
         match literals_by_kind.iter_mut().find(|(k, _)| *k == kind) {
-            Some((_, seen)) if seen.contains(&original) => {}
-            Some((_, seen)) => seen.push(original),
-            None => literals_by_kind.push((kind, vec![original])),
+            Some((_, seen)) if seen.contains(&known) => {}
+            Some((_, seen)) => seen.push(known),
+            None => literals_by_kind.push((kind, vec![known])),
         }
     }
 
@@ -706,7 +905,7 @@ fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> Prote
     let mut placeholders = Vec::with_capacity(matches.len());
     let mut copied = 0;
     let mut chars_before = 0;
-    for &(start, original, kind) in matches {
+    for (at, &(start, original, kind)) in matches.iter().enumerate() {
         let literals = &literals_by_kind
             .iter()
             .find(|(k, _)| *k == kind)
@@ -717,7 +916,7 @@ fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> Prote
         } else {
             let number = literals
                 .iter()
-                .position(|l| *l == original)
+                .position(|l| *l == known(at))
                 .expect("literal")
                 + 1;
             format!("{{{{{}{number}}}}}", kind.as_str())
@@ -730,6 +929,7 @@ fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> Prote
             token,
             kind,
             position: chars_before,
+            value: values[at].clone(),
         });
         chars_before += original.chars().count();
         copied = start + original.len();
@@ -748,8 +948,8 @@ fn tokenized(text: &str, matches: &[(usize, &str, Kind)], shown: Shown) -> Prote
 
 /// A percent sign of `target` that a text with values must not have: the
 /// game reads `%p` as a value it does not know, can do nothing with one that
-/// stands alone, and shows the line raw. What `source` has too is left to
-/// whoever wrote it.
+/// stands alone or makes a number of what is none, and shows the line raw.
+/// What `source` has too is left to whoever wrote it.
 pub fn unreadable_format<'t>(source: &'t str, target: &'t str) -> Option<&'t str> {
     static SIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"%%|%(?:\d+\$)?[A-Za-z]|%").expect("percent sign pattern compiles")
@@ -765,7 +965,22 @@ pub fn unreadable_format<'t>(source: &'t str, target: &'t str) -> Option<&'t str
     if !given.iter().any(|c| JAVA_CONVERSIONS.contains(*c)) {
         return None;
     }
-    signs(target).find(|sign| kind(sign) != 's' && !given.contains(&kind(sign)))
+    let unknown = signs(target).find(|sign| kind(sign) != 's' && !given.contains(&kind(sign)));
+    unknown.or_else(|| {
+        // `%d day ago by %s` turned round without numbers.
+        let sources = values_of(source, &wide_spans(source), false);
+        let spans = wide_spans(target);
+        let values = values_of(target, &spans, false);
+        let mut misread = values.iter().zip(&spans).filter(|(value, _)| {
+            value.as_ref().is_some_and(|value| {
+                let mut given = sources.iter().flatten();
+                let given = given.find(|given| given.place == value.place);
+                kind(&value.form) != 's'
+                    && given.is_some_and(|given| kind(&given.form) != kind(&value.form))
+            })
+        });
+        misread.next().map(|(_, (_, literal, _))| *literal)
+    })
 }
 
 pub fn has_placeholder(text: &str) -> bool {

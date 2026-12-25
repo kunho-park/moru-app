@@ -33,6 +33,7 @@ fn picture(id: &str, words: bool) -> Drawn {
         id: id.into(),
         file: PICTURES.into(),
         key: id.into(),
+        also: Vec::new(),
         width,
         height,
         image: Arc::new(move || image.clone()),

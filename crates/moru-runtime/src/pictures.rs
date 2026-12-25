@@ -1,14 +1,20 @@
-//! The pictures of a job's map: as a run reads them, and as a copy of the
-//! map has them, with the job's translation drawn in.
+//! The pictures of a job, as a run reads them and with the job's translation
+//! drawn in: those on the map items of a map, and those a modpack's menus and
+//! guide books show.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use moru_core::archive::{self, Overlay};
+use moru_core::handlers::file_name;
 use moru_core::output::RefusedRow;
+use moru_core::scanner::ScanResult;
 use moru_core::scene::Shown;
+use moru_core::textures::{Rgba, id_of};
 use moru_core::world::PICTURES;
 use moru_core::world::patch::Patch;
 use moru_core::world::pictures::{
@@ -17,6 +23,7 @@ use moru_core::world::pictures::{
 use moru_picture::{Canvas, Fonts, Image, Outcome, Piece, redraw};
 use moru_translate::JobDir;
 use moru_translate::pictures::{Drawn, Read, Readings};
+use moru_translate::run::PackFacts;
 
 use crate::lettering::{Lettering, Look};
 
@@ -61,9 +68,17 @@ pub fn readings_dir(data: &Path) -> PathBuf {
     data.join("pictures")
 }
 
-/// The pictures of the map at `path` for a run to read; `name` is what the
-/// map is called.
-pub fn drawn(path: &Path, name: &str) -> Result<Vec<Drawn>, String> {
+/// The pictures a scan found, for a run to read. `overlay` is what the scan
+/// read some files as.
+pub fn drawn(scan: &ScanResult, overlay: Option<&Arc<Overlay>>) -> Result<Vec<Drawn>, String> {
+    let name = PackFacts::of(scan).name;
+    match scan.map {
+        Some(_) => on_maps(Path::new(&scan.modpack_path), &name),
+        None => Ok(in_files(scan, &name, overlay)),
+    }
+}
+
+fn on_maps(map: &Path, name: &str) -> Result<Vec<Drawn>, String> {
     let drawn = |(picture, pixels): (MapPicture, MapPixels)| {
         let place = match picture.places.is_empty() {
             true => format!("on a map item in the map \"{name}\""),
@@ -78,6 +93,7 @@ pub fn drawn(path: &Path, name: &str) -> Result<Vec<Drawn>, String> {
         Drawn {
             file: PICTURES.to_owned(),
             key: picture.id.clone(),
+            also: Vec::new(),
             width: pixels.width,
             height: pixels.height,
             coarse: true,
@@ -87,7 +103,73 @@ pub fn drawn(path: &Path, name: &str) -> Result<Vec<Drawn>, String> {
             image: Arc::new(move || image(&pixels)),
         }
     };
-    Ok(pictures(path)?.into_iter().map(drawn).collect())
+    Ok(pictures(map)?.into_iter().map(drawn).collect())
+}
+
+/// Pictures that are the same are one, read once.
+fn in_files(scan: &ScanResult, name: &str, overlay: Option<&Arc<Overlay>>) -> Vec<Drawn> {
+    let root: Arc<Path> = Path::new(&scan.modpack_path).into();
+    let mods = scan.mods.iter();
+    let mods: HashMap<&str, &str> = mods
+        .filter_map(|jar| Some((jar.path.as_str(), jar.name.as_deref()?)))
+        .collect();
+    let mut drawn: Vec<Drawn> = Vec::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for texture in &scan.textures {
+        let place = match seen.entry(&texture.id) {
+            Entry::Occupied(first) => {
+                drawn[*first.get()].also.push(texture.path.clone());
+                continue;
+            }
+            Entry::Vacant(place) => place,
+        };
+        place.insert(drawn.len());
+        let place = match archive::split_member(&texture.path) {
+            Some((jar, member)) => {
+                let owner = mods.get(jar).copied().unwrap_or_else(|| file_name(jar));
+                format!("on a screen of \"{owner}\", in {member}")
+            }
+            None => format!(
+                "in the menus of the modpack \"{name}\", in {}",
+                texture.path
+            ),
+        };
+        let (root, path, overlay) = (root.clone(), texture.path.clone(), overlay.cloned());
+        drawn.push(Drawn {
+            id: texture.id.clone(),
+            file: texture.path.clone(),
+            key: texture.id.clone(),
+            also: Vec::new(),
+            width: texture.width,
+            height: texture.height,
+            coarse: texture.coarse,
+            place,
+            shown: Vec::new(),
+            // One that went away meanwhile has nothing to read.
+            image: Arc::new(move || {
+                let png = archive::read_path_over(&root, &path, overlay.as_deref()).ok();
+                png.and_then(|png| open(&png)).unwrap_or(Image {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![[0; 4]],
+                })
+            }),
+        });
+    }
+    drawn
+}
+
+fn open(png: &[u8]) -> Option<Image> {
+    let Rgba {
+        width,
+        height,
+        pixels,
+    } = Rgba::read(png)?;
+    Some(Image {
+        width,
+        height,
+        pixels,
+    })
 }
 
 fn image(pixels: &MapPixels) -> Image {
@@ -98,13 +180,36 @@ fn image(pixels: &MapPixels) -> Image {
     }
 }
 
+/// A picture as somebody sees it.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// As a PNG file.
+    pub png: Vec<u8>,
+}
+
 /// A picture with its translation drawn in.
 pub struct Redrawn {
-    pub pixels: MapPixels,
-    /// What the map items it is on get.
-    pub tiles: Vec<MapTile>,
+    pub now: Now,
     /// The rows whose words are not in it, and why.
     pub left: Vec<RefusedRow>,
+}
+
+/// What is new for whatever shows the picture; nothing when it stays as it
+/// was.
+pub enum Now {
+    OnMaps(MapPixels, Vec<MapTile>),
+    /// A PNG and the files it is for.
+    InFiles(Vec<u8>, Vec<String>),
+}
+
+impl Now {
+    pub fn png(self) -> Result<Vec<u8>, String> {
+        match self {
+            Now::OnMaps(pixels, _) => pixels.png(),
+            Now::InFiles(png, _) => Ok(png),
+        }
+    }
 }
 
 /// Where the fonts for words in pictures are kept, and whether missing ones
@@ -133,12 +238,17 @@ fn look(read: &Read, piece: &Piece) -> Look {
     }
 }
 
-/// The pictures of a job's map with what was read in them, open to be drawn
-/// as often as their rows change.
+/// The pictures of a job with what was read in them, open to be drawn as
+/// often as their rows change.
 pub struct Gallery {
-    pictures: Vec<(MapPicture, MapPixels)>,
+    from: From,
     readings: Readings,
     lettering: Lettering,
+}
+
+enum From {
+    Map(Vec<(MapPicture, MapPixels)>),
+    Pack(PathBuf, Option<Arc<Overlay>>),
 }
 
 impl Gallery {
@@ -146,8 +256,15 @@ impl Gallery {
     /// can't be had fails nothing: words that need it stay as they are.
     pub fn open(job: &JobDir, readings: Readings, fonts: FontShelf<'_>) -> Result<Self, String> {
         let record = &job.record;
-        let mut pictures = pictures(Path::new(&record.modpack))?;
-        pictures.retain(|(picture, _)| readings.read.contains_key(&picture.id));
+        let root = Path::new(&record.modpack);
+        let from = if record.options.map {
+            let mut pictures = pictures(root)?;
+            pictures.retain(|(picture, _)| readings.read.contains_key(&picture.id));
+            From::Map(pictures)
+        } else {
+            let overlay = crate::originals::lent(root, &record.source);
+            From::Pack(root.to_owned(), overlay)
+        };
         let looks = readings
             .read
             .values()
@@ -156,7 +273,7 @@ impl Gallery {
         let lettering = Lettering::prepare(data, &record.target, looks, offline, &|| false)
             .expect("nothing stops it");
         Ok(Gallery {
-            pictures,
+            from,
             readings,
             lettering,
         })
@@ -167,11 +284,20 @@ impl Gallery {
         self.lettering.is_whole()
     }
 
-    /// How the picture `id` looks in the map.
-    pub fn before(&self, id: &str) -> Option<&MapPixels> {
-        let mut pictures = self.pictures.iter();
-        let (_, pixels) = pictures.find(|(picture, _)| picture.id == id)?;
-        Some(pixels)
+    /// How the picture `id` looks in the game.
+    pub fn before(&self, id: &str) -> Option<Picture> {
+        let (width, height, png) = match &self.from {
+            From::Map(pictures) => {
+                let (_, pixels) = pictures.iter().find(|(picture, _)| picture.id == id)?;
+                (pixels.width, pixels.height, pixels.png().ok()?)
+            }
+            From::Pack(root, overlay) => {
+                let read = self.readings.read.get(id)?;
+                let png = file(root, overlay.as_deref(), id, read)?;
+                (read.width, read.height, png)
+            }
+        };
+        Some(Picture { width, height, png })
     }
 
     /// The picture `id` with what `text` has for the keys of its rows; `None`
@@ -181,28 +307,7 @@ impl Gallery {
         id: &str,
         text: impl Fn(&str) -> Option<&'t str>,
     ) -> Option<Redrawn> {
-        let at = self
-            .pictures
-            .iter()
-            .position(|(picture, _)| picture.id == id)?;
-        self.draw_at(at, &text)
-    }
-
-    /// All of them, one after another.
-    pub fn draw_all<'t>(
-        &mut self,
-        text: impl Fn(&str) -> Option<&'t str>,
-    ) -> impl Iterator<Item = Redrawn> {
-        (0..self.pictures.len()).filter_map(move |at| self.draw_at(at, &text))
-    }
-
-    fn draw_at<'t>(
-        &mut self,
-        at: usize,
-        text: &impl Fn(&str) -> Option<&'t str>,
-    ) -> Option<Redrawn> {
-        let (picture, before) = &self.pictures[at];
-        let read = &self.readings.read[&picture.id];
+        let read = self.readings.read.get(id)?;
         let mut texts = read.texts(text);
         if texts.iter().all(Option::is_none) {
             return None;
@@ -221,7 +326,19 @@ impl Gallery {
                 left.push(row(at, why));
             }
         }
-        let (after, outcomes) = letter(before, read, &texts, &mut self.lettering.fonts);
+        let fonts = &mut self.lettering.fonts;
+        let (now, outcomes) = match &self.from {
+            From::Map(pictures) => {
+                let (picture, before) = pictures.iter().find(|(picture, _)| picture.id == id)?;
+                let (after, outcomes) = on_map(before, read, &texts, fonts);
+                let tiles = picture.tiles_of(&after, before);
+                (Now::OnMaps(after, tiles), outcomes)
+            }
+            From::Pack(root, overlay) => {
+                let png = file(root, overlay.as_deref(), id, read)?;
+                in_file(png, read, &texts, fonts)?
+            }
+        };
         left.extend(outcomes.iter().enumerate().filter_map(|(at, outcome)| {
             let why = match outcome {
                 Outcome::NotFound => NOT_FOUND,
@@ -230,18 +347,56 @@ impl Gallery {
             };
             Some(row(at, why.to_owned()))
         }));
-        Some(Redrawn {
-            tiles: picture.tiles_of(&after, before),
-            left,
-            pixels: after,
-        })
+        Some(Redrawn { now, left })
+    }
+
+    /// All of them, one after another.
+    pub fn draw_all<'t>(
+        &mut self,
+        text: impl Fn(&str) -> Option<&'t str>,
+    ) -> impl Iterator<Item = Redrawn> {
+        let ids: Vec<String> = self.readings.read.keys().cloned().collect();
+        ids.into_iter().filter_map(move |id| self.draw(&id, &text))
     }
 }
 
 const NOT_FOUND: &str = "the letters of this text were not found in its picture";
 const NO_FONT: &str = "no font has the letters of this translation";
 
-fn letter(
+/// The file of the picture `id`, unless it is another one by now.
+fn file(root: &Path, overlay: Option<&Overlay>, id: &str, read: &Read) -> Option<Vec<u8>> {
+    let png = archive::read_path_over(root, &read.file, overlay).ok()?;
+    (id_of(&png) == id).then_some(png)
+}
+
+fn in_file(
+    png: Vec<u8>,
+    read: &Read,
+    texts: &[Option<&str>],
+    fonts: &mut Fonts,
+) -> Option<(Now, Vec<Outcome>)> {
+    let old = open(&png)?;
+    let canvas = Canvas {
+        image: &old,
+        plate: None,
+        nearest: None,
+        coarse: read.coarse,
+    };
+    let (new, outcomes) = redraw(&canvas, &read.reading, texts, fonts);
+    if new == old {
+        return Some((Now::InFiles(png, Vec::new()), outcomes));
+    }
+    let new = Rgba {
+        width: new.width,
+        height: new.height,
+        pixels: new.pixels,
+    };
+    let files = std::iter::once(&read.file).chain(&read.also);
+    let now = Now::InFiles(new.png(), files.cloned().collect());
+    Some((now, outcomes))
+}
+
+fn on_map(
     before: &MapPixels,
     read: &Read,
     texts: &[Option<&str>],
@@ -270,4 +425,120 @@ fn letter(
         ..*before
     };
     (after, outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use moru_core::archive::{NewMember, write_zip};
+    use moru_core::scanner::Scanner;
+
+    use super::*;
+
+    /// Two mods often ship the same screen; it is read and paid for once, and
+    /// both get what is drawn.
+    #[test]
+    fn a_picture_in_two_places_is_read_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("Anvil Pack");
+        let picture = |shade: u8| Rgba {
+            width: 64,
+            height: 64,
+            pixels: vec![[shade, 90, 90, 255]; 64 * 64],
+        };
+        for (path, shade) in [
+            ("config/fancymenu/assets/a.png", 10),
+            ("config/fancymenu/assets/b.png", 200),
+            ("kubejs/assets/x/textures/gui/a.png", 10),
+        ] {
+            let path = pack.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, picture(shade).png()).unwrap();
+        }
+        let scan = |overlay: Option<&Overlay>| {
+            let scanner = Scanner::new("en_us", "ko_kr", &[]).with_pictures(true);
+            match overlay {
+                Some(overlay) => scanner.scan_over(&pack, overlay),
+                None => scanner.scan(&pack),
+            }
+            .unwrap()
+        };
+        let found = drawn(&scan(None), None).unwrap();
+        let [first, second] = &found[..] else {
+            panic!("{} pictures", found.len());
+        };
+        let mut files = first.also.clone();
+        files.push(first.file.clone());
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                "config/fancymenu/assets/a.png",
+                "kubejs/assets/x/textures/gui/a.png"
+            ]
+        );
+        assert_eq!(first.id, first.key);
+        assert_eq!((first.image)().pixels[0], [10, 90, 90, 255]);
+        assert_eq!(second.file, "config/fancymenu/assets/b.png");
+        assert_eq!(
+            second.place,
+            "in the menus of the modpack \"Anvil Pack\", in config/fancymenu/assets/b.png"
+        );
+
+        // While a translation is in the game, the pictures are what they were.
+        let mut overlay = Overlay::default();
+        let before = picture(77).png();
+        overlay.insert("config/fancymenu/assets/b.png".into(), Some(before));
+        let scan = scan(Some(&overlay));
+        let overlay = Arc::new(overlay);
+        let found = drawn(&scan, Some(&overlay)).unwrap();
+        assert_eq!((found[1].image)().pixels[0], [77, 90, 90, 255]);
+    }
+
+    #[test]
+    fn a_picture_of_a_mod_is_named_for_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("pack/mods");
+        fs::create_dir_all(&mods).unwrap();
+        let mut picture = Rgba {
+            width: 160,
+            height: 32,
+            pixels: vec![[60, 60, 60, 255]; 160 * 32],
+        };
+        // "EXIT EXIT" in dots of two pixels.
+        const LETTERS: [[u8; 7]; 4] = [
+            [31, 16, 16, 30, 16, 16, 31],
+            [17, 10, 4, 4, 4, 10, 17],
+            [14, 4, 4, 4, 4, 4, 14],
+            [31, 4, 4, 4, 4, 4, 4],
+        ];
+        for (at, letter) in LETTERS.iter().chain(&LETTERS).enumerate() {
+            for (x, y) in (0..14).flat_map(|y| (0..10).map(move |x| (x, y))) {
+                if letter[y / 2] >> (4 - x / 2) & 1 == 1 {
+                    let left = 10 + at * 14 + at / 4 * 8;
+                    picture.pixels[(y + 9) * 160 + left + x] = [240, 240, 240, 255];
+                }
+            }
+        }
+        let png = picture.png();
+        let members = [
+            (
+                "fabric.mod.json",
+                &br#"{"id": "anvil", "name": "Anvil Works"}"#[..],
+            ),
+            ("assets/anvil/textures/gui/title.png", &png),
+        ];
+        let members = members.map(|(name, data)| NewMember {
+            name,
+            data,
+            deflate: false,
+        });
+        fs::write(mods.join("anvil.jar"), write_zip(&members).unwrap()).unwrap();
+        let scanner = Scanner::new("en_us", "ko_kr", &[]).with_pictures(true);
+        let scan = scanner.scan(&temp.path().join("pack")).unwrap();
+        let found = drawn(&scan, None).unwrap();
+        assert_eq!(
+            found[0].place,
+            "on a screen of \"Anvil Works\", in assets/anvil/textures/gui/title.png"
+        );
+    }
 }

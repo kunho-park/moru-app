@@ -60,6 +60,10 @@ pub struct MapPatched {
     pub unmatched: usize,
     /// Rows of the map the patch says nothing about.
     pub missing: usize,
+    /// Map items that got a new picture.
+    pub pictures: usize,
+    /// Pictures of the patch the map has no place for.
+    pub pictures_unmatched: usize,
     /// Rows whose translation the map can't take.
     pub refused: Vec<RefusedRow>,
     /// Texts the map keeps whatever is translated.
@@ -117,6 +121,7 @@ pub fn export_map(
     } = world::translate(
         source,
         &files,
+        &[],
         &destination,
         &record.source,
         &record.target,
@@ -310,6 +315,8 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
         copied,
         unmatched,
         missing,
+        pictures,
+        pictures_unmatched,
         ..
     } = patch::apply(map, &patch, &destination)?;
     Ok(MapPatched {
@@ -318,6 +325,8 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
         translated: copied.translated,
         unmatched,
         missing,
+        pictures,
+        pictures_unmatched,
         refused: copied.refused,
         left: copied.left,
         dropped: copied.dropped,

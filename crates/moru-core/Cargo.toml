@@ -13,7 +13,6 @@ default = ["native"]
 # Files, threads, SQLite and the script parser written in C. Without it a map
 # can still be read and written in memory, as moru-wasm does in a browser.
 native = [
-    "dep:base64",
     "dep:png",
     "dep:rayon",
     "dep:rusqlite",
@@ -26,7 +25,7 @@ native = [
 ]
 
 [dependencies]
-base64 = { workspace = true, optional = true }
+base64.workspace = true
 flate2.workspace = true
 indexmap.workspace = true
 json5 = "1.3"

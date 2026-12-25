@@ -16,7 +16,7 @@ use super::nbt::Tag;
 use super::patch::mark;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
-use super::region::{self, Unread};
+use super::region::{self, Slot, Unread};
 use super::resources::Resources;
 use super::save::{Held, Reader, Save, SaveFile};
 use super::scenes;
@@ -138,7 +138,7 @@ pub(super) struct Scanned {
 }
 
 /// The dimension a region file belongs to, as its rows are listed.
-fn dimension(path: &str) -> Option<(String, (i64, i64))> {
+pub(super) fn dimension(path: &str) -> Option<(String, (i64, i64))> {
     let (folder, name) = path.rsplit_once('/')?;
     let at = region::region_at(name)?;
     let (parent, kind) = folder.rsplit_once('/').unwrap_or(("", folder));
@@ -844,50 +844,28 @@ fn region_file<O: Observer>(
 ) -> Result<Read, ControlledScanError> {
     let path = &save.files[document.file].path;
     let slots = region::slots(bytes);
+    let chunks = chunks(reader, path, at, bytes, &slots, |chunk, nbt| {
+        observer.check()?;
+        let piece = Piece {
+            kind: document.kind,
+            path,
+            version: save.version,
+            id: SiteId {
+                chunk,
+                ..document.id()
+            },
+        };
+        Ok::<_, ControlledScanError>(nbt.and_then(|nbt| match piece.visit(nbt, None) {
+            Ok((found, _)) => Ok((chunk, found)),
+            Err(_) => Err(Unread::Damaged),
+        }))
+    })?;
     let mut read = Read {
         regions: 1,
-        chunks: slots.len(),
+        chunks: chunks.len(),
         documents: 1,
         ..Read::default()
     };
-    // Chunks too large for a record have files of their own.
-    let mut external = BTreeMap::new();
-    for slot in &slots {
-        if slot.record(bytes).is_ok_and(|record| record.external) {
-            let index = external_file(save, path, at, slot.index);
-            if let Some(data) = index.and_then(|index| reader.read(index).ok()) {
-                external.insert(slot.index, data);
-            }
-        }
-    }
-    let chunks: Vec<Result<(usize, Found), Unread>> = slots
-        .par_iter()
-        .with_min_len(16)
-        .map_init(Vec::new, |buffer, slot| {
-            observer.check()?;
-            let nbt = slot.record(bytes).and_then(|record| {
-                if record.external {
-                    let data = external.get(&slot.index).ok_or(Unread::Damaged)?;
-                    region::inflate(record.compression, data, buffer)
-                } else {
-                    record.nbt(buffer)
-                }
-            });
-            let piece = Piece {
-                kind: document.kind,
-                path,
-                version: save.version,
-                id: SiteId {
-                    chunk: slot.index,
-                    ..document.id()
-                },
-            };
-            Ok::<_, ControlledScanError>(nbt.and_then(|nbt| match piece.visit(nbt, None) {
-                Ok((found, _)) => Ok((slot.index, found)),
-                Err(_) => Err(Unread::Damaged),
-            }))
-        })
-        .collect::<Result<_, _>>()?;
     let mut all = Found::default();
     let mut touched = Vec::new();
     for chunk in chunks {
@@ -906,6 +884,43 @@ fn region_file<O: Observer>(
     }
     read.keep(&document, path, all, touched);
     Ok(read)
+}
+
+/// What `look` makes of each of these chunks of the region file at `path`: it
+/// gets the chunk's number and its NBT, or why that can't be read.
+pub(super) fn chunks<T: Send, E: Send>(
+    reader: &mut Reader<'_>,
+    path: &str,
+    at: (i64, i64),
+    bytes: &[u8],
+    slots: &[Slot],
+    look: impl Fn(usize, Result<&[u8], Unread>) -> Result<T, E> + Sync + Send,
+) -> Result<Vec<T>, E> {
+    // Chunks too large for a record have files of their own.
+    let mut external = BTreeMap::new();
+    for slot in slots {
+        if slot.record(bytes).is_ok_and(|record| record.external) {
+            let index = external_file(reader.save(), path, at, slot.index);
+            if let Some(data) = index.and_then(|index| reader.read(index).ok()) {
+                external.insert(slot.index, data);
+            }
+        }
+    }
+    slots
+        .par_iter()
+        .with_min_len(16)
+        .map_init(Vec::new, |buffer, slot| {
+            let nbt = slot.record(bytes).and_then(|record| {
+                if record.external {
+                    let data = external.get(&slot.index).ok_or(Unread::Damaged)?;
+                    region::inflate(record.compression, data, buffer)
+                } else {
+                    record.nbt(buffer)
+                }
+            });
+            look(slot.index, nbt)
+        })
+        .collect()
 }
 
 /// The `.mcc` file beside the region at `path`.

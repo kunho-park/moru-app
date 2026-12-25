@@ -13,6 +13,8 @@ use flate2::{
 };
 use xxhash_rust::xxh32::xxh32;
 
+use super::nbt;
+
 const SECTOR: usize = 4096;
 const HEADER: usize = 2 * SECTOR;
 /// A location holds its size in one byte.
@@ -110,6 +112,18 @@ impl Slot {
 }
 
 impl<'a> Record<'a> {
+    /// Whether the chunk is one of Java 1.18 or later, as far as its first
+    /// bytes tell: before, there was a `Level` around all of it, and its
+    /// entities could be in there, too.
+    pub fn is_bare(&self) -> bool {
+        const HEAD: usize = 512;
+        let mut head = [0; HEAD];
+        !self.external
+            && self.compression == 2
+            && ZlibDecoder::new(self.data).read_exact(&mut head).is_ok()
+            && nbt::first_names(&head).any(|name| matches!(name, b"Status" | b"xPos"))
+    }
+
     /// The chunk's NBT, into `buffer` when it has to be inflated.
     pub fn nbt<'b>(&self, buffer: &'b mut Vec<u8>) -> Result<&'b [u8], Unread>
     where

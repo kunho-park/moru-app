@@ -31,6 +31,7 @@ fn shared_as(world: &World, translation: impl Fn(&str, &str) -> Option<String>) 
     let copy = translate(
         &world.root,
         &files,
+        &[],
         &world.out.join("direct"),
         PAIR.0,
         PAIR.1,

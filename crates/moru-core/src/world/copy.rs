@@ -11,6 +11,7 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use super::pictures::{self, MapTile};
 use super::plan::{self, Left};
 use super::region;
 use super::resources::{is_own_font, with_letters};
@@ -36,6 +37,16 @@ type Files = Vec<(String, Vec<u8>)>;
 const LARGE: u64 = if cfg!(test) { 1 } else { 64 } * 1024 * 1024;
 /// What [`io::copy`] reads of a file at once.
 const FILE_PIECE: usize = 8 * 1024;
+
+/// What a copy has instead of its source's own.
+#[derive(Clone, Copy)]
+pub(super) struct Changes<'c> {
+    pub files: &'c [FileOutput],
+    /// Of two for one map item the later counts.
+    pub tiles: &'c [MapTile],
+    /// The source's language and the copy's.
+    pub locales: (&'c str, &'c str),
+}
 
 /// What [`super::translate`] made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -88,15 +99,14 @@ impl Stage for InMemory {
 pub(super) fn write_to(
     save: &Save,
     scanned: &Scanned,
-    files: &[FileOutput],
+    changes: Changes<'_>,
     name: &str,
-    locales: (&str, &str),
     out: impl Write + Seek,
     observer: &impl Observer,
 ) -> Result<Copied> {
     let unwritable = |error: io::Error| format!("world-destination: {error}");
     let stage = InMemory::default();
-    let mut done = translated(save, scanned, files, &stage, locales, observer)?;
+    let mut done = translated(save, scanned, changes, &stage, observer)?;
     if save.outer().is_some() {
         let mut inner = Cursor::new(room_for(save.packed()));
         archive_copy(save, &stage, &done.changed, name, &mut inner, observer)
@@ -135,12 +145,12 @@ impl Done {
 fn translated(
     save: &Save,
     scanned: &Scanned,
-    files: &[FileOutput],
+    changes: Changes<'_>,
     stage: &dyn Stage,
-    locales: (&str, &str),
     observer: &impl Observer,
 ) -> Result<Done> {
-    let rows: BTreeMap<&str, &FileOutput> = files
+    let rows: BTreeMap<&str, &FileOutput> = changes
+        .files
         .iter()
         .filter(|file| plan::is_rows(&file.source_path))
         .map(|file| (file.source_path.as_str(), file))
@@ -151,7 +161,7 @@ fn translated(
     let mut unwritable = HashSet::new();
     loop {
         let (answers, refused) = scanned.plan.answers(&translated, &unwritable);
-        let mut written = rewrite(save, scanned, &answers, stage, observer)?;
+        let mut written = rewrite(save, scanned, &answers, changes.tiles, stage, observer)?;
         let texts = texts(save, scanned, &answers, &mut written.refused)?;
         let before = unwritable.len();
         unwritable.extend(written.refused);
@@ -159,7 +169,7 @@ fn translated(
             stage.clear()?;
             continue;
         }
-        let language = resource_pack(save, files, texts, stage, locales, &mut written.dropped)?;
+        let language = resource_pack(save, changes, texts, stage, &mut written.dropped)?;
         return Ok(Done {
             changed: written.changed.into_iter().chain(language).collect(),
             translated: scanned.plan.used(&translated, &refused),
@@ -175,28 +185,36 @@ struct Written {
     dropped: BTreeSet<String>,
 }
 
-/// Write every file with translated text into `stage`.
+/// Write every file with translated text or other cells into `stage`.
 fn rewrite(
     save: &Save,
     scanned: &Scanned,
     answers: &Answers,
+    tiles: &[MapTile],
     stage: &dyn Stage,
     observer: &impl Observer,
 ) -> Result<Written> {
     // A zipped data pack is one file with many documents. The world's resource
     // pack has more to be put into it.
     let own = scan::resources(save);
-    let mut files: BTreeMap<usize, Vec<&Touched>> = BTreeMap::new();
+    let mut files: BTreeMap<usize, (Vec<&Touched>, Option<&MapTile>)> = BTreeMap::new();
     for touched in &scanned.touched {
         if own == Some(touched.document.file) {
             continue;
         }
-        files
-            .entry(touched.document.file)
-            .or_default()
-            .push(touched);
+        let (documents, _) = files.entry(touched.document.file).or_default();
+        documents.push(touched);
     }
-    let files: Vec<(usize, Vec<&Touched>)> = files.into_iter().collect();
+    let items = match tiles.is_empty() {
+        true => BTreeMap::new(),
+        false => pictures::files(save),
+    };
+    for tile in tiles {
+        let file = items.get(&tile.map);
+        let file = file.ok_or_else(|| pictures::missing(tile.map))?;
+        files.entry(*file).or_default().1 = Some(tile);
+    }
+    let files: Vec<_> = files.into_iter().collect();
     let size = |index: usize| save.files[index].size;
     let sizes = files.iter().map(|(index, _)| size(*index));
     let tally = Tally::new(observer, CopyStep::Translate, sizes.sum());
@@ -206,14 +224,20 @@ fn rewrite(
         .par_iter()
         .map_init(
             || save.reader(),
-            |reader, (index, touched)| {
+            |reader, (index, (touched, tile))| {
                 let path = &save.files[*index].path;
                 let bytes = reader
                     .read(*index)
                     .map_err(|error| format!("world-changed: {path}: {error}"))?;
+                let painted = match tile {
+                    Some(tile) => pictures::repainted(&bytes, tile, save.version)
+                        .map_err(|error| format!("world-changed: {path}: {error}"))?,
+                    None => None,
+                };
                 let mut refuse = |found: Found| lock(&refused).extend(found.refused);
-                let written = match (touched.as_slice(), touched[0].document.kind) {
-                    (documents, _) if documents[0].document.member.is_some() => {
+                let kind = touched.first().map(|touched| touched.document.kind);
+                let written = match (touched.as_slice(), kind) {
+                    (documents @ [first, ..], _) if first.document.member.is_some() => {
                         pack(save, path, bytes, documents, answers, &mut refuse)?.map(
                             |(bytes, names)| {
                                 lock(&dropped).extend(names);
@@ -221,12 +245,21 @@ fn rewrite(
                             },
                         )
                     }
-                    ([region], Kind::Region { at }) => {
+                    ([region], Some(Kind::Region { at })) => {
                         region_file(save, reader, region, at, bytes, answers, &mut refuse)?
                     }
                     (documents, _) => {
-                        document(save, path, &bytes, documents[0], answers, &mut refuse)?
-                            .map(|bytes| vec![(path.clone(), bytes)])
+                        // A map item can have both, a picture and the names
+                        // of banners.
+                        let bytes = painted.as_deref().unwrap_or(&bytes);
+                        let named = match documents {
+                            [first, ..] => {
+                                document(save, path, bytes, first, answers, &mut refuse)?
+                            }
+                            [] => None,
+                        };
+                        let new = named.or(painted);
+                        new.map(|bytes| vec![(path.clone(), bytes)])
                     }
                 };
                 let mut changed = Vec::new();
@@ -659,12 +692,16 @@ impl Fresh {
 /// in the save.
 fn resource_pack(
     save: &Save,
-    files: &[FileOutput],
+    changes: Changes<'_>,
     texts: BTreeMap<String, Vec<u8>>,
     stage: &dyn Stage,
-    (source, target): (&str, &str),
     dropped: &mut BTreeSet<String>,
 ) -> Result<Option<String>> {
+    let Changes {
+        files,
+        locales: (source, target),
+        ..
+    } = changes;
     let Some(index) = scan::resources(save) else {
         return Ok(None);
     };
@@ -734,9 +771,10 @@ fn resource_pack(
     Ok(Some(path.clone()))
 }
 
-/// The letters of everything that is translated.
+/// The letters of everything that is translated and written, not painted.
 fn letters(files: &[FileOutput]) -> HashSet<char> {
-    let new = files.iter().flat_map(|file| {
+    let written = |file: &&FileOutput| file.source_path != plan::PICTURES;
+    let new = files.iter().filter(written).flat_map(|file| {
         let new = file.full.iter();
         new.filter(|(key, text)| file.source.get(*key) != Some(text))
     });

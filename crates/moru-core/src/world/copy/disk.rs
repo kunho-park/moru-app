@@ -7,9 +7,9 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{Content, Copied, Result, Stage, archive_copy, translated, wrap};
+use super::{Changes, Content, Copied, Result, Stage, archive_copy, translated, wrap};
 use crate::cause::at;
-use crate::output::{FileOutput, publish_new_directory};
+use crate::output::publish_new_directory;
 use crate::parallel::*;
 use crate::progress::Inventory;
 use crate::world::save::Save;
@@ -86,9 +86,8 @@ pub(in crate::world) fn place(save: &Save, destination: &Path) -> Result<PathBuf
 pub(in crate::world) fn write(
     save: &Save,
     scanned: &Scanned,
-    files: &[FileOutput],
+    changes: Changes<'_>,
     destination: PathBuf,
-    locales: (&str, &str),
     wrote: Wrote<'_>,
 ) -> Result<Copied> {
     let parent = destination.parent().unwrap_or(&destination);
@@ -112,7 +111,7 @@ pub(in crate::world) fn write(
         root: root.clone(),
         wrote,
     };
-    let mut done = translated(save, scanned, files, &stage, locales, &Inventory)?;
+    let mut done = translated(save, scanned, changes, &stage, &Inventory)?;
 
     if zipped {
         // Unpacked beside the original, the folder must not be the original.

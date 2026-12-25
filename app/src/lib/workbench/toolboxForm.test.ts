@@ -119,7 +119,7 @@ test('diagnostic JSON is checked against the actual input format', () => {
 
 test('scan options use localized labels in every display language', () => {
   for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
-    for (const name of ['source', 'target', 'hardcoded', 'modpack_path', 'cache_dir', 'timings', 'json']) {
+    for (const name of ['source', 'target', 'code', 'modpack_path', 'cache_dir', 'timings', 'json']) {
       expect(toolboxCopy(locale).field('scan', name)).not.toBe(name);
     }
   }

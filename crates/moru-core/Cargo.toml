@@ -13,17 +13,20 @@ default = ["native"]
 # Files, threads, SQLite and the script parser written in C. Without it a map
 # can still be read and written in memory, as moru-wasm does in a browser.
 native = [
+    "code-text",
+    "dep:atomicwrites",
     "dep:base64",
     "dep:png",
-    "dep:rayon",
     "dep:rusqlite",
+    "dep:rustix",
     "dep:tempfile",
-    "dep:toml",
     "dep:tree-sitter",
     "dep:tree-sitter-javascript",
     "dep:tree-sitter-typescript",
     "regex/perf",
 ]
+# Finding the text in a mod's code, which the game mod does by itself too.
+code-text = ["dep:rayon", "dep:toml"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -50,10 +53,10 @@ xxhash-rust.workspace = true
 zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-atomicwrites = "0.4.4"
+atomicwrites = { version = "0.4.4", optional = true }
 
 [lints]
 workspace = true

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use moru_core::glossary::GlossaryStore;
-use moru_core::jar::HardcodedMod;
 use moru_translate::budget::Metered;
 use moru_translate::model::fallback::{ChainRole, FallbackModel};
 use moru_translate::model::probe::Probe;
@@ -523,7 +522,7 @@ pub(super) struct Translated {
     /// Source files it could not read.
     pub(super) unsupported: Vec<String>,
     /// Mods whose classes hold display text.
-    pub(super) hardcoded: Vec<HardcodedMod>,
+    pub(super) hardcoded: Vec<Hardcoded>,
 }
 
 /// A role's models, asked with one call first when nobody asked for the run.

@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{ControlledScanError, Inventory, Observer};
-use crate::jar::HardcodedVerdict;
+use crate::jar::CodeMod;
 use crate::parsers::Entries;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 9;
+const SCHEMA: u32 = 10;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +57,14 @@ pub struct MemberRecord {
     pub manual_review: Vec<String>,
 }
 
+/// What a jar's classes hold, and the source language whose files were read
+/// beside them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRecord {
+    pub locale: String,
+    pub mods: Vec<CodeMod>,
+}
+
 /// One archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveRecord {
@@ -76,7 +84,7 @@ pub struct ArchiveRecord {
     pub members: Option<Vec<MemberRecord>>,
     /// What the jar's classes hold; None until a scan reads them.
     #[serde(default)]
-    pub hardcoded: Option<HardcodedVerdict>,
+    pub code: Option<CodeRecord>,
 }
 
 impl ArchiveRecord {
@@ -185,9 +193,9 @@ impl ScanCache {
             Option<String>,
             Vec<String>,
             Option<usize>,
-            Option<HardcodedVerdict>,
+            Option<CodeRecord>,
         );
-        let Ok((path, stored, digest, mod_ids, mod_name, namespaces, count, hardcoded)) =
+        let Ok((path, stored, digest, mod_ids, mod_name, namespaces, count, code)) =
             serde_json::from_slice::<Header>(&bytes)
         else {
             return Ok(None);
@@ -222,7 +230,7 @@ impl ScanCache {
             mod_name,
             namespaces,
             members,
-            hardcoded,
+            code,
         }))
     }
 
@@ -260,7 +268,7 @@ impl ScanCache {
                 &record.mod_name,
                 &record.namespaces,
                 record.members.as_ref().map(Vec::len),
-                &record.hardcoded,
+                &record.code,
             );
             if !write_line(&mut writer, &header) {
                 return Ok(());

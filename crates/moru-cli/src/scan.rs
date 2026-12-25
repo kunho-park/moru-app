@@ -16,7 +16,7 @@ pub struct Args {
     pub json: bool,
     pub cache_dir: Option<PathBuf>,
     pub timings: bool,
-    pub hardcoded: bool,
+    pub code: bool,
 }
 
 /// The report, sorted so the same modpack always prints the same.
@@ -135,18 +135,19 @@ fn print_report(report: &Value) {
     if !map.is_null() {
         print_map(map);
     }
-    if let Some(mods) = report["hardcoded"].as_array() {
-        println!("[hardcoded] ({})", mods.len());
+    if let Some(mods) = report["code"].as_array() {
+        println!("[code] ({})", mods.len());
         for found in mods {
+            let texts = items(&found["texts"]);
             println!(
-                "  {} {} version={} count={}",
-                text(&found["mod_id"]),
+                "  {} {} version={} texts={}",
+                text(&found["id"]),
                 text(&found["jar"]),
                 text(&found["version"]),
-                text(&found["count"])
+                texts.len()
             );
-            for string in items(&found["strings"]) {
-                println!("    [{}] {}", text(&string["kind"]), text(&string["text"]));
+            for found in texts {
+                println!("    [{}] {}", text(&found["use"]), text(&found["text"]));
             }
         }
     }
@@ -221,31 +222,15 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         cache_dir: args.cache_dir.clone(),
     };
     let (result, timings) = Scanner::new(&args.source, &args.target, &[])
-        .with_hardcoded_text(args.hardcoded)
+        .with_code_text(args.code)
         .scan_with(&args.modpack, &options)
         .map_err(|error| format!("scan failed: {error}"))?;
     let mut report = report(&result);
     if let Some(map) = &result.map {
         report["map"] = json!(map);
     }
-    if args.hardcoded {
-        report["hardcoded"] = result
-            .hardcoded
-            .iter()
-            .map(|found| {
-                json!({
-                    "mod_id": found.mod_id,
-                    "jar": found.jar,
-                    "version": found.version,
-                    "count": found.count,
-                    "strings": found.strings.iter().map(|string| json!({
-                        "text": string.text,
-                        "class": string.class_name,
-                        "kind": string.kind,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
+    if args.code {
+        report["code"] = json!(result.code);
     }
     if args.json {
         println!(

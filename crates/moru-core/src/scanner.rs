@@ -28,14 +28,14 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::archive::{self, Archive};
 use crate::glossary::vanilla;
 use crate::handlers::{self, Handler};
-use crate::jar::{self, HardcodedMod, HardcodedVerdict};
+use crate::jar::{CodeMod, code_text};
 use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
 pub(crate) use crate::progress::{Inventory, Observer};
 use crate::scene::Scene;
 use crate::structured::RowRule;
 use crate::text;
 use crate::world::{self, MapInfo};
-use cache::{ArchiveRecord, MemberRecord, ScanCache, Stamp};
+use cache::{ArchiveRecord, CodeRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
 
 pub use crate::handlers::PACK_ROOTS;
@@ -276,9 +276,9 @@ pub struct ScanResult {
     pub total_source_files: usize,
     pub total_target_files: usize,
     pub total_paired: usize,
-    /// Mod jars whose classes hold display text no language file reaches,
-    /// in scan order. Empty unless the scanner looked at classes.
-    pub hardcoded: Vec<HardcodedMod>,
+    /// Mods with text in their code, in scan order. Empty unless the scanner
+    /// looked for it.
+    pub code: Vec<CodeMod>,
     /// What was scanned, when it is a map and not a modpack.
     pub map: Option<MapInfo>,
     /// What a map knows of where its rows show; empty for a modpack.
@@ -613,17 +613,6 @@ fn stem(name: &str) -> &str {
     }
 }
 
-/// The id a jar's findings go by: its first declared id, else its first
-/// asset namespace, else its file name without the extension.
-fn primary_mod_id(record: &ArchiveRecord, jar_name: &str) -> String {
-    record
-        .mod_ids
-        .first()
-        .or(record.namespaces.first())
-        .cloned()
-        .unwrap_or_else(|| stem(jar_name).to_owned())
-}
-
 /// Loader and version tags trimmed off a jar name.
 static CLEAN_MOD_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[-_](?:forge|fabric|quilt|neoforge|mc|v?\d).*")
@@ -825,7 +814,7 @@ struct Outcome {
     cache_key: Option<String>,
     cached: bool,
     members_read: usize,
-    hardcoded: Option<HardcodedMod>,
+    code: Vec<CodeMod>,
 }
 
 pub(crate) fn entries_for(
@@ -855,7 +844,7 @@ pub struct Scanner {
     source_locale: String,
     target_locale: String,
     mod_blacklist: BTreeSet<String>,
-    hardcoded: bool,
+    code_text: bool,
 }
 
 impl Scanner {
@@ -868,15 +857,15 @@ impl Scanner {
                 .filter(|entry| !entry.trim().is_empty())
                 .map(|entry| normalize_mod_id(entry))
                 .collect(),
-            hardcoded: false,
+            code_text: false,
         }
     }
 
-    /// Also read mod jars' classes for display text no language file
-    /// reaches ([`ScanResult::hardcoded`]). The verdict is kept with each
-    /// archive's cache record, so an unchanged jar is read once.
-    pub fn with_hardcoded_text(mut self, on: bool) -> Self {
-        self.hardcoded = on;
+    /// Also look for text in the code of mods ([`ScanResult::code`]). What is
+    /// found is kept with each archive's cache record, so an unchanged jar is
+    /// read once.
+    pub fn with_code_text(mut self, on: bool) -> Self {
+        self.code_text = on;
         self
     }
 
@@ -1022,7 +1011,7 @@ impl Scanner {
             result.translation_files.extend(read.files);
             result.mods.extend(read.jar);
             result.excluded_mods.extend(read.excluded);
-            result.hardcoded.extend(read.hardcoded);
+            result.code.extend(read.code);
             keep.extend(read.cache_key);
         }
 
@@ -1070,7 +1059,7 @@ impl Scanner {
             total_source_files: 0,
             total_target_files: 0,
             total_paired: 0,
-            hardcoded: Vec::new(),
+            code: Vec::new(),
             map: None,
             scenes: Vec::new(),
             language_resolution: HashMap::new(),
@@ -1407,7 +1396,7 @@ impl Scanner {
             .get_with(rel, stamp, fingerprint, observer)?
             .filter(|record| record.members.is_some() || blacklisted(record).is_some());
         let wants_classes = |record: &ArchiveRecord| {
-            self.hardcoded && kind == ArchiveKind::ModJar && blacklisted(record).is_none()
+            self.code_text && kind == ArchiveKind::ModJar && blacklisted(record).is_none()
         };
         let mut record = match cached {
             // A record from a scan that did not read classes, or read them
@@ -1415,9 +1404,9 @@ impl Scanner {
             Some(mut record)
                 if wants_classes(&record)
                     && record
-                        .hardcoded
+                        .code
                         .as_ref()
-                        .is_none_or(|verdict| verdict.locale != self.source_locale) =>
+                        .is_none_or(|code| code.locale != self.source_locale) =>
             {
                 read.cached = true;
                 let opened = match checked {
@@ -1425,8 +1414,7 @@ impl Scanner {
                     None => Archive::open(&path),
                 };
                 if let Ok(mut zip) = opened {
-                    record.hardcoded =
-                        Some(self.hardcoded_verdict(&mut zip, &record, &jar_name, observer)?);
+                    record.code = Some(self.read_code(&mut zip, observer)?);
                     observer.check()?;
                     cache.put_with(&record, fingerprint, observer)?;
                 }
@@ -1451,7 +1439,7 @@ impl Scanner {
                     mod_name: None,
                     namespaces: Vec::new(),
                     members: None,
-                    hardcoded: None,
+                    code: None,
                 };
                 if kind == ArchiveKind::ModJar {
                     let mut names = Vec::new();
@@ -1520,8 +1508,7 @@ impl Scanner {
                     }
                     record.members = Some(claimed);
                     if wants_classes(&record) {
-                        record.hardcoded =
-                            Some(self.hardcoded_verdict(&mut zip, &record, &jar_name, observer)?);
+                        record.code = Some(self.read_code(&mut zip, observer)?);
                     }
                 }
                 observer.check()?;
@@ -1537,19 +1524,18 @@ impl Scanner {
             read.excluded = Some(ExcludedMod { mod_id, jar_name });
             return Ok(read);
         }
-        if let Some(verdict) = record.hardcoded.take().filter(|verdict| {
-            self.hardcoded
-                && kind == ArchiveKind::ModJar
-                && verdict.count > 0
-                && verdict.locale == self.source_locale
-        }) {
-            read.hardcoded = Some(HardcodedMod {
-                mod_id: primary_mod_id(&record, &jar_name),
-                jar: rel.to_owned(),
-                version: verdict.version,
-                strings: verdict.strings,
-                count: verdict.count,
-            });
+        if self.code_text
+            && kind == ArchiveKind::ModJar
+            && let Some(code) = record.code.take()
+            && code.locale == self.source_locale
+        {
+            read.code = code.mods;
+            for found in &mut read.code {
+                found.jar = match found.jar.as_str() {
+                    "" => rel.to_owned(),
+                    inside => archive::member_path(rel, inside),
+                };
+            }
         }
         if kind == ArchiveKind::ModJar && record.members.as_ref().is_some_and(|m| !m.is_empty()) {
             read.jar = Some(ModJar {
@@ -1585,28 +1571,17 @@ impl Scanner {
         Ok(read)
     }
 
-    /// What `zip`'s classes hold; the version is read only for a jar that
-    /// hardcodes something, since reports are made per mod version.
-    fn hardcoded_verdict<R: Read + Seek, O: Observer>(
+    fn read_code<R: Read + Seek, O: Observer>(
         &self,
         zip: &mut Archive<R>,
-        record: &ArchiveRecord,
-        jar_name: &str,
         observer: &O,
-    ) -> Result<HardcodedVerdict, ControlledScanError> {
+    ) -> Result<CodeRecord, ControlledScanError> {
         let interrupted = || observer.check().is_err();
-        let (strings, count) = jar::find_hardcoded(zip, &self.source_locale, &interrupted)
+        let mods = code_text::find(zip, &self.source_locale, &interrupted)
             .ok_or(ControlledScanError::Interrupted)?;
-        let version = if count > 0 {
-            jar::hardcoded::declared_version(zip, &primary_mod_id(record, jar_name))
-        } else {
-            None
-        };
-        Ok(HardcodedVerdict {
-            strings,
-            count,
-            version,
+        Ok(CodeRecord {
             locale: self.source_locale.clone(),
+            mods,
         })
     }
 

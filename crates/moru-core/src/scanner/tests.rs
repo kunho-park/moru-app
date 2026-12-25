@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use super::*;
-use crate::archive::{NewMember, write_zip};
+use crate::archive::{Archive, NewMember, write_zip};
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1225,40 +1225,37 @@ fn control_is_distinct_from_invalid_input_or_an_unparseable_file() {
     assert!(scan.file(path).unwrap().parse_error.is_some());
 }
 
-const BOOK_PAGE: &str =
-    r#"{"text":"The captain went down to the seabed at dawn and has not come back up."}"#;
-
-fn class_jar(path: &Path, version: &str) {
-    let class = crate::jar::class_file::fixtures::literal_class(&[BOOK_PAGE, "pages"]);
-    let toml = format!("[[mods]]\nmodId=\"books\"\nversion=\"{version}\"\n");
-    let data = write_zip(&[
-        NewMember {
-            name: "META-INF/mods.toml",
-            data: toml.as_bytes(),
+/// The sample mod whose code has text, as `version`.
+fn code_jar(path: &Path, version: &str) {
+    const SAMPLE: &[u8] = include_bytes!("../../tests/fixtures/code/sample.jar");
+    let mut zip = Archive::from_bytes(SAMPLE.to_vec()).unwrap();
+    let toml = format!("[[mods]]\nmodId=\"sample\"\nversion=\"{version}\"\n");
+    let mut files = vec![("META-INF/mods.toml".to_owned(), toml.into_bytes())];
+    for name in [
+        "assets/sample/lang/en_us.json",
+        "META-INF/jarjar/inner.jar",
+        "sample/Shown.class",
+    ] {
+        files.push((name.to_owned(), zip.read(name).unwrap().unwrap()));
+    }
+    let members: Vec<NewMember> = files
+        .iter()
+        .map(|(name, data)| NewMember {
+            name,
+            data,
             deflate: true,
-        },
-        NewMember {
-            name: "assets/books/lang/en_us.json",
-            data: br#"{"item.books.log": "Logbook"}"#,
-            deflate: true,
-        },
-        NewMember {
-            name: "com/example/books/Pages.class",
-            data: &class,
-            deflate: true,
-        },
-    ])
-    .unwrap();
+        })
+        .collect();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, data).unwrap();
+    fs::write(path, write_zip(&members).unwrap()).unwrap();
 }
 
 #[test]
-fn hardcoded_text_is_read_once_and_kept_with_the_jar_record() {
+fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let jar = root.path().join("mods/books-2.0.jar");
-    class_jar(&jar, "2.0");
+    let jar = root.path().join("mods/sample-2.0.jar");
+    code_jar(&jar, "2.0");
     zip(
         &root.path().join("mods/plain.jar"),
         &[("assets/plain/lang/en_us.json", LANG)],
@@ -1267,72 +1264,83 @@ fn hardcoded_text_is_read_once_and_kept_with_the_jar_record() {
         cache_dir: Some(cache.path().into()),
     };
     let plain = Scanner::new("en_us", "ko_kr", &[]);
-    let classes = Scanner::new("en_us", "ko_kr", &[]).with_hardcoded_text(true);
+    let code = Scanner::new("en_us", "ko_kr", &[]).with_code_text(true);
     let scan = |scanner: &Scanner| {
         scanner
             .scan_controlled(root.path(), &options, &|| false, &|_| {})
             .unwrap()
     };
 
-    // A scan that does not read classes reports nothing and caches no verdict.
     let (without, _) = scan(&plain);
-    assert!(without.hardcoded.is_empty());
-    // The next one reads classes from the cached archive and keeps the verdict.
-    let (found, timing) = scan(&classes);
+    assert!(without.code.is_empty());
+    // The next one looks into the archives it knows already.
+    let (found, timing) = scan(&code);
     assert_eq!(timing.archives_cached, 2);
-    assert_eq!(found.hardcoded.len(), 1);
-    let books = &found.hardcoded[0];
+    let mods: Vec<_> = found
+        .code
+        .iter()
+        .map(|found| (&*found.id, found.version.as_deref(), &*found.jar))
+        .collect();
     assert_eq!(
-        (
-            books.mod_id.as_str(),
-            books.jar.as_str(),
-            books.version.as_deref(),
-            books.count
-        ),
-        ("books", "mods/books-2.0.jar", Some("2.0"), 1)
+        mods,
+        [
+            ("sample", Some("2.0"), "mods/sample-2.0.jar"),
+            (
+                "inner",
+                Some("0.3"),
+                "mods/sample-2.0.jar!/META-INF/jarjar/inner.jar"
+            ),
+        ]
     );
-    assert_eq!(
-        books.strings[0].text,
-        "The captain went down to the seabed at dawn and has not come back up."
-    );
-    // Everything else matches a scan that never looked at classes.
+    let coupled = "Only Minecarts can be coupled";
+    assert!(found.code[0].texts.iter().any(|text| text.text == coupled));
+    // Everything else is as in a scan that did not look.
     assert_eq!(
         ScanResult {
-            hardcoded: Vec::new(),
+            code: Vec::new(),
             ..found.clone()
         },
         without
     );
 
-    // A hit answers from the record: an edited verdict comes back as written.
+    // What is known comes from the record, as it is written there.
     let record = cache_record(
         cache.path(),
-        &ScanCache::key("mods/books-2.0.jar", Stamp::of(&jar).unwrap()),
+        &ScanCache::key("mods/sample-2.0.jar", Stamp::of(&jar).unwrap()),
     );
     let stored = fs::read_to_string(&record).unwrap();
-    assert!(stored.contains("seabed"));
-    fs::write(&record, stored.replace("seabed", "harbour")).unwrap();
-    let (again, timing) = scan(&classes);
+    assert!(stored.contains(coupled));
+    fs::write(&record, stored.replace(coupled, "From the record")).unwrap();
+    let (again, timing) = scan(&code);
     assert_eq!(timing.archives_cached, 2);
-    assert!(again.hardcoded[0].strings[0].text.contains("harbour"));
-    // A scan without classes ignores a kept verdict.
-    assert!(scan(&plain).0.hardcoded.is_empty());
+    assert!(
+        again.code[0]
+            .texts
+            .iter()
+            .any(|text| text.text == "From the record")
+    );
+    assert!(scan(&plain).0.code.is_empty());
 
-    // A new jar is read again.
-    class_jar(&jar, "2.1");
-    let (changed, timing) = scan(&classes);
+    // A new jar is looked through again.
+    code_jar(&jar, "2.1");
+    let (changed, timing) = scan(&code);
     assert_eq!(timing.archives_cached, 1);
-    assert_eq!(changed.hardcoded[0].version.as_deref(), Some("2.1"));
-    assert!(changed.hardcoded[0].strings[0].text.contains("seabed"));
+    assert_eq!(changed.code[0].version.as_deref(), Some("2.1"));
+    assert!(
+        changed.code[0]
+            .texts
+            .iter()
+            .any(|text| text.text == coupled)
+    );
 }
 
 #[test]
-fn hardcoded_reading_stops_with_the_scan() {
+fn looking_through_code_stops_with_the_scan() {
     let root = tempfile::tempdir().unwrap();
-    class_jar(&root.path().join("mods/books.jar"), "1.0");
+    code_jar(&root.path().join("mods/sample.jar"), "1.0");
     let reading = std::sync::atomic::AtomicBool::new(false);
     let stopped = Scanner::new("en_us", "ko_kr", &[])
-        .with_hardcoded_text(true)
+        .with_code_text(true)
         .scan_controlled(
             root.path(),
             &ScanOptions::default(),

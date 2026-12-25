@@ -6,7 +6,14 @@ use crate::{Align, Colour, Face, Image, Piece, Reading, Role, Weight};
 pub type Rgb = [u8; 3];
 
 pub const WHITE: Rgb = [255; 3];
+pub const BLACK: Rgb = [0; 3];
+pub const RED: Rgb = [200, 30, 30];
 pub const BLUE: Rgb = [40, 70, 180];
+pub const GREEN: Rgb = [40, 110, 60];
+pub const YELLOW: Rgb = [240, 230, 40];
+pub const ORANGE: Rgb = [250, 160, 30];
+/// Nothing here has it but what is drawn in it.
+pub const PINK: Rgb = [230, 20, 220];
 
 impl Image {
     pub fn painted(width: u32, height: u32, colour: impl Fn(u32, u32) -> [u8; 4]) -> Self {
@@ -56,6 +63,12 @@ impl Image {
     }
 }
 
+/// How much the channel two colours are least alike in differs.
+pub fn apart([r, g, b, _]: [u8; 4], other: Rgb) -> u32 {
+    let channels = [r, g, b].into_iter().zip(other);
+    channels.map(|(a, b)| a.abs_diff(b).into()).max().unwrap()
+}
+
 /// The same at the same place on every run.
 fn noise(x: u32, y: u32) -> u8 {
     let mixed =
@@ -97,7 +110,60 @@ pub fn words(text: &'static str, x: f32, y: f32, square: f32, colour: Rgb) -> Le
     }
 }
 
+/// A word in every look there is.
+pub fn looks(text: &'static str, (x, y): (f32, f32)) -> Vec<(&'static str, Lettering)> {
+    let plain = words(text, x, y, 2.0, WHITE);
+    let raised = Lettering {
+        outline: Some((BLACK, 1.0)),
+        depth: Some((RED, (0.0, 3.0))),
+        ..plain.clone()
+    };
+    let outlined = Lettering {
+        outline: Some((BLACK, 2.0)),
+        ..plain.clone()
+    };
+    let shadowed = Lettering {
+        depth: Some((BLACK, (2.0, 2.0))),
+        ..plain.clone()
+    };
+    let banded = Lettering {
+        fill: vec![YELLOW, ORANGE, RED],
+        ..plain.clone()
+    };
+    let tilted = Lettering {
+        angle: 12.0,
+        ..plain.clone()
+    };
+    // Between pixels.
+    let soft = |one: &Lettering| Lettering {
+        soft: true,
+        square: 2.4,
+        ..one.clone()
+    };
+    vec![
+        ("soft", soft(&plain)),
+        ("soft outlined", soft(&outlined)),
+        ("soft shadowed", soft(&shadowed)),
+        ("soft raised", soft(&raised)),
+        ("soft banded", soft(&banded)),
+        ("soft tilted", soft(&tilted)),
+        ("plain", plain),
+        ("outlined", outlined),
+        ("shadowed", shadowed),
+        ("raised", raised),
+        ("banded", banded),
+        ("tilted", tilted),
+    ]
+}
+
 impl Lettering {
+    /// All it is drawn in.
+    pub fn colours(&self) -> Vec<Rgb> {
+        let sides = [self.outline.map(|(c, _)| c), self.depth.map(|(c, _)| c)];
+        let sides = sides.into_iter().flatten();
+        self.fill.iter().copied().chain(sides).collect()
+    }
+
     /// Every square of its letters, by column and row, and how many there
     /// are of both.
     fn squares(&self) -> (Vec<(usize, usize)>, usize, usize) {

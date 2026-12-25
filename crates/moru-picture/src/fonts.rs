@@ -55,8 +55,10 @@ pub(crate) struct Style {
 pub(crate) struct Line {
     pub path: Option<Path>,
     pub width: f32,
-    /// From the top of its letters to the bottom, from the baseline.
+    /// From the top of its letters to where most of them end, and to the end
+    /// of the tails of a few.
     pub top: f32,
+    pub foot: f32,
     pub bottom: f32,
     /// How much its strokes are thickened, for want of a bolder font.
     pub fat: f32,
@@ -168,7 +170,7 @@ impl Fonts {
             FontRef::from_index(own.data.as_ref(), 0).is_ok_and(|font| {
                 let map = font.charmap();
                 text.chars()
-                    .all(|c| c.is_whitespace() || map.map(c).is_some())
+                    .all(|c| c.is_whitespace() || is_unseen(c) || map.map(c).is_some())
             })
         };
         self.own
@@ -202,6 +204,7 @@ impl Fonts {
         let mut shaped = Shaped {
             layout: builder.build(text),
             size,
+            wide: text.chars().any(is_wide),
         };
         shaped.layout.break_all_lines(None);
         shaped.is_whole(text).then_some(shaped)
@@ -210,7 +213,7 @@ impl Fonts {
 
 /// Whether a character only says how others are joined, broken, turned or
 /// drawn, and is nothing to see itself.
-fn is_unseen(c: char) -> bool {
+pub(crate) fn is_unseen(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{feff}'
         | '\u{180b}'..='\u{180f}'
@@ -222,9 +225,23 @@ fn is_unseen(c: char) -> bool {
     )
 }
 
+/// Whether a letter fills a square, as those of Chinese, Japanese and Korean
+/// do.
+fn is_wide(c: char) -> bool {
+    matches!(c,
+        '\u{1100}'..='\u{11ff}'
+        | '\u{2e80}'..='\u{9fff}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}'
+    )
+}
+
 pub(crate) struct Shaped {
     layout: Layout<()>,
     pub size: f32,
+    /// Whether it has letters that fill a square.
+    pub wide: bool,
 }
 
 impl Shaped {
@@ -256,7 +273,9 @@ impl Shaped {
         let whole = self.layout.width();
         if self.layout.len() < count {
             let (mut low, mut high) = (whole / count as f32 * 0.8, whole);
-            while high - low > self.size * 0.05 {
+            // Halved so often, a line as wide as a picture is right to a
+            // part of a pixel.
+            for _ in 0..12 {
                 let middle = (low + high) / 2.0;
                 self.layout.break_all_lines(Some(middle));
                 match self.layout.len() <= count {
@@ -276,6 +295,7 @@ impl Shaped {
 
 fn outline(line: &parley::Line<'_, ()>) -> Line {
     let mut pen = Pen::default();
+    let mut feet: Vec<f32> = Vec::new();
     let (mut width, mut fat) = (0.0f32, 0.0);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyphs) = item else {
@@ -288,17 +308,24 @@ fn outline(line: &parley::Line<'_, ()>) -> Line {
         }
         let mut at = glyphs.offset();
         for glyph in glyphs.glyphs() {
-            (pen.x, pen.y) = (at + glyph.x, glyph.y);
+            (pen.x, pen.y, pen.foot) = (at + glyph.x, glyph.y, f32::MIN);
             at += glyph.advance;
-            hand.draw(glyph.id, &mut pen);
+            if hand.draw(glyph.id, &mut pen) {
+                feet.push(pen.foot);
+            }
         }
         width = width.max(at);
     }
     let path = pen.path.finish();
     let ink = path.as_ref().map(|path| path.bounds());
+    feet.sort_by(f32::total_cmp);
     Line {
         width: ink.map_or(width, |ink| ink.right()),
         top: ink.map_or(0.0, |ink| ink.top()),
+        foot: feet
+            .get(feet.len().saturating_sub(1) / 2)
+            .copied()
+            .unwrap_or(0.0),
         bottom: ink.map_or(0.0, |ink| ink.bottom()),
         path,
         fat,
@@ -342,13 +369,17 @@ struct Pen {
     path: PathBuilder,
     x: f32,
     y: f32,
+    /// How far down the glyph reaches.
+    foot: f32,
     /// How many lines it drew.
     strokes: usize,
 }
 
 impl Pen {
-    fn at(&self, x: f32, y: f32) -> (f32, f32) {
-        (self.x + x, self.y - y)
+    fn at(&mut self, x: f32, y: f32) -> (f32, f32) {
+        let (x, y) = (self.x + x, self.y - y);
+        self.foot = self.foot.max(y);
+        (x, y)
     }
 }
 

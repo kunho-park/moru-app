@@ -2,10 +2,12 @@
 //! is known to the pixel what has to come out.
 
 mod font;
+mod gone;
 mod picture;
 mod set;
 
-use crate::{Canvas, Face, Fonts, Image};
+use crate::set::{Boxes, olds};
+use crate::{Canvas, Face, Fonts, Image, Outcome, Reading, fill, redraw};
 
 fn fonts() -> Fonts {
     let mut fonts = Fonts::new(false);
@@ -21,4 +23,21 @@ fn plain(image: &Image) -> Canvas<'_> {
         nearest: None,
         coarse: false,
     }
+}
+
+/// `image` with all that `reading` tells of taken out and nothing set.
+fn taken_out(image: &Image, reading: &Reading, plate: Option<&Image>) -> Image {
+    let mut boxes = Boxes::of(image, &reading.pieces);
+    boxes.goes.fill(true);
+    let olds = olds(image, &reading.pieces, &boxes);
+    assert_eq!(olds.len(), reading.pieces.len(), "letters found");
+    let olds: Vec<_> = olds.iter().map(|(_, old)| old).collect();
+    let mut out = image.clone();
+    fill::clear(&mut out, &olds, plate);
+    out
+}
+
+fn set(image: &Image, reading: &Reading, texts: &[&str]) -> (Image, Vec<Outcome>) {
+    let texts: Vec<Option<&str>> = texts.iter().map(|text| Some(*text)).collect();
+    redraw(&plain(image), reading, &texts, &mut fonts())
 }

@@ -1,0 +1,398 @@
+//! New letters: what they look like, where they are, and when there are none.
+
+use super::font::BLANK;
+use super::picture::*;
+use super::{fonts, plain, set};
+use crate::find::find;
+use crate::frame::Frame;
+use crate::{Align, Canvas, Colour, Face, Fonts, Image, Outcome, redraw};
+
+const SIZE: (u32, u32) = (170, 70);
+
+fn grounds() -> [(&'static str, Image); 2] {
+    [
+        ("one colour", Image::flat(SIZE.0, SIZE.1, BLUE)),
+        ("nothing", Image::clear(SIZE.0, SIZE.1)),
+    ]
+}
+
+/// How many pixels of two pictures are plainly not alike. What is hardly to
+/// be seen through has no colour to compare.
+fn unlike(one: &Image, other: &Image) -> usize {
+    let shown = |[r, g, b, a]: [u8; 4]| [r, g, b, 255].map(|c| u32::from(c) * u32::from(a) / 255);
+    let far = |(x, y): &(u32, u32)| {
+        let both = shown(one.at(*x, *y))
+            .into_iter()
+            .zip(shown(other.at(*x, *y)));
+        both.map(|(a, b)| a.abs_diff(b)).max() > Some(60)
+    };
+    one.unlike(other).filter(far).count()
+}
+
+fn height(outcome: Outcome) -> f32 {
+    match outcome {
+        Outcome::Set { height, .. } => height,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn letters_no_font_can_draw_leave_the_picture_as_it_is() {
+    let one = words("HOTEL", 20.0, 10.0, 2.0, WHITE);
+    let two = words("MILL", 20.0, 40.0, 2.0, WHITE);
+    let (nameless, known) = (BLANK.to_string(), format!("나무{BLANK}"));
+    for (ground, plate) in grounds() {
+        let image = plate.clone().with(&[&one, &two]);
+        let read = reading(&image, &[&one, &two]);
+        for coarse in [false, true] {
+            let canvas = Canvas {
+                coarse,
+                ..plain(&image)
+            };
+            // Not at hand, one of them not at hand, and known by name alone.
+            for text in ["漢字", "나무 漢", &nameless, &known] {
+                let (out, outcomes) = redraw(&canvas, &read, &[Some(text), None], &mut fonts());
+                assert_eq!(outcomes, [Outcome::NoFont, Outcome::Kept], "{text:?}");
+                assert!(out == image, "{text:?} on {ground}");
+
+                let texts = [Some(text), Some("다리")];
+                let (out, outcomes) = redraw(&canvas, &read, &texts, &mut fonts());
+                assert_eq!(outcomes[0], Outcome::NoFont, "{text:?}");
+                height(outcomes[1]);
+                let alone = [None, texts[1]];
+                let (beside, _) = redraw(&canvas, &read, &alone, &mut fonts());
+                assert!(
+                    out == beside,
+                    "{text:?} on {ground}, beside one that is set"
+                );
+            }
+            // No font at all.
+            let texts = [Some("나무"), Some("다리")];
+            let (out, outcomes) = redraw(&canvas, &read, &texts, &mut Fonts::new(false));
+            assert_eq!(outcomes, [Outcome::NoFont; 2]);
+            assert!(out == image, "without any font on {ground}");
+        }
+    }
+}
+
+#[test]
+fn a_piece_nothing_is_asked_for_stays_byte_for_byte() {
+    let one = words("HOTEL", 20.0, 20.0, 2.0, WHITE);
+    let image = Image::textured(SIZE.0, SIZE.1).with(&[&one]);
+    let mut read = reading(&image, &[&one]);
+    read.pieces[0].text = "HOTEL ".into();
+    for text in [None, Some(""), Some(" \n"), Some("HOTEL"), Some("\u{200b}")] {
+        let (out, outcomes) = redraw(&plain(&image), &read, &[text], &mut fonts());
+        assert_eq!(outcomes, [Outcome::Kept], "{text:?}");
+        assert!(out == image, "{text:?}");
+    }
+    // Fewer texts than pieces ask for nothing either.
+    assert_eq!(
+        redraw(&plain(&image), &read, &[], &mut fonts()).1,
+        [Outcome::Kept]
+    );
+
+    read.pieces[0].color = Colour(PINK);
+    let (out, outcomes) = set(&image, &read, &["나무"]);
+    assert_eq!(outcomes, [Outcome::NotFound], "a colour that is nowhere");
+    assert!(out == image);
+}
+
+#[test]
+fn characters_without_a_shape_change_nothing() {
+    let one = words("HOTEL", 20.0, 20.0, 2.0, WHITE);
+    let image = Image::flat(SIZE.0, SIZE.1, BLUE).with(&[&one]);
+    let read = reading(&image, &[&one]);
+    for coarse in [false, true] {
+        let canvas = Canvas {
+            coarse,
+            ..plain(&image)
+        };
+        let set = |text: &str| redraw(&canvas, &read, &[Some(text)], &mut fonts());
+        let (truth, outcome) = set("나무 다리");
+        for text in [
+            "나무\t다리\r",
+            "나\u{200b}무 \u{7}다리",
+            " 나무 다리\u{feff}\n",
+        ] {
+            let (out, its) = set(text);
+            assert_eq!(its, outcome, "{text:?}");
+            assert!(out == truth, "{text:?}");
+        }
+    }
+}
+
+/// Set in the font it was drawn in, a text comes out as if it had been drawn
+/// there from the start.
+#[test]
+fn the_same_letters_come_out_as_they_were_drawn() {
+    let of = |text: &'static str, one: &Lettering| Lettering {
+        text,
+        ..one.clone()
+    };
+    for (ground, plate) in grounds() {
+        for square in [2.0, 3.0] {
+            let one = words("HOTEL", 20.0, 12.0, square, WHITE);
+            let looks = looks("HOTEL", one.at).into_iter();
+            let mut cases: Vec<(String, Lettering, &str)> = looks
+                .filter(|(look, _)| !look.contains("soft") && *look != "tilted")
+                .map(|(look, one)| (look.into(), Lettering { square, ..one }, "MELON"))
+                .collect();
+            for align in [Align::Left, Align::Center, Align::Right] {
+                let two = Lettering {
+                    align,
+                    ..of("HOTEL\nMOON", &one)
+                };
+                cases.push((format!("{align:?}"), two, "MILL\nHELLO"));
+            }
+            cases.push(("tail".into(), of("Tp MOON", &one), "MELON"));
+            cases.push(("to a tail".into(), one, "Tp LI"));
+            for (case, old, text) in cases {
+                let image = plate.clone().with(&[&old]);
+                let mut new = of(text, &old);
+                let ([left, _, right, _], [l, _, r, _]) = (old.bounds(), new.bounds());
+                new.at.0 += match old.align {
+                    Align::Left => 0.0,
+                    Align::Center => (left + right - l - r) / 2.0,
+                    Align::Right => right - r,
+                };
+                let truth = plate.clone().with(&[&new]);
+                let (out, outcomes) = set(&image, &reading(&image, &[&old]), &[text]);
+                assert!((height(outcomes[0]) - 10.0 * square).abs() < 0.1, "{case}");
+                // Where a shadow turns a corner there are ways to draw it.
+                let off = unlike(&out, &truth);
+                let corners = match old.depth.is_some() || old.outline.is_some() {
+                    true => truth.unlike(&plate).count() / 10,
+                    false => 0,
+                };
+                assert!(off <= corners, "{case} on {ground}: {off} pixels");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_line_and_a_shadow_are_measured() {
+    for (ground, plate) in grounds() {
+        for (square, soft) in [(2.0, false), (3.0, false), (1.7, true), (2.4, true)] {
+            let one = Lettering {
+                soft,
+                ..words("HOTEL", 20.0, 20.0, square, WHITE)
+            };
+            for (line, by) in [
+                (0.0, (0.0, 0.0)),
+                (square * 0.6, (0.0, 0.0)),
+                (0.0, (square, square)),
+                (0.0, (-square, -square)),
+                (1.0, (0.0, square + 1.0)),
+                (1.0, (square * 0.7, 0.0)),
+            ] {
+                let one = Lettering {
+                    outline: (line > 0.0).then_some((BLACK, line)),
+                    depth: (by != (0.0, 0.0)).then_some((RED, by)),
+                    ..one.clone()
+                };
+                let image = plate.clone().with(&[&one]);
+                let piece = one.piece(&image);
+                let frame = Frame::of(&piece, image.width, image.height);
+                let look = find(&image, &piece, &frame, &[], &[]).unwrap().look;
+                let case = format!("{line} and {by:?} at {square} on {ground}: {look:?}");
+
+                let (colour, width) = look.outline.unwrap_or((BLACK, 0.0));
+                assert!((width - line).abs() < 0.6, "{case}");
+                assert!(apart([0, 0, 0, 255], colour) < 30, "{case}");
+                let (colour, (dx, dy)) = look.depth.unwrap_or((RED, (0.0, 0.0)));
+                assert!((dx - by.0).abs() < 0.9 && (dy - by.1).abs() < 0.9, "{case}");
+                let [r, g, b] = RED;
+                assert!(apart([r, g, b, 255], colour) < 40, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn colours_go_from_the_top_to_the_bottom() {
+    let one = Lettering {
+        fill: vec![YELLOW, RED],
+        ..words("HOTEL", 20.0, 15.0, 3.0, WHITE)
+    };
+    let image = Image::textured(SIZE.0, SIZE.1).with(&[&one]);
+    for coarse in [false, true] {
+        let canvas = Canvas {
+            coarse,
+            ..plain(&image)
+        };
+        let read = reading(&image, &[&one]);
+        let (out, _) = redraw(&canvas, &read, &[Some("나무 다리")], &mut fonts());
+        let rows = |colour: Rgb| -> Vec<u32> {
+            let all = (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
+            let like = all.filter(|(x, y)| apart(out.at(*x, *y), colour) < 12);
+            like.map(|(_, y)| y).collect()
+        };
+        let (yellow, red) = (rows(YELLOW), rows(RED));
+        assert!(
+            yellow.len() > 60 && red.len() > 60,
+            "{} {}",
+            yellow.len(),
+            red.len()
+        );
+        assert!(yellow.iter().max() < red.iter().min());
+    }
+}
+
+#[test]
+fn a_text_may_have_more_or_fewer_lines_than_before() {
+    let plate = Image::flat(SIZE.0, SIZE.1, BLUE);
+    let (one, two) = (
+        words("THE MOON HOTEL", 10.0, 25.0, 1.5, WHITE),
+        words("THE MOON\nHOTEL", 10.0, 10.0, 2.0, WHITE),
+    );
+    let long = &"나무 다리 마을 ".repeat(4);
+    // How many rows of letters there are, one after the other.
+    let lines = |image: &Image| {
+        let rows: Vec<u32> = image.unlike(&plate).map(|(_, y)| y).collect();
+        let empty = (0..SIZE.1).filter(|y| rows.contains(&y.wrapping_sub(1)));
+        empty.filter(|y| !rows.contains(y)).count()
+    };
+    for (old, text, count) in [
+        (&one, "나무 다리\n마을", 2),
+        (&one, long, 2),
+        (&two, "나무", 1),
+        (&two, "나무 다리\n마을", 2),
+    ] {
+        let image = plate.clone().with(&[old]);
+        let canvas = Canvas {
+            coarse: true,
+            ..plain(&image)
+        };
+        let read = reading(&image, &[old]);
+        let (out, outcomes) = redraw(&canvas, &read, &[Some(text)], &mut fonts());
+        assert!(height(outcomes[0]) >= 9.0, "{text:?}: {outcomes:?}");
+        assert_eq!(lines(&out), count, "{text:?}");
+    }
+}
+
+#[test]
+fn no_letter_is_cut_at_the_edge() {
+    let plate = Image::flat(SIZE.0, SIZE.1, BLUE);
+    let ink = |at: (f32, f32), angle: f32| {
+        let one = Lettering {
+            angle,
+            ..words("HOTEL", at.0, at.1, 2.0, WHITE)
+        };
+        let image = plate.clone().with(&[&one]);
+        let (out, _) = set(&image, &reading(&image, &[&one]), &["나무"]);
+        let light = |(x, y): (u32, u32)| f32::from(out.at(x, y)[0] - BLUE[0]);
+        out.unlike(&plate).map(light).sum::<f32>()
+    };
+    let (wide, high) = (SIZE.0 as f32 - 58.0, SIZE.1 as f32 - 14.0);
+    for angle in [0.0, 15.0] {
+        let whole = ink((55.0, 30.0), angle);
+        for at in [(0.0, 0.0), (wide, 0.0), (0.0, high), (wide, high)] {
+            let share = ink(at, angle) / whole;
+            assert!(
+                (0.98..1.02).contains(&share),
+                "{share} of it at {at:?}, {angle}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lines_of_a_list_stay_alike() {
+    let plate = Image::flat(SIZE.0, 100, BLUE);
+    let line = |text, y| Lettering {
+        soft: true,
+        outline: Some((BLACK, 0.6)),
+        depth: Some((BLACK, (0.0, 1.5))),
+        ..words(text, 12.3, y, 1.7, WHITE)
+    };
+    // One has a tail, and each is at another part of a pixel.
+    let list = [
+        line("THE MILL", 8.0),
+        line("Tp MOON", 28.3),
+        line("HOTEL", 48.6),
+        line("LINE", 68.9),
+    ];
+    let all: Vec<&Lettering> = list.iter().collect();
+    let image = plate.clone().with(&all);
+    let read = reading(&image, &all);
+    for coarse in [false, true] {
+        let mut read = read.clone();
+        if coarse {
+            read.pieces
+                .iter_mut()
+                .for_each(|piece| piece.face = Face::Pixel);
+        }
+        let canvas = Canvas {
+            coarse,
+            ..plain(&image)
+        };
+        let texts = [Some("나무 다리"); 4];
+        let (out, outcomes) = redraw(&canvas, &read, &texts, &mut fonts());
+        assert_eq!(outcomes, [outcomes[0]; 4], "one size");
+        let row = |y: u32| -> Vec<[u8; 4]> { (0..SIZE.0).map(|x| out.at(x, y)).collect() };
+        let empty = plate.pixels[..SIZE.0 as usize].to_vec();
+        let tops: Vec<u32> = (1..100)
+            .filter(|y| row(*y) != empty && row(*y - 1) == empty)
+            .collect();
+        assert_eq!(tops.len(), 4, "{tops:?}");
+        for (at, top) in tops.iter().enumerate() {
+            let due = tops[0] as f32 + 20.3 * at as f32;
+            assert!((*top as f32 - due).abs() <= 1.0, "{tops:?}");
+        }
+        // Made of squares, not one of them differs.
+        for (y, top) in (0..18).flat_map(|y| tops.iter().map(move |top| (y, top))) {
+            assert!(
+                !coarse || row(top + y) == row(tops[0] + y),
+                "row {y} of {top}"
+            );
+        }
+    }
+
+    // A text far too long for its place makes no other small.
+    let long = "나무 다리 마을 ".repeat(9);
+    let alone = set(&image, &read, &["나무"; 4]).1;
+    let beside = set(&image, &read, &["나무", &long, "나무", "나무"]).1;
+    assert!(height(beside[1]) < height(alone[1]) * 0.6);
+    assert_eq!(beside[0], alone[0]);
+    assert_eq!(beside[2], alone[2]);
+}
+
+#[test]
+fn a_picture_of_few_colours_gets_no_others() {
+    let few = [WHITE, BLACK, RED, BLUE];
+    let nearest = |[r, g, b]: Rgb| {
+        let far = |colour: &&Rgb| apart([r, g, b, 255], **colour);
+        *few.iter().min_by_key(far).unwrap()
+    };
+    let one = Lettering {
+        depth: Some((BLACK, (0.0, 2.0))),
+        ..words("HOTEL", 20.0, 20.0, 2.0, WHITE)
+    };
+    for (ground, plate) in grounds() {
+        for (face, angle) in [(Face::Pixel, 0.0), (Face::Sans, 0.0), (Face::Sans, 15.0)] {
+            let one = Lettering {
+                angle,
+                ..one.clone()
+            };
+            let image = plate.clone().with(&[&one]);
+            let mut read = reading(&image, &[&one]);
+            read.pieces[0].face = face;
+            let canvas = Canvas {
+                nearest: Some(&nearest),
+                coarse: true,
+                ..plain(&image)
+            };
+            let (out, outcomes) = redraw(&canvas, &read, &[Some("나무 다리")], &mut fonts());
+            height(outcomes[0]);
+            let allowed = |[r, g, b, a]: &[u8; 4]| match a {
+                0 => true,
+                255 => few.contains(&[*r, *g, *b]),
+                _ => false,
+            };
+            let odd = out.pixels.iter().find(|pixel| !allowed(pixel));
+            assert_eq!(odd, None, "{face:?} at {angle} on {ground}");
+        }
+    }
+}

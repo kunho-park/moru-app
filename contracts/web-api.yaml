@@ -72,8 +72,11 @@ info:
     finds published patches for the map the app has open, and GET
     /api/maps/{id}/download serves them with `type=patch`. A patch holds the
     translated rows and digests of their source text, never the text itself
-    nor anything else of the map. A server before v11 answers 400 `unknown
-    file kind: map_patch`. A v10 app calls none of these.
+    nor anything else of the map. Since app 2.2 it may also hold pictures
+    whose words were translated: a map item's number, a digest of the cells
+    it has in the map, and the new colours of the cells that change. A
+    reader that knows no pictures ignores them. A server before v11 answers
+    400 `unknown file kind: map_patch`. A v10 app calls none of these.
     Since v11 the files of a registration are looked into before it is
     taken: an archive with a program, a mod .jar, an encrypted file, a path
     that leads outside its folder or a decompression bomb answers 400 with
@@ -1278,7 +1281,7 @@ components:
         rows:
           type: integer
           minimum: 1
-          description: v11, required with a map_patch - translated rows in it
+          description: v11, required with a map_patch - translated rows in it, the words in pictures among them
         model:
           type: string
           maxLength: 100

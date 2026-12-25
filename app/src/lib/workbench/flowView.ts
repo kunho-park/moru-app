@@ -4,6 +4,7 @@ import { aiDisplayName, fixLabel, fmt, needCopy, withInstrument, type FlowCopy }
 import type { AiConnection, Locale } from './ipc';
 import { launcherName } from './launcherCopy';
 import { isAccount, providerName } from './providers';
+import { picturesLeftOut } from './scope';
 
 // Pure view-decision helpers shared by the step components and unit tests.
 
@@ -168,8 +169,11 @@ export function startActionInfo(start: StartView, locale: Locale, t: FlowCopy): 
     return { headline: t.startTitleNothing, ctaLabel: t.startCtaRestoreAll, ctaKind: 'restore-scope', disabled: false, note: null };
   }
   const updated = start.kept > 0 && !start.map;
+  const picturesOnly = Boolean(start.map && start.lines === 0 && (start.pictures ?? 0) > 0 && !picturesLeftOut(start.scope));
   const headline = start.map
-    ? fmt(t.startTitleMap, { lines: num })
+    ? picturesOnly
+      ? fmt(t.startTitleMapPictures, { pictures: new Intl.NumberFormat(locale).format(start.pictures ?? 0) })
+      : fmt(t.startTitleMap, { lines: num })
     : updated
       ? fmt(t.startTitleUpdated, { lines: num })
       : fmt(t.startTitleFresh, { lines: num });

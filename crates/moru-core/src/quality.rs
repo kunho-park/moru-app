@@ -339,7 +339,10 @@ pub fn uneven<'a>(
         if series && !source.chars().any(char::is_alphabetic) {
             continue;
         }
-        let (said, numbers) = numberless(row.translated, series);
+        let (mut said, numbers) = numberless(row.translated, series);
+        if series && locale == "ko_kr" {
+            said = korean::either(&said, NUMBER);
+        }
         let readings = groups.entry((source, sense)).or_default();
         match readings.iter_mut().find(|(text, _)| *text == said) {
             Some((_, rows)) => rows.push((index, numbers)),
@@ -363,6 +366,11 @@ pub fn uneven<'a>(
                     for rest in &as_most[1..] {
                         about.push_str(numbers.next().map_or("…", String::as_str));
                         about.push_str(rest);
+                    }
+                    if locale == "ko_kr" {
+                        for (range, right) in korean::particles(&about).into_iter().rev() {
+                            about.replace_range(range, right);
+                        }
                     }
                     let flaw = Flaw {
                         kind: FlawKind::Uneven,

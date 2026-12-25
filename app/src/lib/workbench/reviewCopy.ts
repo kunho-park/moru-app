@@ -88,6 +88,21 @@ const words = {
   flawGrammar: ['조사 어색함', 'Awkward particle', '助詞が不自然', '助词不当'],
   unreadableFormat: ['게임이 읽지 못하는 서식', 'Unreadable format code', 'ゲームが読めない書式', '游戏无法识别的格式'],
   extraKey: ['원문에 없는 키', 'Extra key not in source', '原文にないキー', '原文中不存在的键'],
+  // Map wall pictures in review.
+  pictureTitle: ['그림 {n}', 'Picture {n}', '画像 {n}', '图片 {n}'],
+  pictureLoading: ['그림 불러오는 중', 'Loading picture', '画像を読み込み中', '正在加载图片'],
+  pictureRedrawing: ['다시 그리는 중', 'Redrawing', '描き直し中', '正在重绘'],
+  pictureTranslated: ['번역', 'Translated', '翻訳', '译后'],
+  pictureOriginal: ['원본', 'Original', '原本', '原图'],
+  pictureUntranslated: ['번역 전', 'Not translated yet', '未翻訳', '尚未翻译'],
+  pictureNotDrawn: ['그림에 반영 안 됨', 'Not drawn in picture', '画像に未反映', '未绘制到图片中'],
+  pictureApply: ['적용', 'Apply', '適用', '应用'],
+  pictureApplyAll: ['바꾼 {n}줄 적용', 'Apply {n} {n|change|changes}', '変更した {n} 行を適用', '应用 {n} 处修改'],
+  pictureHoldOriginal: ['누르고 있으면 원본', 'Hold for original', '長押しで原本', '按住查看原图'],
+  pictureEmpty: ['글자가 있는 그림이 없어요', 'No pictures with text', '文字のある画像はありません', '没有包含文字的图片'],
+  pictureFilterAll: ['전체', 'All', 'すべて', '全部'],
+  pictureFilterIssues: ['확인 필요', 'Needs attention', '要確認', '待核对'],
+  picturePlaceholder: ['번역 입력', 'Enter translation', '翻訳を入力', '输入译文'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 export type ReviewCopy = Record<keyof typeof words, string>;
 const columns: Record<Locale, number> = {ko: 0, en: 1, ja: 2, 'zh-CN': 3};

@@ -1,23 +1,19 @@
 //! New letters in the place and the look of the old ones.
 
-use tiny_skia::{
-    Color, FillRule, GradientStop, LineJoin, LinearGradient, Paint, Pixmap, Point, Shader,
-    SpreadMode, Stroke, Transform,
-};
-
-use crate::find::{self, Ground, Look, Old, line_height};
-use crate::fonts::{Fonts, Line, Shaped, Style};
+use crate::draw::{Fit, draw};
+use crate::find::{Old, find, line_height};
+use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen};
 use crate::frame::Frame;
-use crate::mask::Mask;
+use crate::near::Ground;
 use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Weight, fill};
 
 /// Below this many pixels a letter is hard to read where pixels show.
 const SMALL: f32 = 9.0;
 
 /// A piece that will be set.
-struct Ready<'t> {
+struct Ready {
     at: usize,
-    text: &'t str,
+    words: Vec<Words>,
     old: Old,
     space: Space,
     fit: Fit,
@@ -31,37 +27,34 @@ pub(crate) fn redraw(
 ) -> (Image, Vec<Outcome>) {
     let image = canvas.image;
     let pieces = &reading.pieces;
-    let frames: Vec<Frame> = pieces
-        .iter()
-        .map(|piece| Frame::of(piece, image.width, image.height))
-        .collect();
-    let new = |at: usize| {
-        let text = texts.get(at).copied().flatten()?.trim();
-        (!text.is_empty() && text != pieces[at].text).then_some(text)
-    };
     let mut outcomes = vec![Outcome::Kept; pieces.len()];
-    let mut ready: Vec<Ready<'_>> = Vec::new();
+    let mut boxes = Boxes::of(image, pieces);
+    // What lies beside a piece goes with it or stays, so it has to be known
+    // first which pieces can be set at all.
+    let mut words: Vec<Vec<Words>> = Vec::with_capacity(pieces.len());
     for (at, piece) in pieces.iter().enumerate() {
-        let Some(text) = new(at) else {
-            continue;
+        let text = texts.get(at).copied().flatten().map(seen);
+        let text = text.filter(|text| is_seen(text) && *text != seen(&piece.text));
+        let squares = canvas.coarse && boxes.frames[at].is_level();
+        let ways = text.map(|text| Words::of(&text, piece, squares, fonts));
+        boxes.goes[at] = ways.as_ref().is_some_and(|ways| !ways.is_empty());
+        outcomes[at] = match (&ways, boxes.goes[at]) {
+            (None, _) => Outcome::Kept,
+            (Some(_), false) => Outcome::NoFont,
+            // Until it is found.
+            (Some(_), true) => Outcome::NotFound,
         };
-        let beside = |goes: bool| -> Vec<Frame> {
-            (0..frames.len())
-                .filter(|other| *other != at && new(*other).is_some() == goes)
-                .map(|other| frames[other])
-                .collect()
-        };
-        let (going, staying) = (beside(true), beside(false));
-        let Some(old) = find::find(image, piece, &frames[at], &going, &staying) else {
-            outcomes[at] = Outcome::NotFound;
-            continue;
-        };
-        let others = [going, staying].concat();
-        let space = Space::of(image, &frames[at], &old, &others, piece);
-        match fit(text, piece, &space, canvas.coarse, fonts, f32::MAX) {
+        words.push(ways.unwrap_or_default());
+    }
+    let mut ready: Vec<Ready> = Vec::new();
+    for (at, old) in olds(image, pieces, &boxes) {
+        let space = Space::of(image, &boxes, at, &old, &pieces[at]);
+        let mut words = std::mem::take(&mut words[at]);
+        let most = f32::MAX;
+        match fit(&mut words, &pieces[at], &space, canvas.coarse, fonts, most) {
             Some(fit) => ready.push(Ready {
                 at,
-                text,
+                words,
                 old,
                 space,
                 fit,
@@ -70,29 +63,31 @@ pub(crate) fn redraw(
         }
     }
     for (most, one) in sizes(pieces, &ready).into_iter().zip(&mut ready) {
-        if one.fit.em > most * 1.01
-            && let Some(fit) = fit(
-                one.text,
-                &pieces[one.at],
-                &one.space,
-                canvas.coarse,
-                fonts,
-                most,
-            )
+        let Ready {
+            words,
+            space,
+            fit: own,
+            ..
+        } = one;
+        if own.em > most * 1.01
+            && let Some(smaller) = fit(words, &pieces[one.at], space, canvas.coarse, fonts, most)
         {
-            one.fit = fit;
+            *own = smaller;
         }
     }
+    level(pieces, &mut ready);
     // All of the old goes before any of the new comes, which may reach into
     // the next piece's place.
     let mut out = image.clone();
-    for Ready { old, .. } in &ready {
-        fill::clear(&mut out, &old.mask, old.ground, canvas.plate);
-    }
-    let binary = canvas.nearest.is_some();
+    let olds: Vec<&Old> = ready.iter().map(|ready| &ready.old).collect();
+    fill::clear(&mut out, &olds, canvas.plate);
+    let (all, seen) = ([0, 0, image.width, image.height], image.seen());
     for Ready { at, old, fit, .. } in &ready {
-        let clear = binary && old.ground == Ground::Clear;
-        draw(&mut out, fit, old, &frames[*at], clear);
+        let open = matches!(old.ground, Ground::Clear(_));
+        let clear = open && canvas.nearest.is_some();
+        // What stands on a picture ends with it.
+        let edge = if open { all } else { seen };
+        draw(&mut out, fit, old, &boxes.frames[*at], edge, clear);
         outcomes[*at] = Outcome::Set {
             height: fit.em,
             tight: fit.em < if canvas.coarse { SMALL } else { 7.0 },
@@ -115,6 +110,50 @@ pub(crate) fn redraw(
     (out, outcomes)
 }
 
+/// Where every piece is, and whether its letters go.
+pub(crate) struct Boxes {
+    frames: Vec<Frame>,
+    pub goes: Vec<bool>,
+}
+
+impl Boxes {
+    /// All of them, and none goes yet.
+    pub fn of(image: &Image, pieces: &[Piece]) -> Self {
+        let frame = |piece| Frame::of(piece, image.width, image.height);
+        Boxes {
+            frames: pieces.iter().map(frame).collect(),
+            goes: vec![false; pieces.len()],
+        }
+    }
+
+    /// The others less than `reach` away from one, as far as `which` says yes
+    /// to whether they go.
+    fn beside(&self, at: usize, reach: f32, which: impl Fn(bool) -> bool) -> Vec<Frame> {
+        let near =
+            |other: &usize| *other != at && self.frames[at].is_near(&self.frames[*other], reach);
+        let others = (0..self.frames.len()).filter(|other| which(self.goes[*other]));
+        others
+            .filter(near)
+            .map(|other| self.frames[other])
+            .collect()
+    }
+}
+
+/// The old letters of every piece that goes, by its place among `pieces`,
+/// without those that are not where they were said to be.
+pub(crate) fn olds(image: &Image, pieces: &[Piece], boxes: &Boxes) -> Vec<(usize, Old)> {
+    let find = |at: usize| {
+        let frame = &boxes.frames[at];
+        let going = boxes.beside(at, frame.height * 3.0, |goes| goes);
+        let staying = boxes.beside(at, frame.height * 3.0, |goes| !goes);
+        find(image, &pieces[at], frame, &going, &staying)
+    };
+    let going = (0..pieces.len()).filter(|at| boxes.goes[*at]);
+    let mut olds: Vec<(usize, Old)> = going.filter_map(|at| Some((at, find(at)?))).collect();
+    even(pieces, &mut olds);
+    olds
+}
+
 pub(crate) fn room(width: u32, height: u32, piece: &Piece, coarse: bool) -> (usize, usize) {
     let frame = Frame::of(piece, width, height);
     let line = line_height(piece, &frame);
@@ -123,6 +162,50 @@ pub(crate) fn room(width: u32, height: u32, piece: &Piece, coarse: bool) -> (usi
     let letters = (frame.width / em).max(1.0) as usize;
     let lines = ((frame.height + em * 0.2) / (em * 1.2)).max(1.0) as usize;
     (letters, lines.max(piece.text.lines().count()))
+}
+
+/// A text as far as it can be drawn.
+fn seen(text: &str) -> String {
+    let text = text.trim().replace('\t', " ");
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+fn is_seen(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && !is_unseen(c))
+}
+
+/// A text in one of the fonts that have all of it.
+struct Words {
+    style: Style,
+    /// With the breaks it was given.
+    broken: Option<Shaped>,
+    /// On one line, to be broken anywhere.
+    flat: Shaped,
+    text: String,
+}
+
+impl Words {
+    /// In a smooth font first and, where `squares` may show, in all of those.
+    fn of(text: &str, piece: &Piece, squares: bool, fonts: &mut Fonts) -> Vec<Self> {
+        let flat = text.split([' ', '\n']).filter(|word| !word.is_empty());
+        let flat = flat.collect::<Vec<_>>().join(" ");
+        let mut styles = vec![fonts.smooth(piece.face, piece.weight)];
+        if squares {
+            styles.extend(fonts.pixels(text));
+        }
+        let ways = styles.into_iter().filter_map(|style| {
+            let broken = text.contains('\n').then(|| fonts.shape(text, &style, 0.0));
+            Some(Words {
+                flat: fonts.shape(&flat, &style, 0.0)?,
+                broken: broken.flatten(),
+                text: flat.clone(),
+                style,
+            })
+        });
+        ways.collect()
+    }
 }
 
 /// Where a piece may be set, upright around the middle of its box.
@@ -135,17 +218,24 @@ struct Space {
     right: f32,
     up: f32,
     down: f32,
-    /// How high the old capitals are.
+    /// How high the old capitals are, how high all lines together, and how
+    /// far the middle of those is below the box's.
     capital: f32,
+    whole: f32,
+    middle: f32,
     lines: usize,
 }
 
 impl Space {
-    fn of(image: &Image, frame: &Frame, old: &Old, others: &[Frame], piece: &Piece) -> Self {
+    fn of(image: &Image, boxes: &Boxes, at: usize, old: &Old, piece: &Piece) -> Self {
         let outline = old.look.outline.map_or(0.0, |(_, width)| width) * 2.0;
         let (dx, dy) = old.look.depth.map_or((0.0, 0.0), |(_, by)| by);
         let around = (outline + dx.abs(), outline + dy.abs());
-        let free = |x: f32, y: f32| free(image, frame, old.ground, others, (x, y));
+        let frame = &boxes.frames[at];
+        let others = boxes.beside(at, frame.width * 3.0, |_| true);
+        let free = |x: f32, y: f32| free(image, frame, old.ground, &others, (x, y));
+        // No line anybody read is less than three pixels high.
+        let most = (old.whole / 3.0).max(1.0) as usize;
         Space {
             width: (frame.width - around.0).max(1.0),
             height: (frame.height - around.1).max(1.0),
@@ -153,9 +243,17 @@ impl Space {
             right: free(1.0, 0.0),
             up: free(0.0, -1.0),
             down: free(0.0, 1.0),
-            capital: old.capital.max(1.0),
-            lines: piece.text.lines().count().max(1),
+            capital: old.capital,
+            whole: old.whole,
+            middle: old.middle,
+            lines: piece.text.lines().count().clamp(1, most),
         }
+    }
+
+    /// From one old line to the next, if a text has as many.
+    fn pitch(&self, lines: usize) -> Option<f32> {
+        let as_many = lines > 1 && lines == self.lines;
+        as_many.then(|| (self.whole - self.capital) / (lines - 1) as f32)
     }
 
     /// The width a text may have, as it stands to its box.
@@ -172,18 +270,13 @@ impl Space {
 /// How far beyond the box to one side there is nothing but its ground.
 fn free(image: &Image, frame: &Frame, ground: Ground, others: &[Frame], way: (f32, f32)) -> f32 {
     let same = |x: u32, y: u32| match ground {
-        Ground::Clear => image.at(x, y)[3] < 128,
+        Ground::Clear(_) => image.at(x, y)[3] < 128,
         Ground::Flat(colour) => {
-            let [r, g, b, a] = image.at(x, y);
-            let near = colour
-                .iter()
-                .zip([r, g, b])
-                .all(|(a, b)| a.abs_diff(b) < 12);
-            a >= 128 && near
+            let here = image.at(x, y);
+            here.iter().zip(colour).all(|(a, b)| a.abs_diff(b) < 12)
         }
         Ground::Picture => false,
     };
-    let (sin, cos) = frame.angle.to_radians().sin_cos();
     let (half, side, most) = match way.0 {
         0.0 => (frame.height / 2.0, frame.width / 2.0, frame.height * 0.8),
         _ => (frame.width / 2.0, frame.height / 2.0, frame.width * 2.5),
@@ -193,12 +286,10 @@ fn free(image: &Image, frame: &Frame, ground: Ground, others: &[Frame], way: (f3
         let out = half + far + 2.0;
         let mut along = -side;
         while along <= side {
-            let (u, v) = match way.0 {
-                0.0 => (along, way.1 * out),
-                _ => (way.0 * out, along),
+            let (x, y) = match way.0 {
+                0.0 => frame.outwards(along, way.1 * out),
+                _ => frame.outwards(way.0 * out, along),
             };
-            let x = frame.x + u * cos - v * sin;
-            let y = frame.y + u * sin + v * cos;
             let inside =
                 (0.0..image.width as f32).contains(&x) && (0.0..image.height as f32).contains(&y);
             if !inside
@@ -216,39 +307,27 @@ fn free(image: &Image, frame: &Frame, ground: Ground, others: &[Frame], way: (f3
     most
 }
 
-/// Text that is ready to be drawn.
-struct Fit {
-    lines: Vec<Line>,
-    /// From the size it was shaped at to pixels.
-    scale: f32,
-    /// Each line's start and baseline from the middle of the box.
-    starts: Vec<(f32, f32)>,
-    em: f32,
-    /// Made of squares, and how many pixels wider its strokes are to be.
-    pixel: Option<usize>,
-}
-
 /// The text at the best size its place allows, and no larger than `most`.
 fn fit(
-    text: &str,
+    words: &mut [Words],
     piece: &Piece,
     space: &Space,
     coarse: bool,
     fonts: &mut Fonts,
     most: f32,
 ) -> Option<Fit> {
-    let style = fonts.smooth(piece.face, piece.weight);
-    let smooth = best(text, &style, piece, space, coarse, fonts, most);
+    let smooth = words.partition_point(|words| words.style.pixel.is_none());
+    let (smooth, squares) = words.split_at_mut(smooth);
+    let mut best = |words: &mut Words| best(words, piece, space, coarse, fonts, most);
+    let smooth = smooth.first_mut().and_then(&mut best);
     // Squares stay sharp where a drawn letter blurs, and lettering made of
     // squares wants them at any size.
-    let squares = piece.face == Face::Pixel || smooth.as_ref().is_none_or(|fit| fit.em < 11.5);
-    if !coarse || !squares || piece.angle.abs() >= 1.0 {
+    if piece.face != Face::Pixel && smooth.as_ref().is_some_and(|fit| fit.em >= 11.5) {
         return smooth;
     }
-    let styles = fonts.pixels(text);
-    styles
-        .iter()
-        .filter_map(|style| best(text, style, piece, space, coarse, fonts, most))
+    squares
+        .iter_mut()
+        .filter_map(best)
         // Of two sizes that are about the same, the one with more squares
         // says more.
         .max_by(|a, b| {
@@ -261,36 +340,35 @@ fn fit(
 /// The best of the ways to break a text into lines. Its own breaks count as
 /// long as it can be read with them.
 fn best(
-    text: &str,
-    style: &Style,
+    words: &mut Words,
     piece: &Piece,
     space: &Space,
     coarse: bool,
     fonts: &mut Fonts,
     most: f32,
 ) -> Option<Fit> {
-    let own = match text.contains('\n') {
-        true => fonts
-            .shape(text, style, 0.0)
-            .and_then(|shaped| set(&shaped, style, piece, space, coarse, most)),
-        false => None,
-    };
+    let Words {
+        style,
+        broken,
+        flat,
+        text,
+    } = words;
+    let own = broken.as_ref();
+    let own = own.and_then(|own| set(own, style, piece, space, coarse, most));
     if own.as_ref().is_some_and(|fit| fit.em >= SMALL) {
         return own;
     }
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let lines = ((space.height + space.up + space.down) / (SMALL * 1.15)) as usize;
     let mut ways = Vec::from_iter(own.map(|fit| (fit.em, fit)));
     for count in 1..=lines.clamp(1, 12).max(space.lines) {
-        let mut shaped = fonts.shape(&flat, style, 0.0)?;
-        if shaped.wrap(count) != count {
+        if flat.wrap(count) != count {
             continue;
         }
-        let Some(fit) = set(&shaped, style, piece, space, coarse, most) else {
+        let Some(fit) = set(flat, style, piece, space, coarse, most) else {
             continue;
         };
         let fit = match count == 1 && display(piece.face) && style.pixel.is_none() {
-            true => spread(&flat, fit, style, piece, space, fonts),
+            true => spread(text, fit, style, piece, space, fonts),
             false => fit,
         };
         // As many lines as before look like before.
@@ -328,6 +406,14 @@ fn spread(
     }
 }
 
+/// From the top of the highest letters to where most end, at least as high as
+/// small letters are: dots alone are to stay dots.
+fn band(lines: &[Line], size: f32) -> (f32, f32) {
+    let foot = lines.iter().map(|line| line.foot).fold(0.0, f32::max);
+    let tops = lines.iter().map(|line| line.top);
+    (tops.fold(foot - size * 0.6, f32::min), foot)
+}
+
 fn set(
     shaped: &Shaped,
     style: &Style,
@@ -337,28 +423,33 @@ fn set(
     most: f32,
 ) -> Option<Fit> {
     let lines = shaped.lines();
-    let one = lines
-        .iter()
-        .map(|line| line.bottom - line.top)
-        .fold(1.0, f32::max);
+    let size = shaped.size;
+    let (top, foot) = band(&lines, size);
+    let one = foot - top;
     let wide = lines.iter().map(|line| line.width).fold(1.0, f32::max);
     // A syllable of many strokes needs to be higher than a capital was, and
     // fewer lines leave each more of the place.
+    let tall = if shaped.wide { 1.2 } else { 1.0 };
     let fewer = (space.lines as f32 / lines.len() as f32).clamp(1.0, 1.4);
-    let mut high = space.capital * 1.2 * fewer / one;
+    let mut high = space.capital * tall * fewer / one;
     if display(piece.face) && lines.len() == 1 {
         let empty = 1.0 - wide * high / space.width;
         high *= 1.0 + 0.6 * (empty - 0.2).clamp(0.0, 0.5);
     }
-    let size = shaped.size;
     let least = if coarse { 12.0 } else { 0.0 } / size;
     // On a drawing, a little over the edge does no harm. What is free around
     // the box is for letters that would be too small without it.
     let over = space.height * if lines.len() == 1 { 0.3 } else { 0.04 };
     let height = space.height + space.up.max(over) + space.down.max(over);
-    let all = pitch(style, piece) * size * (lines.len() - 1) as f32 + one;
+    let gaps = (lines.len() - 1) as f32;
+    let all = pitch(style, piece) * size * gaps + one;
+    // As large as they may be where the old lines stood.
+    let there = match space.pitch(lines.len()) {
+        Some(pitch) => (pitch / CLOSE).min(space.height + over - pitch * gaps) / one,
+        None => 0.0,
+    };
     let scale = high
-        .min((space.height + over) / all)
+        .min(((space.height + over) / all).max(there))
         .max(least)
         .min(height / all)
         .min(space.wide(piece.align) / wide)
@@ -371,6 +462,9 @@ fn set(
     };
     (scale > 0.0).then(|| place(lines, scale, size * scale, style, piece, space))
 }
+
+/// From one line to the next, in heights of their letters, at least.
+const CLOSE: f32 = 1.12;
 
 /// From one line to the next, in sizes of the font.
 fn pitch(style: &Style, piece: &Piece) -> f32 {
@@ -390,21 +484,19 @@ fn place(
     space: &Space,
 ) -> Fit {
     let count = lines.len();
-    let of = |line: &Line| (line.bottom - line.top) * scale;
-    let height = lines.iter().map(of).fold(1.0, f32::max);
-    let own = pitch(style, piece) * em;
-    // As many lines as before stand where those stood.
-    let pitch = match count > 1 && count == space.lines {
-        true => own.max((space.height - space.capital) / (count - 1) as f32),
-        false => own,
-    };
-    let top = lines.iter().map(|line| line.top).fold(f32::MAX, f32::min) * scale;
-    let all = pitch * (count - 1) as f32 + height;
+    let (top, foot) = band(&lines, em / scale);
+    let (top, foot) = (top * scale, foot * scale);
+    // As many lines as before stand where those stood, if they can.
+    let old = space
+        .pitch(count)
+        .filter(|old| *old >= (foot - top) * CLOSE * 0.99);
+    let pitch = old.unwrap_or(pitch(style, piece) * em);
+    let all = pitch * (count - 1) as f32 + foot - top;
     // In the middle, unless the picture ends there or something else begins.
     let over = ((all - space.height) / 2.0).max(0.0);
     let shift =
         (over - space.up.max(over * 0.5)).max(0.0) - (over - space.down.max(over * 0.5)).max(0.0);
-    let first = -all / 2.0 - top + shift;
+    let first = space.middle - all / 2.0 - top + shift;
     let starts = lines
         .iter()
         .enumerate()
@@ -427,279 +519,97 @@ fn place(
         lines,
         scale,
         starts,
+        band: (top, foot),
         em,
         pixel: style.pixel.map(thick),
     }
 }
 
+/// Whether two pieces look like lines of one list, whatever their colour.
+fn is_alike(pieces: &[Piece], (one, old): (usize, &Old), (other, its): (usize, &Old)) -> bool {
+    let (one, other) = (&pieces[one], &pieces[other]);
+    one.face == other.face
+        && one.weight == other.weight
+        && (old.capital / its.capital - 1.0).abs() < 0.16
+}
+
+/// Give the pieces of one look one look: what is measured on one line after
+/// the other differs by parts of a pixel.
+fn even(pieces: &[Piece], olds: &mut [(usize, Old)]) {
+    // The line around the letters, the shadow to the right and down, and
+    // their strokes.
+    let widths = |old: &Old| {
+        let line = old.look.outline.map_or(0.0, |(_, width)| width);
+        let (dx, dy) = old.look.depth.map_or((0.0, 0.0), |(_, by)| by);
+        [line, dx, dy, old.stroke]
+    };
+    let usual: Vec<[f32; 4]> = olds
+        .iter()
+        .map(|(at, old)| {
+            let own = widths(old);
+            let like = olds
+                .iter()
+                .filter(|(other, its)| is_alike(pieces, (*at, old), (*other, its)))
+                .map(|(_, its)| widths(its))
+                .filter(|its| (0..4).all(|i| (its[i] - own[i]).abs() < 0.75));
+            let (sum, count) = like.fold(([0.0; 4], 0.0), |(sum, count), its| {
+                (std::array::from_fn(|i| sum[i] + its[i]), count + 1.0)
+            });
+            sum.map(|sum| sum / count)
+        })
+        .collect();
+    for ((_, old), [line, dx, dy, stroke]) in olds.iter_mut().zip(usual) {
+        let look = &mut old.look;
+        let side = look.depth.map(|(colour, _)| colour);
+        let around = look.outline.map(|(colour, _)| colour);
+        let whole = |by: f32| if by.abs() < 0.4 { 0.0 } else { by };
+        let by = (whole(dx), whole(dy));
+        look.outline = around
+            .or(side)
+            .filter(|_| line >= 0.4)
+            .map(|colour| (colour, line));
+        look.depth = side
+            .or(around)
+            .filter(|_| by != (0.0, 0.0))
+            .map(|colour| (colour, by));
+        old.stroke = stroke;
+    }
+}
+
 /// Pieces of one look get one size: the smallest any of them needs, unless
 /// that one is far smaller than the rest.
-fn sizes(pieces: &[Piece], ready: &[Ready<'_>]) -> Vec<f32> {
-    let alike = |a: &Ready<'_>, b: &Ready<'_>| {
-        let (one, other) = (&pieces[a.at], &pieces[b.at]);
-        one.face == other.face
-            && one.weight == other.weight
-            && (a.space.capital / b.space.capital - 1.0).abs() < 0.16
-    };
+fn sizes(pieces: &[Piece], ready: &[Ready]) -> Vec<f32> {
     ready
         .iter()
         .map(|this| {
             let ems = ready
                 .iter()
-                .filter(|other| alike(this, other))
+                .filter(|other| is_alike(pieces, (this.at, &this.old), (other.at, &other.old)))
                 .map(|other| other.fit.em);
             let largest = ems.clone().fold(0.0, f32::max);
-            ems.fold(f32::MAX, f32::min).max(largest * 0.7)
+            ems.filter(|em| *em >= largest * 0.7)
+                .fold(f32::MAX, f32::min)
         })
         .collect()
 }
 
-/// How much wider the strokes of new letters have to be to look like the old
-/// ones, in pixels; a letter of many strokes has no room for much.
-fn thicker(fit: &Fit, stroke: f32) -> f32 {
-    const FINE: f32 = 4.0;
-    let mut own = 0.0f32;
-    for line in &fit.lines {
-        let Some(path) = &line.path else { continue };
-        let ink = path.bounds();
-        let scale = fit.scale * FINE;
-        let size = |length: f32| (length * scale).ceil().max(1.0) as u32 + 2;
-        let Some(mut sheet) = Pixmap::new(size(ink.width()), size(ink.height())) else {
-            continue;
-        };
-        let at = Transform::from_translate(1.0, 1.0)
-            .pre_scale(scale, scale)
-            .pre_translate(-ink.left(), -ink.top());
-        let paint = Paint::default();
-        sheet.fill_path(path, &paint, FillRule::Winding, at, None);
-        let letters = Mask::of([0, 0, sheet.width(), sheet.height()], |x, y| {
-            sheet.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 127)
-        });
-        own = own.max(letters.stroke() / FINE);
-    }
-    (stroke - own).clamp(0.0, fit.em * 0.05)
-}
-
-fn draw(out: &mut Image, fit: &Fit, old: &Old, frame: &Frame, clear: bool) {
-    let look = &old.look;
-    let outline = look.outline.map_or(0.0, |(_, width)| width);
-    let (dx, dy) = look.depth.map_or((0.0, 0.0), |(_, by)| by);
-    // The look is drawn to the sides of the letters, which stay in the
-    // middle of the whole.
-    let (mx, my) = (-dx / 2.0, -dy / 2.0);
-    let wide = fit
-        .lines
+/// Lines of one look stay as far apart as they were, whatever letters each of
+/// them has: they stand by what the letters of all of them fill.
+fn level(pieces: &[Piece], ready: &mut [Ready]) {
+    let down: Vec<f32> = ready
         .iter()
-        .zip(&fit.starts)
-        .flat_map(|(line, (x, _))| [x.abs(), (x + line.width * fit.scale).abs()])
-        .fold(0.0, f32::max);
-    let high = fit
-        .lines
-        .iter()
-        .zip(&fit.starts)
-        .flat_map(|(line, (_, y))| {
-            [
-                (y + line.top * fit.scale).abs(),
-                (y + line.bottom * fit.scale).abs(),
-            ]
+        .map(|this| {
+            let (top, foot) = this.fit.band;
+            let all = ready
+                .iter()
+                .filter(|other| is_alike(pieces, (this.at, &this.old), (other.at, &other.old)))
+                .filter(|other| (other.fit.em / this.fit.em - 1.0).abs() < 0.02)
+                .map(|other| other.fit.band)
+                .fold((top, foot), |all, its| (all.0.min(its.0), all.1.max(its.1)));
+            (top + foot - all.0 - all.1) / 2.0
         })
-        .fold(0.0, f32::max);
-    let extra = outline + dx.abs().max(dy.abs()) + 3.0;
-    let around = frame.sized(wide * 2.0, high * 2.0);
-    let part = around.bounds(extra, out.width, out.height);
-    let [left, top, right, bottom] = part;
-    if right <= left || bottom <= top {
-        return;
-    }
-    if let Some(thick) = fit.pixel {
-        let at = (frame.x + mx, frame.y + my);
-        return draw_pixels(out, fit, thick, look, frame, at, part);
-    }
-    let area = (right - left) as f32 * (bottom - top) as f32;
-    let finer = [8u32, 4, 2, 1]
-        .into_iter()
-        .find(|k| area * (k * k) as f32 <= 24_000_000.0)
-        .unwrap_or(1);
-    let k = finer as f32;
-    let Some(mut sheet) = Pixmap::new((right - left) * finer, (bottom - top) * finer) else {
-        return;
-    };
-    let more = thicker(fit, old.stroke) / fit.scale;
-    let base = Transform::from_scale(k, k).pre_translate(-(left as f32), -(top as f32));
-    let line_at = |at: usize, by: (f32, f32)| {
-        let (x, y) = fit.starts[at];
-        base.pre_translate(frame.x + mx + by.0, frame.y + my + by.1)
-            .pre_concat(Transform::from_rotate(frame.angle))
-            .pre_translate(x, y)
-            .pre_scale(fit.scale, fit.scale)
-    };
-    let mut pass = |by: (f32, f32), around: f32, paint: &dyn Fn(usize) -> Paint<'static>| {
-        for (at, line) in fit.lines.iter().enumerate() {
-            let Some(path) = &line.path else { continue };
-            let (paint, transform) = (paint(at), line_at(at, by));
-            sheet.fill_path(path, &paint, FillRule::Winding, transform, None);
-            let width = around * 2.0 / fit.scale + line.fat.max(more);
-            if width > 0.0 {
-                let stroke = Stroke {
-                    width,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                sheet.stroke_path(path, &paint, &stroke, transform, None);
-            }
-        }
-    };
-    let flat = |[r, g, b]: [u8; 3]| {
-        move |_: usize| Paint {
-            shader: Shader::SolidColor(Color::from_rgba8(r, g, b, 255)),
-            anti_alias: true,
-            ..Paint::default()
-        }
-    };
-    if let Some((colour, _)) = look.depth {
-        let steps = (dx.abs().max(dy.abs()) * k / 2.0).ceil().clamp(1.0, 64.0) as i32;
-        for step in (1..=steps).rev() {
-            let share = step as f32 / steps as f32;
-            pass((dx * share, dy * share), outline, &flat(colour));
-        }
-    }
-    if let Some((colour, width)) = look.outline {
-        pass((0.0, 0.0), width, &flat(colour));
-    }
-    pass((0.0, 0.0), 0.0, &|at| Paint {
-        shader: shade(&look.fill, frame.height, fit.starts[at].1, fit.scale),
-        anti_alias: true,
-        ..Paint::default()
-    });
-
-    let cells = (finer * finer) as f32 * 255.0;
-    for y in top..bottom {
-        for x in left..right {
-            let mut sum = [0.0f32; 4];
-            for sy in 0..finer {
-                for sx in 0..finer {
-                    let at = sheet
-                        .pixel((x - left) * finer + sx, (y - top) * finer + sy)
-                        .expect("in the sheet");
-                    let [r, g, b, a] = [at.red(), at.green(), at.blue(), at.alpha()].map(f32::from);
-                    sum = [sum[0] + r, sum[1] + g, sum[2] + b, sum[3] + a];
-                }
-            }
-            over(out.at_mut(x, y), sum.map(|c| c / cells), clear);
-        }
-    }
-}
-
-/// The old letters' colours from the top of the box to its bottom, for a
-/// line of its own scale that starts at `start`.
-fn shade(fill: &[[u8; 3]], height: f32, start: f32, scale: f32) -> Shader<'static> {
-    let colour = |[r, g, b]: [u8; 3]| Color::from_rgba8(r, g, b, 255);
-    let plain = Shader::SolidColor(colour(fill[0]));
-    if fill.len() == 1 {
-        return plain;
-    }
-    let bands = fill.len() as f32;
-    let stops = fill
-        .iter()
-        .enumerate()
-        .map(|(at, rgb)| GradientStop::new((at as f32 + 0.5) / bands, colour(*rgb)))
         .collect();
-    let y = |at: f32| Point::from_xy(0.0, (at - start) / scale);
-    LinearGradient::new(
-        y(-height / 2.0),
-        y(height / 2.0),
-        stops,
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-    .unwrap_or(plain)
-}
-
-/// A premultiplied colour over a pixel. Where a pixel is there or not, half
-/// of one is.
-fn over(pixel: &mut [u8; 4], [r, g, b, a]: [f32; 4], clear: bool) {
-    if a <= 0.002 {
-        return;
-    }
-    let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
-    let behind = f32::from(pixel[3]) / 255.0;
-    if clear && behind == 0.0 {
-        if a >= 0.5 {
-            *pixel = [byte(r / a), byte(g / a), byte(b / a), 255];
-        }
-        return;
-    }
-    let all = a + behind * (1.0 - a);
-    let old = pixel.map(|c| f32::from(c) / 255.0);
-    let mixed = [r, g, b]
-        .iter()
-        .zip(old)
-        .map(|(new, old)| byte((new + old * behind * (1.0 - a)) / all))
-        .collect::<Vec<u8>>();
-    *pixel = [mixed[0], mixed[1], mixed[2], byte(all)];
-}
-
-/// Squares: every pixel is in a letter or not.
-fn draw_pixels(
-    out: &mut Image,
-    fit: &Fit,
-    thick: usize,
-    look: &Look,
-    frame: &Frame,
-    (x, y): (f32, f32),
-    part: [u32; 4],
-) {
-    let [left, top, right, bottom] = part;
-    let Some(mut sheet) = Pixmap::new(right - left, bottom - top) else {
-        return;
-    };
-    let paint = Paint {
-        anti_alias: false,
-        ..Paint::default()
-    };
-    for (line, (dx, dy)) in fit.lines.iter().zip(&fit.starts) {
-        let Some(path) = &line.path else { continue };
-        let at = Transform::from_translate(
-            (x + dx).round() - left as f32,
-            (y + dy).round() - top as f32,
-        )
-        .pre_scale(fit.scale, fit.scale);
-        sheet.fill_path(path, &paint, FillRule::Winding, at, None);
-    }
-    let letters = Mask::of(part, |x, y| {
-        sheet
-            .pixel(x - left, y - top)
-            .is_some_and(|pixel| pixel.alpha() > 127)
-    })
-    .swept((thick as f32, 0.0));
-    let outlined = match look.outline {
-        Some((_, width)) => letters.grown(width.round().max(1.0) as usize, |_| true),
-        None => letters.clone(),
-    };
-    let mut put = |x: i64, y: i64, [r, g, b]: [u8; 3]| {
-        if (0..i64::from(out.width)).contains(&x) && (0..i64::from(out.height)).contains(&y) {
-            *out.at_mut(x as u32, y as u32) = [r, g, b, 255];
-        }
-    };
-    if let Some((colour, (dx, dy))) = look.depth {
-        let steps = dx.abs().max(dy.abs()).round().max(1.0) as i64;
-        for step in 1..=steps {
-            let share = step as f32 / steps as f32;
-            let by = ((dx * share).round() as i64, (dy * share).round() as i64);
-            for (x, y) in outlined.pixels() {
-                put(i64::from(x) + by.0, i64::from(y) + by.1, colour);
-            }
-        }
-    }
-    if let Some((colour, _)) = look.outline {
-        for (x, y) in outlined.pixels() {
-            put(i64::from(x), i64::from(y), colour);
-        }
-    }
-    let bands = look.fill.len();
-    for (x, y) in letters.pixels() {
-        let (_, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
-        let band = ((v / frame.height + 0.5) * bands as f32).max(0.0) as usize;
-        put(i64::from(x), i64::from(y), look.fill[band.min(bands - 1)]);
+    for (one, down) in ready.iter_mut().zip(down) {
+        one.fit.starts.iter_mut().for_each(|(_, y)| *y += down);
     }
 }

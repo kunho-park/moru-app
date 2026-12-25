@@ -9,6 +9,7 @@
   import { laneName } from './laneFiles.svelte';
   import { loaderLabel } from './launcherCopy';
   import PackAvatar from './PackAvatar.svelte';
+  import PictureLook from './PictureLook.svelte';
   import ProgressBar from './ProgressBar.svelte';
   import RawError from './RawError.svelte';
 
@@ -39,16 +40,22 @@
     return [p.version, loaderLabel(p.loader, p.minecraft), p.minecraft ? `MC ${p.minecraft}` : null].filter(Boolean).join(' · ');
   });
 
+  let donePictures = $derived(done?.copy?.pictures ?? 0);
+
   // Only show figures that have a real value — never a dash placeholder.
   let statCells = $derived.by(() => {
     const q = done?.quality;
-    if (!q) return [];
     const items: { key: string; label: string; value: string; tone?: 'ok' | 'warn' }[] = [];
-    if (q.lines > 0) items.push({ key: 'lines', label: t.statLines, value: num.format(q.lines) });
-    if (q.reviewed > 0) items.push({ key: 'reviewed', label: t.statReviewed, value: num.format(q.reviewed), tone: 'ok' });
-    if (q.corrected > 0) items.push({ key: 'corrected', label: t.statCorrected, value: num.format(q.corrected) });
-    if (q.left > 0) items.push({ key: 'left', label: t.statLeft, value: num.format(q.left), tone: 'warn' });
-    else if (q.terms != null && q.terms > 0) items.push({ key: 'terms', label: t.statTerms, value: num.format(q.terms) });
+    if (q) {
+      if (q.lines > 0) items.push({ key: 'lines', label: t.statLines, value: num.format(q.lines) });
+      if (donePictures > 0) items.push({ key: 'pictures', label: t.statPictures, value: num.format(donePictures) });
+      if (q.reviewed > 0) items.push({ key: 'reviewed', label: t.statReviewed, value: num.format(q.reviewed), tone: 'ok' });
+      if (q.corrected > 0) items.push({ key: 'corrected', label: t.statCorrected, value: num.format(q.corrected) });
+      if (q.left > 0) items.push({ key: 'left', label: t.statLeft, value: num.format(q.left), tone: 'warn' });
+      else if (!donePictures && q.terms != null && q.terms > 0) items.push({ key: 'terms', label: t.statTerms, value: num.format(q.terms) });
+    } else if (donePictures > 0) {
+      items.push({ key: 'pictures', label: t.statPictures, value: num.format(donePictures) });
+    }
     return items;
   });
 
@@ -58,7 +65,7 @@
     done ? (done.share.state === 'waiting' && done.share.hold === 'name') || done.share.state === 'failed' : false
   );
   let hasExtraRightCard = $derived(
-    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.left.length > 0))
+    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.left.length > 0 || done.picture))
   );
   let previewSamples = $derived(done?.samples?.slice(0, hasExtraRightCard ? 2 : 3) ?? []);
   let utilityCount = $derived(done ? 2 + (done.applied ? 1 : 0) + (!shown.includes('open-map-folder') ? 1 : 0) : 0);
@@ -229,7 +236,7 @@
         {/if}
 
         {#if statCells.length > 0}
-          <div class={['stat-grid', statCells.length === 3 ? 'cols-3' : statCells.length === 1 ? 'cols-1' : '']}>
+          <div class={['stat-grid', statCells.length === 3 ? 'cols-3' : statCells.length === 1 ? 'cols-1' : statCells.length > 3 && statCells.length % 2 === 1 ? 'cols-odd' : '']}>
             {#each statCells as cell (cell.key)}
               <div class="stat-cell">
                 <span class="stat-label">{cell.label}</span>
@@ -237,6 +244,22 @@
               </div>
             {/each}
           </div>
+        {/if}
+
+        {#if done.picture}
+          <section class="plate done-picture" aria-label={t.donePictureTitle}>
+            <PictureLook
+              picture={done.picture}
+              {locale}
+              label={t.donePictureTitle}
+              heading={t.donePictureTitle}
+              badge={donePictures > 0 ? fmt(t.stageUnitPictures, { n: num.format(donePictures) }) : ''}
+              maxHeight={200}
+              compact
+              embedded
+              showLeftSummary={false}
+            />
+          </section>
         {/if}
 
         <!-- What nobody read over, by the button that has it read -->
@@ -457,6 +480,9 @@
 
   .stat-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .stat-grid.cols-1 { grid-template-columns: minmax(0, 1fr); }
+  .stat-grid.cols-odd > :first-child { grid-column: 1 / -1; }
+
+  .done-picture { overflow: hidden; display: flex; flex-direction: column; }
 
   .result-preview { overflow: hidden; display: flex; flex-direction: column; }
   .preview-head { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); background: var(--bg-deep); }

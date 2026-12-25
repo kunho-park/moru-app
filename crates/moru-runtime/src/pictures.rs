@@ -1,18 +1,58 @@
 //! The pictures of a job's map: as a run reads them, and as a copy of the
 //! map has them, with the job's translation drawn in.
 
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use moru_core::output::RefusedRow;
 use moru_core::scene::Shown;
 use moru_core::world::PICTURES;
+use moru_core::world::patch::Patch;
 use moru_core::world::pictures::{
     MapPicture, MapPixels, MapTile, map_color, nearest_map_color, pictures,
 };
 use moru_picture::{Canvas, Face, Fonts, Image, Outcome, Weight, redraw};
 use moru_translate::JobDir;
 use moru_translate::pictures::{Drawn, Read, Readings};
+
+/// In the folder of a job that started from somebody's translation of its
+/// map: that translation.
+pub const SHARED_PATCH: &str = "shared.moru-map";
+
+/// The translation `job` started from, if it did.
+pub fn shared_patch(job: &JobDir) -> Result<Option<Patch>, String> {
+    match fs::read(job.dir.join(SHARED_PATCH)) {
+        Ok(bytes) => Patch::read(&bytes).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The pictures of the job's map, by their ids, that the translation it
+/// started from has painted already.
+pub fn painted(job: &JobDir) -> Result<HashSet<String>, String> {
+    let Some(patch) = shared_patch(job)?.filter(|patch| !patch.pictures.is_empty()) else {
+        return Ok(HashSet::new());
+    };
+    let map = Path::new(&job.record.modpack);
+    let (tiles, _) = patch.tiles(map)?;
+    let new: HashSet<i32> = tiles.iter().map(|tile| tile.map).collect();
+    let pictures = pictures(map)?.into_iter().map(|(picture, _)| picture);
+    Ok(pictures
+        .filter(|picture| maps_of(picture).any(|map| new.contains(&map)))
+        .map(|picture| picture.id)
+        .collect())
+}
+
+/// The numbers of the map items a picture is on.
+fn maps_of(picture: &MapPicture) -> impl Iterator<Item = i32> + '_ {
+    let copies = picture.copies.iter().flatten();
+    let tiles = picture.tiles.iter().chain(copies);
+    tiles.filter_map(|tile| tile.map(|(map, _)| map))
+}
 
 /// Where what was read in pictures is kept for the person's next jobs.
 pub fn readings_dir(data: &Path) -> PathBuf {

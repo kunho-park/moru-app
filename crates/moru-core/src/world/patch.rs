@@ -267,7 +267,8 @@ impl Patch {
         let files = pictures::files(&save);
         let new: BTreeMap<i32, &MapTile> = tiles.iter().map(|tile| (tile.map, tile)).collect();
         let files = new.keys().filter_map(|map| Some((*map, *files.get(map)?)));
-        let old = pictures::read(&save, &files.collect::<Vec<_>>(), Some)?;
+        let files: Vec<(i32, usize)> = files.collect();
+        let old = pictures::read(&save, &files, |_, _, cells| Some(cells.to_vec()))?;
         for (map, tile) in new {
             let old = old.get(&map).ok_or_else(|| pictures::missing(map))?;
             let picture = PatchPicture::new(map, old, &tile.colors);
@@ -493,9 +494,10 @@ impl Painted {
         }
         let digests: HashSet<&str> = patch.iter().map(|new| new.digest.as_str()).collect();
         let files: Vec<(i32, usize)> = pictures::files(save).into_iter().collect();
-        let mut own: BTreeMap<i32, (String, Vec<u8>)> = pictures::read(save, &files, |cells| {
-            let digest = digest_of(&cells);
-            digests.contains(digest.as_str()).then_some((digest, cells))
+        let mut own = pictures::read(save, &files, |_, _, cells| {
+            let digest = digest_of(cells);
+            let known = digests.contains(digest.as_str());
+            known.then(|| (digest, cells.to_vec()))
         })?;
         let mut new: BTreeMap<i32, &PatchPicture> = BTreeMap::new();
         let mut moved: BTreeMap<&str, Vec<&PatchPicture>> = BTreeMap::new();

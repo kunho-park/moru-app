@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use moru_core::glossary::LangPair;
 use moru_core::world::patch::Patch;
+use moru_runtime::pictures::{SHARED_PATCH, shared_patch};
 use moru_translate::job::now_ms;
 use moru_translate::previous::Previous;
 use moru_translate::{JobDir, LaneFile};
@@ -20,8 +21,6 @@ use crate::jobs::Scan;
 use crate::taken::{GONE, Taken};
 use crate::{Job, Workbench, blocking, detail};
 
-/// In the folder of a job that keeps such a translation's lines.
-const PATCH_FILE: &str = "shared.moru-map";
 /// The person waits for this on the way to the start.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The site lists the likeliest first.
@@ -181,7 +180,11 @@ impl Workbench {
                 .scan_current(&selection.path, &pair, None, None, &|_| {})?
                 .expect("uninterrupted scan");
             let rows = kept_of(&patch, &scan, &pair);
-            this.keep_taken(&selection, pair, &scan, &rows, from)
+            let id = this.keep_taken(&selection, pair, &scan, &rows, from)?;
+            if !patch.pictures.is_empty() {
+                Self::start_from(&this.open_job(&id)?, &patch)?;
+            }
+            Ok(id)
         })
         .await?;
         self.finish_job(job.clone(), now_ms()).await;
@@ -191,7 +194,7 @@ impl Workbench {
     /// The start of a job that keeps the lines of `patch`: its first run
     /// decides which of them still fit ([`keep_shared`]).
     pub(crate) fn start_from(job: &JobDir, patch: &Patch) -> Result<(), String> {
-        std::fs::write(job.dir.join(PATCH_FILE), patch.write()?).map_err(detail)
+        std::fs::write(job.dir.join(SHARED_PATCH), patch.write()?).map_err(detail)
     }
 }
 
@@ -202,11 +205,7 @@ pub(crate) fn keep_shared(
     scan: &Scan,
     pair: &LangPair,
 ) -> Result<Option<Previous>, String> {
-    match std::fs::read(job.dir.join(PATCH_FILE)) {
-        Ok(bytes) => Ok(Some(kept_of(&Patch::read(&bytes)?, scan, pair))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(detail(error)),
-    }
+    Ok(shared_patch(job)?.map(|patch| kept_of(&patch, scan, pair)))
 }
 
 /// The lines of the map in `scan` that `patch` translates.

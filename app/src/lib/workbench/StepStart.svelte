@@ -13,7 +13,7 @@
   import PackAvatar from './PackAvatar.svelte';
   import RawError from './RawError.svelte';
   import ZipNote from './ZipNote.svelte';
-  import { kindRows, pickKind, pickUnit, unitName, unitRows } from './scope';
+  import { kindRows, pickKind, pickPictures, pickUnit, picturesLeftOut, unitName, unitRows } from './scope';
   import { settingsCopy } from './settingsCopy';
 
   let { flow, locale }: { flow: Flow; locale: Locale } = $props();
@@ -51,6 +51,8 @@
   });
   let shownUnits = $derived(filteredUnits.slice(modPage * modPageSize, (modPage + 1) * modPageSize));
   let kinds = $derived(start ? kindRows(start.units, start.scope) : []);
+  let mapPictures = $derived(start?.map ? (start.pictures ?? 0) : 0);
+  let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
 
   function langLabel(code: string): string {
     return Object.hasOwn(gameLocales, code) ? langNames.of(gameLocales[code]!) ?? code : code;
@@ -239,6 +241,20 @@
         {/if}
 
         <div class="plate-list">
+          {#if mapPictures > 0}
+            <div class="switch-row">
+              <div class="switch-info">
+                <span class="switch-label">{t.switchPicturesLabel}</span>
+                <span class="switch-meta">
+                  {fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(mapPictures) })}
+                </span>
+              </div>
+              <button type="button" class="switch-btn" role="switch" aria-label={t.switchPicturesLabel}
+                aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
+                onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
+            </div>
+          {/if}
+
           {#if offer?.slow}
             {@const slowPrice = formatOfferPrice(offer.slow.cost, locale, t).primary}
             {@const slowTime = formatOfferTime(offer.slow.minutes, locale, t)}

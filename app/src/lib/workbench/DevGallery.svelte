@@ -8,10 +8,12 @@
   import { flowSamples } from './flowSamples';
   import FlowSteps from './FlowSteps.svelte';
   import HistoryDrawer from './HistoryDrawer.svelte';
-  import type { DesktopClient, Job, Locale, ReviewBatch, ReviewRow, ReviewTerm, Settings, SettingsPatch } from './ipc';
+  import type { DesktopClient, Job, Locale, MapPicture, ReviewBatch, ReviewPreview, ReviewRow, ReviewTerm, RowId, Scope, Settings, SettingsPatch } from './ipc';
+  import { MAP_PICTURES_FILE } from './scope';
   import ManualExportModal from './ManualExportModal.svelte';
   import Review from './Review.svelte';
   import { ReviewDesk } from './ReviewDesk.svelte';
+  import { sampleBannerPicture, samplePlaquePicture } from './samplePictures';
   import SettingsSurface, { type SettingsTab } from './SettingsSurface.svelte';
   import { WorkbenchState } from './state.svelte';
   import { ThemePreference } from './theme.svelte';
@@ -24,6 +26,7 @@
 
   const extraIds = [
     '1-from-v20',
+    '3-start-map-pictures-off',
     '4-working-review',
     '4-working-keep-open',
     '5-done-launcher',
@@ -33,10 +36,14 @@
     'drawer-chat-busy',
     'drawer-history',
     'modal-export',
+    'modal-export-map',
     'modal-delete',
     'view-settings',
     'view-review',
     'view-review-map',
+    'view-review-focus-picture',
+    'view-review-map-pictures',
+    'view-review-map-pictures-states',
     'view-review-pictures',
     'view-workbench',
     'view-log',
@@ -57,6 +64,7 @@
   let slowChoice = $state<boolean | null>(null);
   let applyChoice = $state<boolean | null>(null);
   let shareChoice = $state<boolean | null>(null);
+  let scopeChoice = $state<Scope | null>(null);
   let v20Dismissed = $state(false);
   let shell = $state<AppShell>();
   let overlayState = $state<PageOverlay | null>(null);
@@ -137,6 +145,30 @@
 
   const sampleMapRows: ReviewRow[] = [
     {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-banner.0_text', source_digest: 'pb0' },
+      source_text: 'LEVEL 1',
+      translated_text: '레벨 1',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-banner.1_text', source_digest: 'pb1' },
+      source_text: 'JUMP ACROSS',
+      translated_text: '건너뛰세요',
+      status: 'warning', errors: ["Much longer than its source: something is added"], revision: 1, reviewed: false, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-plaque.0_text', source_digest: 'pp0' },
+      source_text: 'NORTH GATE',
+      translated_text: '북쪽 성문',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-plaque.1_text', source_digest: 'pp1' },
+      source_text: 'CHECKPOINT',
+      translated_text: '체크포인트',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
       id: { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', source_digest: 'm1' },
       source_text: 'North Gate — Enter at your own risk',
       translated_text: '북쪽 성문 — 위험을 감수하고 들어가세요',
@@ -156,6 +188,63 @@
     },
   ];
 
+  // Picture rows demonstrating every required edge state (not drawn, untranslated, loading, gone, error, busy).
+  const samplePictureStateRows: ReviewRow[] = [
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-left.0_text', source_digest: 'sl0' },
+      source_text: 'LEVEL 1',
+      translated_text: '레벨 1',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-left.1_text', source_digest: 'sl1' },
+      source_text: 'JUMP ACROSS',
+      translated_text: '건너뛰세요',
+      status: 'passed', errors: [], revision: 1, reviewed: false, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-untranslated.0_text', source_digest: 'su0' },
+      source_text: 'NORTH GATE',
+      translated_text: null,
+      status: 'pending', errors: [], revision: 1, reviewed: false, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-untranslated.1_text', source_digest: 'su1' },
+      source_text: 'CHECKPOINT',
+      translated_text: null,
+      status: 'pending', errors: [], revision: 1, reviewed: false, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-loading.0_text', source_digest: 'sd0' },
+      source_text: 'ALPINE SUMMIT',
+      translated_text: '알파인 정상',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-gone.0_text', source_digest: 'sg0' },
+      source_text: 'OLD POSTER',
+      translated_text: '오래된 포스터',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-error.0_text', source_digest: 'se0' },
+      source_text: 'CAUTION ICE',
+      translated_text: '빙판 주의',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: MAP_PICTURES_FILE, key: 'pic-busy.0_text', source_digest: 'sb0' },
+      source_text: 'FINISH LINE',
+      translated_text: '결승선',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+  ];
+
+  const liveMapRows = sampleMapRows.map(row => ({ ...row }));
+  const liveStateRows = samplePictureStateRows.map(row => ({ ...row }));
+
+  const doneBannerPreview: MapPicture = sampleBannerPicture();
+
   const sampleTerms: ReviewTerm[] = [
     { source: 'Ember Core', target: '잔불 코어', key_scope: [] },
     { source: 'Pale Blade', target: '창백한 검', key_scope: [] },
@@ -173,7 +262,71 @@
   const mockClient: DesktopClient = {
     kind: 'offline',
     async call(command, args, ..._listener) {
-      if (command === 'review_rows') return ((args as { id?: string }).id === 'job-map' ? sampleMapRows : sampleRows) as never;
+      if (command === 'review_rows') {
+        const id = (args as { id?: string }).id;
+        if (id === 'job-map') return liveMapRows.map(r => ({ ...r })) as never;
+        if (id === 'job-map-states') return liveStateRows.map(r => ({ ...r })) as never;
+        return sampleRows as never;
+      }
+      if (command === 'review_places') {
+        const { files = [] } = args as { files?: string[] };
+        return {
+          files: files.map(file => ({ name: null, kind: file.startsWith('level.dat!/') ? 'world' : 'language' })),
+          scenes: [],
+        } as never;
+      }
+      if (command === 'review_edit') {
+        const { id, edits } = args as { id: string; edits: { id: RowId; text: string }[] };
+        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : sampleRows;
+        return {
+          job: id,
+          changes: edits.map(({ id: rowId, text }) => {
+            const current = pool.find(r => r.id.file === rowId.file && r.id.key === rowId.key);
+            return { id: rowId, before: current?.translated_text ?? null, after: text, revision: current?.revision ?? 1, issues: [], baseline: null };
+          }),
+          failures: [],
+        } as never;
+      }
+      if (command === 'review_commit') {
+        const { id, preview } = args as { id: string; preview: ReviewPreview };
+        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : sampleRows;
+        for (const change of preview.changes) {
+          const row = pool.find(r => r.id.file === change.id.file && r.id.key === change.id.key);
+          if (row) {
+            row.translated_text = change.after;
+            row.revision += 1;
+            row.reviewed = true;
+            row.changed = true;
+            row.status = 'passed';
+            row.errors = [];
+          }
+        }
+        return { id: sampleBatches.length + 1, rows: preview.changes.length, undone: false } as never;
+      }
+      if (command === 'map_picture') {
+        const { picture } = args as { id: string; picture: string };
+        if (picture === 'pic-banner') {
+          const r0 = liveMapRows.find(r => r.id.key === 'pic-banner.0_text')?.translated_text ?? '레벨 1';
+          const r1 = liveMapRows.find(r => r.id.key === 'pic-banner.1_text')?.translated_text ?? '건너뛰세요';
+          return sampleBannerPicture(r0, r1) as never;
+        }
+        if (picture === 'pic-plaque') {
+          const r0 = liveMapRows.find(r => r.id.key === 'pic-plaque.0_text')?.translated_text ?? '북쪽 성문';
+          const r1 = liveMapRows.find(r => r.id.key === 'pic-plaque.1_text')?.translated_text ?? '체크포인트';
+          return samplePlaquePicture(r0, r1) as never;
+        }
+        if (picture === 'pic-left') {
+          return sampleBannerPicture('레벨 1', '건너뛰세요', [
+            ['pic-left.1_text', 'the letters of this text were not found in its picture'],
+          ]) as never;
+        }
+        if (picture === 'pic-untranslated') return samplePlaquePicture(null, null) as never;
+        if (picture === 'pic-loading') return new Promise(() => {}) as never;
+        if (picture === 'pic-gone') throw new Error('picture-gone: The map has no such picture any more.');
+        if (picture === 'pic-error') throw new Error('world-open: /saves/Eldoria/session.lock: permission denied');
+        if (picture === 'pic-busy') throw new Error('Another operation is still using this job or session.');
+        return doneBannerPreview as never;
+      }
       if (command === 'review_batches') return sampleBatches as never;
       if (command === 'review_terms') return sampleTerms as never;
       if (command === 'model_connections') return { keys: ['openrouter', 'anthropic', 'openai'], chatgpt: [], codex: [], local: [['ollama', ['qwen3:8b']]] } as never;
@@ -241,18 +394,50 @@
     id: 'job-map',
     display_name: 'The Lost Ruins of Eldoria',
     is_map: true,
+    export_directory: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria (한국어)',
+    export_automatic: false,
+    after: {
+      files: { state: 'off', hold: null, at_ms: null, error: null },
+      place: { state: 'done', hold: null, at_ms: null, error: null },
+      share: { state: 'done', hold: null, at_ms: null, error: null },
+      copy: {
+        directory: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria (한국어)',
+        path: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria (한국어)',
+        zip: false,
+        pictures: 8,
+        behind: false,
+      },
+    },
     instance: { name: 'The Lost Ruins of Eldoria', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true },
   };
+  wb.mapCopies.set(sampleMapJob.id, {
+    directory: sampleMapJob.export_directory!,
+    path: sampleMapJob.export_directory!,
+    zip: false,
+    translated: 664,
+    pictures: 8,
+    withheld: { rows: [], files: [] },
+    left: [
+      { text: 'elder_gate_key', reason: 'command', count: 3, place: 'level.dat!/functions/eldoria#story/gate' },
+    ],
+    open_error: null,
+  });
+
+  const sampleMapStatesJob: Job = { ...sampleMapJob, id: 'job-map-states' };
 
   const packDesk = new ReviewDesk(mockClient, 'job-hollow');
   const mapDesk = new ReviewDesk(mockClient, 'job-map');
+  const mapStatesDesk = new ReviewDesk(mockClient, 'job-map-states');
   void packDesk.ensureLoaded().then(() => {
     packDesk.filters.clear();
     if (sampleRows[1]) packDesk.edit(sampleRows[1]);
   });
   void mapDesk.ensureLoaded().then(() => {
     mapDesk.filters.clear();
-    if (sampleMapRows[1]) mapDesk.edit(sampleMapRows[1]);
+    if (liveMapRows[1]) mapDesk.edit(liveMapRows[1]);
+  });
+  void mapStatesDesk.ensureLoaded().then(() => {
+    mapStatesDesk.filters.clear();
   });
 
   $effect(() => {
@@ -272,6 +457,7 @@
     slowChoice = null;
     applyChoice = null;
     shareChoice = null;
+    scopeChoice = null;
     overlayState = null;
     chatState = null;
     historyState = null;
@@ -283,6 +469,9 @@
     let base: Flow;
     if (Object.hasOwn(flowSamples, id)) {
       base = flowSamples[id as keyof typeof flowSamples];
+    } else if (id === '3-start-map-pictures-off') {
+      const m = flowSamples['3-start-map'];
+      base = { ...m, start: m.start ? { ...m.start, scope: { files: [MAP_PICTURES_FILE] } } : null };
     } else if (id === '4-working-keep-open') {
       base = { ...flowSamples['4-working'], runsWithoutWindow: false };
     } else if (id === '4-working-review') {
@@ -307,8 +496,10 @@
       base = { ...d, done: d.done ? { ...d.done, play: null } : null };
     } else if (id === 'view-workbench' || id === 'view-log') {
       base = flowSamples['4-working'];
-    } else if (id.startsWith('view-review') || id === 'modal-export') {
-      base = flowSamples['5-done'];
+    } else if (id.startsWith('view-review') || id === 'modal-export' || id === 'modal-export-map') {
+      base = id === 'modal-export-map' || id.startsWith('view-review-map') || id === 'view-review-focus-picture'
+        ? flowSamples['5-done-map']
+        : flowSamples['5-done'];
     } else if (id === 'drawer-history') {
       base = { ...flowSamples['1-home'], past: flowSamples['5-done'].past };
     } else {
@@ -329,13 +520,17 @@
         : line),
     } : base.work;
 
-    const done = base.done && locale === 'en' && base.done.copy ? {
-      ...base.done,
-      copy: { ...base.done.copy, directory: base.done.copy.directory.replace('(한국어)', '(Korean)') },
-    } : base.done;
+    const doneBase = base.done && base.done.copy?.pictures
+      ? { ...base.done, picture: doneBannerPreview }
+      : base.done;
+    const done = doneBase && locale === 'en' && doneBase.copy ? {
+      ...doneBase,
+      copy: { ...doneBase.copy, directory: doneBase.copy.directory.replace('(한국어)', '(Korean)') },
+    } : doneBase;
 
     const start = base.start ? {
       ...base.start,
+      scope: scopeChoice ?? base.start.scope,
       chosen: presetChoice ?? base.start.chosen,
       slow: slowChoice ?? base.start.slow,
       apply: applyChoice ?? base.start.apply,
@@ -365,6 +560,7 @@
       setSlow(on) { slowChoice = on; },
       setApply(on) { applyChoice = on; },
       setShare(on) { shareChoice = on; },
+      async setScope(scope) { scopeChoice = scope; },
       async begin() { switchSample('4-working'); },
       async pause() { switchSample('4-paused'); },
       async resume() { switchSample('4-working'); },
@@ -440,7 +636,7 @@
   });
 
   let activeDelete = $derived(deleteModal ?? (selectedId === 'modal-delete' ? flow.past[2] ?? flow.past[0] ?? null : null));
-  let activeExport = $derived(exportModal || selectedId === 'modal-export');
+  let activeExport = $derived(exportModal || selectedId === 'modal-export' || selectedId === 'modal-export-map');
 </script>
 
 {#if showChrome}
@@ -528,14 +724,34 @@
             </div>
           </div>
         </section>
+      {:else if selectedId === 'view-review-map-pictures' || selectedId === 'view-review-map-pictures-states'}
+        {#key selectedId}
+          <Review
+            {wb}
+            job={selectedId === 'view-review-map-pictures-states' ? sampleMapStatesJob : sampleMapJob}
+            deskOverride={selectedId === 'view-review-map-pictures-states' ? mapStatesDesk : mapDesk}
+            initialTab="pictures"
+          />
+        {/key}
+      {:else if selectedId === 'view-review-focus-picture'}
+        {#key selectedId}
+          <Review
+            {wb}
+            job={sampleMapJob}
+            deskOverride={mapDesk}
+            initialTab="lines"
+          />
+        {/key}
       {:else}
-        <Review
-          {wb}
-          job={selectedId === 'view-review-map' ? sampleMapJob : sampleJob}
-          deskOverride={selectedId === 'view-review-map' ? mapDesk : packDesk}
-          initialTab={selectedId === 'view-review-map' ? 'map' : 'lines'}
-          onOpenPictures={() => switchSample('view-review-pictures')}
-        />
+        {#key selectedId}
+          <Review
+            {wb}
+            job={selectedId === 'view-review-map' ? sampleMapJob : sampleJob}
+            deskOverride={selectedId === 'view-review-map' ? mapDesk : packDesk}
+            initialTab={selectedId === 'view-review-map' ? 'map' : 'lines'}
+            onOpenPictures={selectedId === 'view-review-map' ? undefined : () => switchSample('view-review-pictures')}
+          />
+        {/key}
       {/if}
     {:else if active === 'detail'}
       <WorkDetailView
@@ -562,8 +778,8 @@
         onCancel={() => { deleteModal = null; if (selectedId === 'modal-delete') switchSample('1-home'); }} />
     {/if}
     {#if activeExport}
-      <ManualExportModal {wb} job={sampleJob} {locale}
-        onClose={() => { exportModal = false; if (selectedId === 'modal-export') switchSample('5-done'); }} />
+      <ManualExportModal {wb} job={selectedId === 'modal-export-map' ? sampleMapJob : sampleJob} {locale}
+        onClose={() => { exportModal = false; if (selectedId === 'modal-export' || selectedId === 'modal-export-map') switchSample('5-done'); }} />
     {/if}
   {/snippet}
 </AppShell>

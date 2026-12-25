@@ -133,7 +133,7 @@
         />
       {:else if active === 'review'}
         {#if reviewJob}
-          <Review {wb} job={reviewJob} onOpenPictures={() => (showPictures = true)} />
+          <Review {wb} job={reviewJob} onOpenPictures={reviewJob.is_map ? undefined : () => (showPictures = true)} />
         {:else}
           <div class="plate plate-pad"><p class="fact-line">{wb.text.noJob}</p></div>
         {/if}

@@ -542,7 +542,7 @@ impl Run<'_> {
         let stop = || self.stopped();
         let folder = PathBuf::from(&job.record.modpack);
         let pair = LangPair::new(&job.record.source, &job.record.target);
-        let Some(scan) = self.scan(job, &folder, &pair)? else {
+        let Some(mut scan) = self.scan(job, &folder, &pair)? else {
             return Ok(None);
         };
         self.phase("model");
@@ -628,6 +628,9 @@ impl Run<'_> {
                 .collect(),
         };
         let store = GlossaryStore::new(self.wb.0.data.join("glossaries"));
+        // What somebody painted already is not read again.
+        let painted = moru_runtime::pictures::painted(job)?;
+        scan.pictures.retain(|drawn| !painted.contains(&drawn.id));
         let dir = job.dir.clone();
         let again = AtomicBool::new(Approved::load(&dir).is_some_and(|approved| approved.again));
         let meters = Meters::new(chains.plans(), now_ms());

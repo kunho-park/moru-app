@@ -161,7 +161,7 @@ test('editing a picture row commits in place and updates its picture group revis
           saved = preview.changes[0]!.after;
           return { id: 1, rows: 1, undone: false };
         }
-        case 'map_picture': {
+        case 'picture': {
           mapPictureCalls++;
           return { width: 256, height: 128, about: 'sign', before: 'data:image/png;base64,a', after: `data:image/png;base64,b${mapPictureCalls}`, left: [] };
         }

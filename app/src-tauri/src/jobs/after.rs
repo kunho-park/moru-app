@@ -110,6 +110,8 @@ struct After {
     /// A map's copy that was written beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     copy: Option<Copied>,
+    /// Pictures with their words translated in what was written.
+    pictures: usize,
     /// The person was told that it is done.
     told: bool,
 }
@@ -120,9 +122,6 @@ pub(crate) struct Copied {
     directory: String,
     path: String,
     zip: bool,
-    /// Pictures with their words translated.
-    #[serde(default)]
-    pictures: usize,
     /// What the job delivered then.
     #[serde(default)]
     stamp: Option<String>,
@@ -133,7 +132,6 @@ struct CopyView {
     directory: String,
     path: String,
     zip: bool,
-    pictures: usize,
     /// Lines of the job changed since.
     behind: bool,
 }
@@ -155,12 +153,15 @@ pub(crate) struct AfterView {
     pub(super) place: StepView,
     pub(super) share: StepView,
     copy: Option<CopyView>,
+    pictures: usize,
 }
 
 /// What a step came to.
 pub(crate) enum Taken {
     Done,
-    Copied(Copied),
+    /// The files, and how many pictures in them have their words translated.
+    Made(usize),
+    Copied(Copied, usize),
     Wait(Hold, Option<String>, Option<Duration>),
     Failed(String),
 }
@@ -185,7 +186,7 @@ impl Step {
 
     fn settle(&mut self, taken: Taken, now: u64) {
         *self = match taken {
-            Taken::Done | Taken::Copied(_) => Step {
+            Taken::Done | Taken::Made(_) | Taken::Copied(..) => Step {
                 state: StepState::Done,
                 ..Step::default()
             },
@@ -369,6 +370,7 @@ impl Workbench {
                     hardcoded,
                 }),
                 copy: None,
+                pictures: 0,
                 told: false,
             },
         )
@@ -454,11 +456,11 @@ impl Workbench {
             files: view(&after.files, FinishStep::Files),
             place: view(&after.place, FinishStep::Place),
             share: view(&after.share, FinishStep::Share),
+            pictures: after.pictures,
             copy: after.copy.as_ref().map(|copy| CopyView {
                 directory: copy.directory.clone(),
                 path: copy.path.clone(),
                 zip: copy.zip,
-                pictures: copy.pictures,
                 behind: copy.stamp.is_some() && stamp(job).is_ok_and(|now| now != copy.stamp),
             }),
         })
@@ -652,8 +654,13 @@ impl Workbench {
             ));
         }
         let kept = After::load(&job.dir).map_or(Ok(()), |mut after| {
-            if let Taken::Copied(copy) = &taken {
-                after.copy = Some(copy.clone());
+            match &taken {
+                Taken::Made(pictures) => after.pictures = *pictures,
+                Taken::Copied(copy, pictures) => {
+                    after.copy = Some(copy.clone());
+                    after.pictures = *pictures;
+                }
+                _ => {}
             }
             after.step(kind).settle(taken, now);
             after.save(&job.dir)
@@ -689,7 +696,7 @@ impl Workbench {
             this.export_into(&job, &job.dir.join("exports"))
         })
         .await
-        .map_or_else(folder_or_failed, |_| Taken::Done)
+        .map_or_else(folder_or_failed, |files| Taken::Made(files.pictures))
     }
 
     async fn place(&self, id: String, game_closed: bool) -> Taken {
@@ -704,13 +711,13 @@ impl Workbench {
                     pictures,
                     ..
                 } = this.copy_map_beside(&job)?;
-                return Ok(Taken::Copied(Copied {
+                let copy = Copied {
                     directory,
                     path,
                     zip,
-                    pictures,
                     stamp: stamp(&job)?,
-                }));
+                };
+                return Ok(Taken::Copied(copy, pictures));
             }
             this.put_into_game(&job, game_closed)
         })

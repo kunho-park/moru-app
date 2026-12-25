@@ -110,6 +110,10 @@ describe('Step 3 start screen facts, CTA and cap', () => {
     const mapPicOnly = startActionInfo({ ...flowSamples['3-start-map'].start!, lines: 0, pictures: 4 }, 'ko', ko);
     expect(mapPicOnly.headline).toContain('4');
     expect(mapPicOnly.ctaKind).toBe('begin');
+
+    const packPicOnly = startActionInfo({ ...flowSamples['3-start'].start!, lines: 0, pictures: 312 }, 'ko', ko);
+    expect(packPicOnly.headline).toContain('312');
+    expect(packPicOnly.ctaKind).toBe('begin');
   });
 
   test('never invents a price for an unpriced preset and states exact USD cap for priced presets', () => {
@@ -192,6 +196,15 @@ describe('Step 5 done CTA variants', () => {
     // Taken out of the game, it can still be behind on the site.
     const out = { ...flowSamples['5-done-taken-out'].done!, behind: { place: false, share: true } };
     expect(donePrimaryAction(out, 'ko', ko)).toMatchObject({ kind: 'apply-now', secondaryKind: 'send-fixes' });
+  });
+
+  test('recommends resource-pack-only save first when it covers every row of a map', () => {
+    const baseMap = flowSamples['5-done-map'].done!;
+    expect(donePrimaryAction(baseMap, 'ko', ko).kind).toBe('open-map-folder');
+    expect(donePrimaryAction({ ...baseMap, packOnly: { covered: 871, total: 871, full: true } }, 'ko', ko))
+      .toMatchObject({ kind: 'save-pack', secondaryKind: 'open-map-folder' });
+    expect(donePrimaryAction({ ...baseMap, packOnly: { covered: 620, total: 871, full: false } }, 'ko', ko).kind)
+      .toBe('open-map-folder');
   });
 
   test('says what the last step waits for', () => {

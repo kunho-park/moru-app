@@ -141,6 +141,7 @@ const words = {
   startTitleUpdated: ['새 {lines}줄만 번역할까요?', 'Translate {lines} new {lines|line|lines}?', '新しい {lines} 行だけ翻訳しますか？', '只翻译新增的 {lines} 行吗？'],
   startTitleMap: ['맵에서 {lines}줄을 찾았어요', 'Found {lines} {lines|line|lines} in this map', 'マップから {lines} 行見つかりました', '在地图中找到 {lines} 行'],
   startTitleMapPictures: ['맵에서 그림 {pictures}장을 찾았어요', 'Found {pictures} {pictures|picture|pictures} in this map', 'マップから画像 {pictures} 枚見つかりました', '在地图中找到 {pictures} 张图片'],
+  startTitlePackPictures: ['그림 {pictures}장을 확인해 번역할까요?', 'Check {pictures} {pictures|picture|pictures} for text?', '画像 {pictures} 枚の文字を確認しますか？', '要检查 {pictures} 张图片中的文字吗？'],
   startTitleNothing: ['번역할 줄이 남아 있지 않아요', 'No lines left to translate', '翻訳する行が残っていません', '没有剩余可翻译的行'],
   startTitleNoAi: ['번역할 AI를 먼저 연결해 주세요', 'Connect an AI first', '先に AI を接続してください', '请先连接一个 AI'],
   startCtaFresh: ['번역 시작', 'Start translation', '翻訳を始める', '开始翻译'],
@@ -186,6 +187,9 @@ const words = {
   switchPicturesLabel: ['벽의 그림 번역', 'Translate wall pictures', '壁の画像を翻訳', '翻译墙上图片'],
   switchPicturesMeta: ['그림 {n}장', '{n} {n|picture|pictures}', '画像 {n} 枚', '{n} 张图片'],
   switchPicturesOffMeta: ['그림 {n}장 · 제외', '{n} {n|picture|pictures} · Left out', '画像 {n} 枚 · 除外', '{n} 张图片 · 已排除'],
+  switchPackPicturesLabel: ['그림 속 글자 번역', 'Translate text in pictures', '画像の中の文字を翻訳', '翻译图片中的文字'],
+  switchPackPicturesMeta: ['메뉴·안내서 그림 {n}장 확인', 'Check {n} menu & guide {n|picture|pictures}', 'メニュー・ガイド画像 {n} 枚を確認', '检查 {n} 张菜单与指南图片'],
+  switchPackPicturesOffMeta: ['메뉴·안내서 그림 {n}장 · 제외', '{n} menu & guide {n|picture|pictures} · Left out', 'メニュー・ガイド画像 {n} 枚 · 除外', '{n} 张菜单与指南图片 · 已排除'],
   detailsBtn: ['자세히', 'Details', 'くわしく', '详细设置'],
   detailSheetTitle: ['번역 자세히 설정', 'Translation details', '翻訳のくわしい設定', '详细翻译设置'],
   detailCostSection: ['예상 비용 · 상한', 'Estimated cost & cap', '予想費用・上限', '预估费用与上限'],
@@ -319,6 +323,10 @@ const words = {
   ctaOtherPack: ['다른 모드팩 번역하기', 'Translate another pack', '別の Modpack を翻訳', '翻译其他整合包'],
   ctaOpenMapFolder: ['맵 폴더 열기', 'Open map folder', 'マップフォルダーを開く', '打开地图文件夹'],
   ctaSaveZip: ['ZIP으로 저장', 'Save as ZIP', 'ZIP で保存', '保存为 ZIP'],
+  ctaSavePack: ['리소스팩만 저장', 'Save resource pack only', 'リソースパックだけ保存', '仅保存资源包'],
+  packSaved: ['리소스팩을 저장했어요', 'Resource pack saved', 'リソースパックを保存しました', '已保存资源包'],
+  packOnlyLabel: ['원본 맵 그대로 · 서버에서도', 'Untouched map · works on servers', '元のマップのまま・サーバーでも', '不改原地图 · 服务器可用'],
+  packOnlyCoverage: ['{total}줄 중 {covered}줄', '{covered} of {total} {total|line|lines}', '{total} 行中 {covered} 行', '共 {total} 行中 {covered} 行'],
   ctaApplyGameNow: ['게임에 지금 넣기', 'Apply to game now', '今すぐゲームに入れる', '立即应用到游戏'],
   ctaGameIsClosed: ['게임 껐어요 · 지금 넣기', 'Game is closed · apply now', 'ゲームを閉じた · 今すぐ入れる', '已关闭游戏 · 立即应用'],
   ctaRetryLeft: ['원문 {n}줄 다시 번역', 'Retry {n} source {n|line|lines}', '原文の {n} 行を再翻訳', '重译 {n} 行原文'],
@@ -415,14 +423,12 @@ const words = {
   setReopen: ['다시 열기', 'Reopen', 'もう一度開く', '重新打开'],
   setAbout: ['정보', 'About', 'このアプリについて', '关于'],
   setOpenToolbox: ['도구 모음', 'Toolbox', 'ツールボックス', '工具箱'],
-  setOpenPictures: ['모드 텍스처 번역', 'Mod texture text', 'Mod テクスチャ翻訳', '模组纹理文字'],
 
   // Review desk additions
   revTabFocus: ['확인할 줄', 'Needs a look', '要確認', '待核对'],
   revTabTable: ['전체 표', 'All lines', '一覧表', '全部表格'],
   revTabMap: ['맵 장면', 'Map scenes', 'マップ場面', '地图场景'],
   revTabMapPictures: ['그림', 'Pictures', '画像', '图片'],
-  revTabPictures: ['모드 텍스처', 'Mod textures', 'Mod テクスチャ', '模组纹理'],
   revSideTerms: ['용어', 'Terms', '用語', '术语'],
   revSideFixes: ['교정', 'Fixes', '校正提案', '审校建议'],
   revSideHistory: ['기록', 'History', '履歴', '历史'],
@@ -441,6 +447,7 @@ const words = {
   revFocusHint: ['K 그대로 · E 고치기 · ←→ 이동 · Ctrl+Z 되돌리기', 'K keep · E edit · ←→ move · Ctrl+Z undo', 'K そのまま · E 直す · ←→ 移動 · Ctrl+Z 戻す', 'K 保持 · E 修改 · ←→ 切换 · Ctrl+Z 撤销'],
   revKeyboardHint: ['↑↓ 이동 · Enter 편집 · Ctrl+Z 되돌리기', '↑↓ move · Enter edit · Ctrl+Z undo', '↑↓ 移動 · Enter 編集 · Ctrl+Z 戻す', '↑↓ 移动 · Enter 编辑 · Ctrl+Z 撤销'],
   revPicturesHint: ['Enter 적용 · 그림 누르고 있으면 원본 · Ctrl+Z 되돌리기', 'Enter apply · Hold picture for original · Ctrl+Z undo', 'Enter 適用 · 長押しで原本 · Ctrl+Z 戻す', 'Enter 应用 · 按住图片看原图 · Ctrl+Z 撤销'],
+  revMapHint: ['입력하는 대로 미리보기 · 누르고 있으면 원본 · Ctrl+Z 되돌리기', 'Live preview as you type · Hold for original · Ctrl+Z undo', '入力に合わせてプレビュー · 長押しで原文 · Ctrl+Z 戻す', '输入即时预览 · 按住查看原文 · Ctrl+Z 撤销'],
   revMatchedTerms: ['이 줄의 용어', 'Terms in this line', 'この行の用語', '此行术语'],
   revNoMatchedTerms: ['겹치는 용어 없음', 'No matching terms', '一致する用語なし', '无匹配术语'],
 
@@ -593,6 +600,7 @@ export function kindLabel(kind: TextKind, baseCopy: Record<string, string>): str
     menus: baseCopy.kindMenus ?? kind,
     data: baseCopy.kindData ?? kind,
     world: baseCopy.kindWorld ?? kind,
+    pictures: baseCopy.kindPictures ?? kind,
   };
   return map[kind];
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
+  import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Package, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
   import type { Cost, DoneView, Flow, Problem } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
@@ -40,7 +40,7 @@
     return [p.version, loaderLabel(p.loader, p.minecraft), p.minecraft ? `MC ${p.minecraft}` : null].filter(Boolean).join(' · ');
   });
 
-  let donePictures = $derived(done?.copy?.pictures ?? 0);
+  let donePictures = $derived(done?.pictures ?? 0);
 
   // Only show figures that have a real value — never a dash placeholder.
   let statCells = $derived.by(() => {
@@ -76,6 +76,7 @@
     else if (kind === 'other-pack') flow.go('packs');
     else if (kind === 'open-map-folder') void flow.openFolder();
     else if (kind === 'save-zip') { if (await flow.saveZip()) onToast?.(t.zipSaved); }
+    else if (kind === 'save-pack') { if (await flow.savePack?.()) onToast?.(t.packSaved); }
     else if (kind === 'apply-now') void flow.place(done.place.hold === 'game_unsure');
     else if (kind === 'find-folder') void flow.findFolder();
     else if (kind === 'send-fixes') void flow.sendFixes();
@@ -193,6 +194,7 @@
           <button type="button" class="btn btn-lg btn-primary" disabled={waits(action.kind)} onclick={() => void runAction(action.kind)}>
             {#if action.kind === 'play-game'}<Play size={17} aria-hidden="true" />
             {:else if action.kind === 'open-map-folder'}<FolderOpen size={17} aria-hidden="true" />
+            {:else if action.kind === 'save-pack'}<Package size={17} aria-hidden="true" />
             {:else if action.kind === 'review'}<SearchCheck size={17} aria-hidden="true" />
             {:else if action.kind === 'retry-left'}<RefreshCw size={17} aria-hidden="true" />{/if}
             {action.label}
@@ -200,11 +202,31 @@
 
           {#if action.secondaryKind && action.secondaryLabel}
             <button type="button" class="btn btn-secondary" disabled={waits(action.secondaryKind)} onclick={() => void runAction(action.secondaryKind)}>
-              {#if action.secondaryKind === 'save-zip'}<FileArchive size={16} aria-hidden="true" />{/if}
+              {#if action.secondaryKind === 'save-zip'}<FileArchive size={16} aria-hidden="true" />
+              {:else if action.secondaryKind === 'open-map-folder'}<FolderOpen size={16} aria-hidden="true" />{/if}
               {action.secondaryLabel}
             </button>
           {/if}
+
+          {#if done.packOnly && !shown.includes('save-pack')}
+            <button type="button" class="btn btn-secondary" disabled={waits('save-pack')} onclick={() => void runAction('save-pack')}>
+              <Package size={16} aria-hidden="true" />{t.ctaSavePack}
+            </button>
+          {/if}
         </div>
+
+        {#if done.packOnly}
+          <div class="pack-only-facts">
+            {#if done.packOnly.full}
+              <span class="pill pill-sage">{t.recommendedTag}</span>
+            {/if}
+            <span class="fact-line">
+              {fmt(t.packOnlyCoverage, { covered: num.format(done.packOnly.covered), total: num.format(done.packOnly.total) })}
+              <span class="fact-dot" aria-hidden="true"></span>
+              {t.packOnlyLabel}
+            </span>
+          </div>
+        {/if}
 
         {#if shown.includes('retry-left')}{@render cost(done.retry)}{/if}
         {#if shown.includes('review') && done.review}{@render cost(done.review)}{/if}
@@ -455,6 +477,7 @@
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-copy { margin: 0; font-size: var(--fs-base); color: var(--fg-2); line-height: var(--leading-body); }
   .progress-stack { display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
+  .pack-only-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .utility-links {
     display: flex;
     flex-wrap: wrap;

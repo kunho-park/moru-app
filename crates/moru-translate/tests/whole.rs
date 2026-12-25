@@ -1690,6 +1690,7 @@ async fn what_is_drawn_into_a_picture_is_translated_with_the_rest() {
         id: "poster".into(),
         file: PICTURES.into(),
         key: "poster".into(),
+        also: Vec::new(),
         width: 100,
         height: 100,
         image: Arc::new(move || image.clone()),

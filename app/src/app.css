@@ -3,6 +3,18 @@
 @import '../../design/tokens.css';
 @import '../../design/app.css';
 
+@font-face {
+  font-family: 'Galmuri9';
+  src: url('./assets/fonts/Galmuri9.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-game: 'Galmuri9', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Yu Gothic UI', 'Microsoft YaHei UI', ui-monospace, monospace;
+}
+
 /* Utilities point at the tokens (`bg-surface` → var(--surface)). Tailwind's own palette and scales are cleared so a
    colour that isn't a token can't slip in, and `reference` stops Tailwind emitting second copies of the values. */
 @theme inline reference {

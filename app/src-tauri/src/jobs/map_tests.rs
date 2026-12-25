@@ -173,8 +173,9 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         assert_eq!(
             after["copy"],
             json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false,
-                "pictures": 0, "behind": false})
+                "behind": false})
         );
+        assert_eq!(after["pictures"], 0);
         assert_eq!(
             (&after["files"]["state"], &after["share"]["state"]),
             (&json!("off"), &json!("off"))

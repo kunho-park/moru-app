@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use moru_core::scene::Scene;
+use moru_translate::pictures::Readings;
 use moru_translate::scope::{TextKind, root};
 use serde::Deserialize;
 
@@ -31,8 +32,17 @@ pub struct FilePlace {
 pub struct ReviewPlaces {
     /// In the order they were asked for.
     files: Vec<FilePlace>,
-    /// A map's, in its order.
+    /// A map's, in its order, and one for each picture with words.
     scenes: Vec<Scene>,
+}
+
+/// What a scene says beside its rows is for a model.
+fn silent(scene: Scene) -> Scene {
+    Scene {
+        about: String::new(),
+        notes: Vec::new(),
+        ..scene
+    }
 }
 
 impl Places {
@@ -41,12 +51,7 @@ impl Places {
             let name = unit.name.as_ref()?;
             Some((unit.root.clone(), name.clone()))
         });
-        let scenes = scan.scenes.iter().map(|scene| Scene {
-            // Both are for a model.
-            about: String::new(),
-            notes: Vec::new(),
-            ..scene.clone()
-        });
+        let scenes = scan.scenes.iter().cloned().map(silent);
         Self {
             mods: named.collect(),
             scenes: scenes.collect(),
@@ -87,9 +92,11 @@ impl Workbench {
                 name: places.mods.get(root(path)).cloned(),
                 kind: TextKind::of(path),
             };
+            let readings = Readings::load(&job).unwrap_or_default();
+            let pictures = readings.scenes(&job.record.target).into_iter().map(silent);
             Ok(ReviewPlaces {
                 files: files.iter().map(place).collect(),
-                scenes: places.scenes,
+                scenes: places.scenes.into_iter().chain(pictures).collect(),
             })
         })
         .await

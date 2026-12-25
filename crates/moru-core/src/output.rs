@@ -32,6 +32,7 @@ pub use crate::mcmeta::{
 use crate::parsers::{self, Entries, Format, json::to_pretty};
 pub use crate::structured::RowRule;
 use crate::text;
+use crate::textures;
 use crate::translated::localized;
 pub use crate::translated::{FileOutput, RefusedRow, replace_locale_in_path};
 
@@ -83,6 +84,9 @@ pub fn route_for(source_path: &str) -> Route {
     }
     let norm = source_path.replace('\\', "/").to_lowercase();
     let in_archive = norm.contains(archive::MEMBER_SEPARATOR);
+    if in_archive && textures::is_picture(&norm) {
+        return Route::ResourcePack;
+    }
     if in_archive
         && crate::scanner::overrides::is_config_pack_lang_member(&norm)
         && handlers::handler_for(source_path) == Some(Handler::Language)
@@ -145,6 +149,9 @@ pub struct OutputConfig {
     /// Loose files read as they were before the app put a translation into
     /// the instance.
     pub overlay: Option<std::sync::Arc<archive::Overlay>>,
+    /// Pictures with their words translated, by their paths in a scan. Their
+    /// rows only go into the lock.
+    pub pictures: Vec<(String, Vec<u8>)>,
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -165,6 +172,7 @@ impl OutputConfig {
             glossary: None,
             model: None,
             overlay: None,
+            pictures: Vec::new(),
         }
     }
 
@@ -277,6 +285,9 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
 
     let mut buckets: IndexMap<String, (Vec<&str>, Entries)> = IndexMap::new();
     for file in files {
+        if textures::is_picture(&file.source_path) {
+            continue;
+        }
         let route = route_for(&file.source_path);
         match route {
             Route::SkipJarData => {
@@ -335,6 +346,22 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
                     result.leave_out(source, reason.clone());
                 }
             }
+        }
+    }
+    for (source_path, png) in &config.pictures {
+        let id = file_id(config, source_path, "");
+        let path = id.map(|id| join(&config.output_dir, &id));
+        let written = path.ok_or("no resource pack or override can carry this file".to_owned());
+        let written = written.and_then(|path| {
+            write_file(&path, png).map_err(|error| cause(&error))?;
+            Ok(path)
+        });
+        match written {
+            Ok(path) if route_for(source_path) == Route::Override => {
+                result.override_files.push(path);
+            }
+            Ok(path) => result.resourcepack_files.push(path),
+            Err(reason) => result.leave_out(source_path, reason),
         }
     }
     if !result.resourcepack_files.is_empty() {
@@ -428,7 +455,8 @@ fn write_structured(
 pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Option<String> {
     let id = match route_for(source_path) {
         Route::ResourcePack
-            if handlers::handler_for(source_path).is_some_and(|h| h != Handler::Language) =>
+            if textures::is_picture(source_path)
+                || handlers::handler_for(source_path).is_some_and(|h| h != Handler::Language) =>
         {
             format!(
                 "{RESOURCEPACK_DIRNAME}/assets/{}",
@@ -622,7 +650,8 @@ fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
             .position(|window| window.eq_ignore_ascii_case(marker.as_bytes()));
         if let Some(index) = found {
             let rel = &source[index + marker.len()..];
-            if guide.is_some() {
+            // Whatever shows a picture asks for it by its name.
+            if guide.is_some() || textures::is_picture(rel) {
                 return Some(rel.to_owned());
             }
             return Some(replace_locale_in_path(
@@ -711,6 +740,7 @@ fn override_pack_path(config: &OutputConfig, source_path: &str) -> String {
     }
     if crate::structured::datapack::accepts(source_path)
         || crate::structured::menu::accepts(source_path)
+        || textures::is_picture(source_path)
     {
         return modpack_relative(config, source_path);
     }

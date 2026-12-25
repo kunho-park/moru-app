@@ -167,7 +167,7 @@ export type StartView = {
   /** Files that cannot be read or written, by path. */
   unreadable: string[];
   map: MapInfo | null;
-  /** Pictures on the walls of a map; 0 for a modpack. */
+  /** Pictures that may have words (wall pictures on a map, menu/guide pictures in a modpack). */
   pictures?: number;
   /** The pack by mod and kind, and what is left out of it (`scope.ts` edits it). */
   units: ScopeUnit[];
@@ -299,9 +299,13 @@ export type DoneView = {
   /** The page on moru.gg it came from, when nobody here made it. */
   takenFrom: string | null;
   /** A map's copy: the folder that opens. */
-  copy: { directory: string; path: string; zip: boolean; pictures?: number } | null;
-  /** One translated picture from a map, shown on the done screen. */
+  copy: { directory: string; path: string; zip: boolean } | null;
+  /** Pictures with their words translated (map copy or modpack files). */
+  pictures?: number;
+  /** One translated picture shown on the done screen. */
   picture?: import('./ipc').MapPicture | null;
+  /** Resource-pack-only coverage for a map whose text lives behind language keys. */
+  packOnly?: { covered: number; total: number; full: boolean } | null;
   /** What came of a modpack ZIP, for the person to put into the pack themselves, and where each goes. Empty where moru does it. */
   files: { name: string; to: 'resourcepacks' | 'pack' }[];
   /** Lines changed since it went where it is used: what still has the old ones. */
@@ -444,6 +448,8 @@ export interface Flow {
   openFolder(): Promise<void>;
   /** Whether it was saved. */
   saveZip(): Promise<boolean>;
+  /** Save only the resource pack covering a map's language-key rows; returns whether it was saved. */
+  savePack?(): Promise<boolean>;
   /** Say where the pack of a job went. */
   findFolder(): Promise<void>;
   /** Put the corrected lines where the translation is used: the game or a map's copy, and moru.gg. */

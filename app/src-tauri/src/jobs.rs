@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use moru_core::archive::Overlay;
 use moru_core::glossary::{LangPair, store::is_locale};
 use moru_core::scanner::{
     ControlledScanError, ModJar, ScanOptions, ScanPhase, ScanProgress, ScanResult, Scanner,
@@ -121,6 +123,8 @@ pub struct ExportResult {
     /// back later, when review may have moved on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) withheld: Option<Withheld>,
+    /// Pictures with their words translated, as far as `withheld` is known.
+    pub(crate) pictures: usize,
 }
 
 /// What a run came to. The files, the game and moru.gg follow by themselves
@@ -183,8 +187,9 @@ pub(crate) struct Scan {
     pub(crate) map: Option<MapInfo>,
     /// Where a map's rows show.
     scenes: Vec<Scene>,
-    /// What hangs on a map's walls and may have words in it.
+    /// What may have words in it, on a map's walls or in a pack's menus.
     pictures: Vec<Drawn>,
+    left_pictures: Vec<Drawn>,
     lines: Lines,
 }
 
@@ -203,12 +208,14 @@ impl Scan {
         version: Option<String>,
         scope: Option<&Scope>,
     ) -> Self {
-        Self::from_result_controlled(scan, version, scope, &|| false).expect("uninterrupted scan")
+        Self::from_result_controlled(scan, version, None, scope, &|| false)
+            .expect("uninterrupted scan")
     }
 
     fn from_result_controlled(
         scan: ScanResult,
         version: Option<String>,
+        overlay: Option<Overlay>,
         scope: Option<&Scope>,
         stop: &impl Fn() -> bool,
     ) -> Option<Self> {
@@ -219,17 +226,15 @@ impl Scan {
             .manual_review()
             .map(|(path, note)| format!("{path}: {note}"))
             .collect();
-        // A map is worth translating without them.
-        let pictures = scan.map.as_ref().map(|map| {
-            let drawn = moru_runtime::pictures::drawn(Path::new(&scan.modpack_path), &map.name);
-            drawn.unwrap_or_else(|error| {
-                moru_core::warn!("looking for the pictures of a map: {error}");
-                Vec::new()
-            })
+        // The rest is worth translating without them.
+        let drawn = moru_runtime::pictures::drawn(&scan, overlay.map(Arc::new).as_ref());
+        let pictures = drawn.unwrap_or_else(|error| {
+            moru_core::warn!("looking for pictures: {error}");
+            Vec::new()
         });
         let mut scanned = Self {
             files,
-            pictures: pictures.unwrap_or_default(),
+            pictures,
             unsupported,
             manual_review,
             version,
@@ -307,7 +312,7 @@ impl Workbench {
                 left_out: (&scan.left_out).into(),
                 scope: scanned.scope.clone(),
                 map: scan.map.clone(),
-                pictures: scan.pictures.len(),
+                pictures: scan.pictures.len() + scan.left_pictures.len(),
             };
             *lock(&this.0.scanned) = Some(scanned);
             Ok(summary)
@@ -353,7 +358,9 @@ impl Workbench {
         // read as it was before, so its own text never becomes a new job's
         // source; a translation from another language reads it as it is.
         let originals = self.originals_of(folder, &pair.source)?;
-        let scanner = Scanner::new(&pair.source, &pair.target, &[]).with_hardcoded_text(true);
+        let scanner = Scanner::new(&pair.source, &pair.target, &[])
+            .with_hardcoded_text(true)
+            .with_pictures(true);
         let scan = match scanner.scan_controlled_over(
             folder,
             &options,
@@ -372,6 +379,7 @@ impl Workbench {
         Ok(Scan::from_result_controlled(
             scan,
             minecraft_version::detect(folder),
+            originals,
             scope,
             &stop,
         ))
@@ -683,6 +691,7 @@ impl Workbench {
         let _originals = self.lend_originals(job)?;
         let exported = moru_runtime::export_job_with_options(
             job,
+            self.fonts(),
             root.checked()?,
             options.unwrap_or_default(),
             &self.export_name(job),
@@ -690,6 +699,7 @@ impl Workbench {
         )?;
         let mut result = self.finish_export(job, &root, exported.files, options.is_some())?;
         result.withheld = Some(exported.withheld);
+        result.pictures = exported.pictures;
         Ok(result)
     }
 

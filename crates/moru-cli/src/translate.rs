@@ -205,6 +205,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     }
     let record = &mut job.record;
     let scan = Scanner::new(&record.source, &record.target, &[])
+        .with_pictures(true)
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
     let (files, unsupported) =
@@ -218,10 +219,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         unsupported,
     );
     let (files, unsupported) = (parted.files, parted.unsupported);
-    let drawn = match &scan.map {
-        Some(map) => pictures::drawn(Path::new(&job.record.modpack), &map.name)?,
-        None => Vec::new(),
-    };
+    let drawn = pictures::drawn(&scan, None)?;
     let inputs = Inputs {
         data: &data,
         files: &files,
@@ -240,6 +238,10 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     let outcome = whole::run(&mut job, &inputs, &args.run)?;
 
     let map = job.record.options.map;
+    let fonts = FontShelf {
+        data: &data,
+        offline: args.run.fetches_nothing(),
+    };
     // Half a map is no copy to play, and it would take the finished one's place.
     let copied = (map && outcome.stop == Stop::Completed)
         .then(|| {
@@ -248,18 +250,13 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
                 std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
             }
             let out = args.out.as_ref().unwrap_or(&own);
-            let fonts = FontShelf {
-                data: &data,
-                offline: args.run.fetches_nothing(),
-            };
             moru_runtime::export_map(&job, fonts, out, &|_| ())
         })
         .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
     let generated = (!map && outcome.has_result())
-        .then(|| moru_translate::export(&job, &out.to_string_lossy(), &files))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+        .then(|| moru_runtime::export_folders(&job, fonts, &out, &files))
+        .transpose()?;
 
     let summary = json!({
         "job": job.record.id,

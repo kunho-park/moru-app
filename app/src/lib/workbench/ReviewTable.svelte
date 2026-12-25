@@ -1,17 +1,19 @@
 <script lang="ts">
   import { Check, ChevronDown, ChevronRight, CircleAlert, CircleX, Image as ImageIcon, MapPin, Pencil, RefreshCw, TriangleAlert } from '@lucide/svelte';
+  import { untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { flowCopy, fmt } from './flowCopy';
   import { rowKey, type Job, type ReviewRow } from './ipc';
   import { laneName } from './laneFiles.svelte';
   import { mapList, sceneName } from './mapCopy';
-  import { leftByKey, pictureIdOf, pictureLeftReason } from './mapPictures';
+  import { overflowSummaryFor } from './mapLooks';
+  import { leftByKey, pictureIdOf, pictureLeftReason, pictureOrigin } from './mapPictures';
   import type { ReviewDesk } from './ReviewDesk.svelte';
   import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
   import ReviewLook from './ReviewLook.svelte';
   import { reviewCopy } from './reviewCopy';
-  import { rowLook } from './reviewLook';
+  import { placeRowIndex, rowLook } from './reviewLook';
   import { issueLines, placeholderParts, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
 
@@ -41,15 +43,23 @@
   let anchor = $state('');
   let inlineErrors = $state<string[]>([]);
 
-  /** A map's rows go by the picture or scene they show in. */
+  /** A map's or modpack's rows go by the picture or scene they show in. */
   function groupOf(row: ReviewRow): string {
-    const picture = pictureIdOf(row.id);
+    const picture = pictureIdOf(row.id, d.places);
     if (picture) return `picture ${picture}`;
     const scene = mapMode ? d.sceneAt(row) : undefined;
     return scene === undefined ? row.id.file : `scene ${scene}`;
   }
   let editing = $derived(d.editing ? d.byKey.get(d.editing) : undefined);
-  let editingLook = $derived(rowLook(editing ?? null, d, wb.locale));
+  let editingTexts = $derived(
+    editing && d.editText !== (shownText(editing) ?? '')
+      ? [{ file: editing.id.file, key: editing.id.key, text: d.editText }]
+      : []
+  );
+  let editingLook = $derived(rowLook(editing ?? null, d, wb.locale, { isMap: Boolean(job.is_map) || mapMode, texts: editingTexts }));
+  let editingPlace = $derived(editingLook?.kind === 'game' ? editingLook.entry?.data?.places[0] ?? null : null);
+  let editingRowIdx = $derived(editing ? placeRowIndex(editingPlace, editing.id.file, editing.id.key) : null);
+  let editingOverflow = $derived(editingPlace ? overflowSummaryFor(editingPlace, wb.locale, editingRowIdx) : null);
 
   $effect(() => {
     void d.editing;
@@ -57,9 +67,15 @@
   });
 
   $effect(() => {
-    if (editingLook?.kind === 'picture') {
-      void d.pictures.ensure(editingLook.picture, editingLook.revision);
-    }
+    const current = editingLook;
+    const texts = editingTexts;
+    untrack(() => {
+      if (current?.kind === 'picture') {
+        void d.pictures.ensure(current.picture, current.revision);
+      } else if (current?.kind === 'game') {
+        void d.looks.ensure(current.file, current.key, current.revision, texts);
+      }
+    });
   });
   const shut = (group: string) => closed.has(group) && !(editing && groupOf(editing) === group);
 
@@ -103,8 +119,8 @@
   function neighbours(row: ReviewRow): { prev: ReviewRow | null; next: ReviewRow | null } {
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
-    const pic = pictureIdOf(row.id);
-    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
+    const pic = pictureIdOf(row.id, d.places);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id, d.places) === pic) : list;
     const k = rowKey(row.id);
     const idx = scope.findIndex((item) => rowKey(item.id) === k);
     if (idx < 0) return { prev: null, next: null };
@@ -167,12 +183,15 @@
   {#each groups as [group, items] (group)}
     {@const file = items[0]!.row.id.file}
     {@const picId = group.startsWith('picture ') ? group.slice('picture '.length) : null}
-    {@const picNum = picId ? d.pictureGroups.findIndex(item => item.picture === picId) + 1 : 0}
+    {@const picIndex = picId ? d.pictureGroups.findIndex(item => item.picture === picId) : -1}
+    {@const picOrigin = picId && picIndex >= 0
+      ? pictureOrigin({ file }, picIndex, d.places, wb.locale, n => fmt(t.pictureTitle, { n: wb.number(n) }))
+      : null}
     {@const scene = !picId && group !== file ? d.scenes[d.sceneAt(items[0]!.row)!] : undefined}
     {@const info = scene || picId ? undefined : fileStats.get(file)}
     {@const mapScene = (scene && sceneName(scene, wb.locale)) ?? mapList(file, wb.locale)}
-    {@const title = picId && picNum > 0
-      ? fmt(t.pictureTitle, { n: wb.number(picNum) })
+    {@const title = picOrigin
+      ? (picOrigin.file ? `${picOrigin.title} · ${picOrigin.file}` : picOrigin.title)
       : mapScene ?? d.places.get(file)?.name ?? laneName(file, wb.locale)}
     <div class="file-group">
       <button type="button" class="review-group-head" aria-expanded={!shut(group)}
@@ -271,11 +290,28 @@
                 <div class={['editor-body', { 'has-look': Boolean(look) }]}>
                   {#if look}
                     <div class="editor-look">
-                      <ReviewLook {look} locale={wb.locale} maxHeight={260} compact deskBusy={!!d.busy} showLeftSummary={false} />
+                      <ReviewLook
+                        {look}
+                        locale={wb.locale}
+                        maxHeight={300}
+                        compact
+                        deskBusy={!!d.busy}
+                        showLeftSummary={false}
+                        activeRow={editingRowIdx}
+                      />
                     </div>
                   {/if}
 
                   <div class="editor-fields">
+                    {#if editingOverflow}
+                      <div class={['editor-fit', editingOverflow.tone === 'danger' ? 'is-danger' : 'is-warn']} role="status">
+                        <TriangleAlert size={14} aria-hidden="true" />
+                        <strong>{editingOverflow.label}</strong>
+                        {#if editingOverflow.refused && editingOverflow.refusedLabel && editingOverflow.label !== editingOverflow.refusedLabel}
+                          <span class="pill pill-danger">{editingOverflow.refusedLabel}</span>
+                        {/if}
+                      </div>
+                    {/if}
                     {#if undrawn}
                       <div class="editor-warn" role="status">
                         <TriangleAlert size={14} class="warning-text" aria-hidden="true" />
@@ -436,10 +472,10 @@
   .editor-body { display: flex; flex-direction: column; gap: 10px; }
   .editor-body.has-look { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(280px, 1.08fr); gap: 14px; align-items: start; }
   .editor-look, .editor-fields { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-  .editor-warn, .editor-err { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: var(--radius-control); font-size: var(--fs-xs); color: var(--fg-2); }
-  .editor-warn { background: var(--warn-soft); }
-  .editor-err { background: var(--danger-soft); color: var(--danger); }
-  .editor-warn :global(svg), .editor-err :global(svg) { flex: none; margin-top: 2px; }
+  .editor-warn, .editor-err, .editor-fit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-radius: var(--radius-control); font-size: var(--fs-xs); color: var(--fg-2); }
+  .editor-warn, .editor-fit.is-warn { background: var(--warn-soft); color: var(--warn); }
+  .editor-err, .editor-fit.is-danger { background: var(--danger-soft); color: var(--danger); }
+  .editor-warn :global(svg), .editor-err :global(svg), .editor-fit :global(svg) { flex: none; }
   .editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .editor-actions :global(.btn-sm) { padding: 0 11px; }
   .editor-actions :global(.btn-ghost.btn-sm) { padding: 0 8px; }

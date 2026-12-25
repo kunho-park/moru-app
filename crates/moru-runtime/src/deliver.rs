@@ -9,16 +9,20 @@ use moru_core::cause::at;
 use moru_core::glossary::LangPair;
 use moru_core::golden::validate_relative_path;
 use moru_core::lock::{self, Modpack, Origin};
-use moru_core::output::{self, FileOutput, OutputConfig, RowRule, mcmeta};
+use moru_core::output::{
+    self, FileOutput, GenerationResult, OutputConfig, RefusedRow, RowRule, mcmeta,
+};
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_core::text::{one_line, prefix};
+use moru_core::textures::is_picture;
 use moru_core::world;
 use moru_translate::job::{ModelUsage, RESULT_FILE};
+use moru_translate::pictures::Readings;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
 use moru_translate::{
     EntryStatus, JobDir, JobRecord, LaneFile, Quality, Role, Stats, UsageTotals, glossary_version,
-    lane_files,
+    lane_files, output_config,
 };
 use moru_web_client::{
     AiReviewStats, CancellationToken, CostStats, FileStats, ModBatchMetadata, ModBatchUpload,
@@ -30,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
 
 use crate::mods::ModIdentity;
+use crate::pictures::{FontShelf, Gallery, Now};
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -300,6 +305,8 @@ struct Prepared {
     files: PackFiles,
     namespace_packs: Vec<PathBuf>,
     excluded_source_files: usize,
+    /// Pictures with their words translated.
+    pictures: usize,
     /// Everything that stays in the source language, for a person to open.
     withheld: Withheld,
     /// The review revision a publication reflects; 0 for exports.
@@ -320,6 +327,7 @@ fn prepare(
     options: ManualExportOptions,
     names: &Names,
     share: Option<&ModShare>,
+    fonts: Option<FontShelf<'_>>,
 ) -> Result<Prepared, String> {
     let record = &job.record;
     let root = Path::new(&record.modpack);
@@ -343,6 +351,10 @@ fn prepare(
     // What the job leaves out is not delivered, and its lines count as the
     // pack's untranslated ones.
     let mut scoped = record.options.clone();
+    let readings = match fonts {
+        Some(_) => Readings::load(job).map_err(err)?,
+        None => Readings::default(),
+    };
     let (lanes, left, excluded_source_files) = {
         let scanner = Scanner::new(&record.source, &record.target, &[]);
         let scan = match &overlay {
@@ -350,7 +362,8 @@ fn prepare(
             None => scanner.scan(root),
         }
         .map_err(err)?;
-        let (lanes, excluded) = lane_files(&scan, record.options.minecraft_version.as_deref());
+        let (mut lanes, excluded) = lane_files(&scan, record.options.minecraft_version.as_deref());
+        lanes.extend(readings.files(&record.source, &record.target));
         let parted = scope::part(&scan.mods, &record.target, &mut scoped, lanes, excluded);
         (parted.files, parted.left, parted.unsupported.len())
     };
@@ -418,6 +431,14 @@ fn prepare(
                 };
             }
         }
+    }
+    let mut pictures = 0;
+    if let Some(fonts) = fonts {
+        let painted = Painted::of(job, readings, &rows, fonts)?;
+        withheld.extend(&rows, painted.undrawn.clone(), Vec::new());
+        painted.take_undrawn(&mut rows);
+        pictures = painted.count;
+        config.pictures = painted.files;
     }
     let result = output::generate(&config, &rows).map_err(err)?;
     withheld.extend(&rows, result.refused, result.left_out);
@@ -630,12 +651,66 @@ fn prepare(
         },
         namespace_packs,
         excluded_source_files,
+        pictures,
         withheld,
         revision,
         mod_packs,
         mods_skipped,
         mods_failed,
     })
+}
+
+/// The pictures of a job's modpack with their translation in them.
+#[derive(Default)]
+struct Painted {
+    files: Vec<(String, Vec<u8>)>,
+    /// How many pictures these are.
+    count: usize,
+    /// Rows whose words are not in their picture.
+    undrawn: Vec<RefusedRow>,
+}
+
+impl Painted {
+    fn of(
+        job: &JobDir,
+        readings: Readings,
+        rows: &[FileOutput],
+        fonts: FontShelf<'_>,
+    ) -> Result<Self, String> {
+        let mut painted = Self::default();
+        let rows = rows.iter().filter(|file| is_picture(&file.source_path));
+        let texts: HashMap<&str, &str> = rows
+            .flat_map(|file| &file.fresh)
+            .map(|(key, text)| (key.as_str(), text.as_str()))
+            .collect();
+        if texts.is_empty() {
+            return Ok(painted);
+        }
+        let text = |key: &str| texts.get(key).copied();
+        for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
+            if let Now::InFiles(png, mut paths) = drawn.now {
+                painted.count += usize::from(!paths.is_empty());
+                let last = paths.pop();
+                let copies = paths.into_iter().map(|path| (path, png.clone()));
+                painted.files.extend(copies);
+                painted.files.extend(last.map(|path| (path, png.clone())));
+            }
+            painted.undrawn.extend(drawn.left);
+        }
+        Ok(painted)
+    }
+
+    /// Take out the rows no picture shows: the lock has what the files have.
+    fn take_undrawn(&self, rows: &mut [FileOutput]) {
+        for row in &self.undrawn {
+            let mut files = rows.iter_mut();
+            let file = files.find(|file| file.source_path == row.source_path);
+            if let Some(FileOutput { fresh, full, .. }) = file {
+                fresh.shift_remove(&row.key);
+                full.shift_remove(&row.key);
+            }
+        }
+    }
 }
 
 /// What the job's own reviewers changed and nobody took back; `None` for a
@@ -1142,13 +1217,40 @@ fn namespace_archives(primary: &Path, out: &Path, names: &Names) -> Result<Vec<P
 #[derive(Debug)]
 pub struct Exported {
     pub files: Vec<(ExportKind, PathBuf)>,
+    /// Pictures with their words translated.
+    pub pictures: usize,
     pub withheld: Withheld,
 }
 
+/// Write what the job delivers of `files` as folders into `out`, not packed,
+/// with `moru.lock` beside them. `fonts` are for the words in its pictures.
+pub fn export_folders(
+    job: &JobDir,
+    fonts: FontShelf<'_>,
+    out: &Path,
+    files: &[LaneFile],
+) -> Result<GenerationResult, String> {
+    let record = &job.record;
+    let readings = Readings::load(job).map_err(err)?;
+    let mut lanes = files.to_vec();
+    lanes.extend(readings.files(&record.source, &record.target));
+    lanes.retain(|file| !record.options.leaves_out(&file.path));
+    let (mut rows, _) = Review::new(job).file_outputs(&lanes).map_err(err)?;
+    let painted = Painted::of(job, readings, &rows, fonts)?;
+    painted.take_undrawn(&mut rows);
+    let mut config = output_config(job, &out.to_string_lossy()).map_err(err)?;
+    config.pictures = painted.files;
+    let mut result = output::generate(&config, &rows).map_err(err)?;
+    result.refused.extend(painted.undrawn);
+    Ok(result)
+}
+
 /// Export into a new folder inside `out`, named after the modpack folder.
-pub fn export_job(job: &JobDir, out: &Path) -> Result<Exported, String> {
+/// `fonts` are for the words in its pictures.
+pub fn export_job(job: &JobDir, fonts: FontShelf<'_>, out: &Path) -> Result<Exported, String> {
     export_job_with_options(
         job,
+        fonts,
         out,
         ManualExportOptions::default(),
         &PackName::folder(job),
@@ -1180,6 +1282,7 @@ fn kinds(files: PackFiles) -> impl Iterator<Item = (ExportKind, PathBuf)> {
 /// keeps its name.
 pub fn export_job_with_options(
     job: &JobDir,
+    fonts: FontShelf<'_>,
     out: &Path,
     options: ManualExportOptions,
     pack: &PackName,
@@ -1189,7 +1292,7 @@ pub fn export_job_with_options(
     let stage = fs::create_dir_all(out)
         .and_then(|()| Builder::new().prefix(".moru-").tempdir_in(out))
         .map_err(|error| err(at(out.display(), error)))?;
-    let prepared = prepare(job, stage.path(), None, options, &names, None)?;
+    let prepared = prepare(job, stage.path(), None, options, &names, None, Some(fonts))?;
     let files: Vec<_> = kinds(prepared.files)
         .chain(
             prepared
@@ -1214,6 +1317,7 @@ pub fn export_job_with_options(
         .collect();
     Ok(Exported {
         files,
+        pictures: prepared.pictures,
         withheld: prepared.withheld,
     })
 }
@@ -1361,6 +1465,8 @@ pub async fn publish_job(
             ManualExportOptions::default(),
             &names,
             sharing.as_ref(),
+            // Most of a picture is somebody else's work: it stays here.
+            None,
         )?;
         // The site's announcement of the whole pack counts its mod packs.
         if sharing.is_some() {
@@ -1421,6 +1527,14 @@ pub async fn publish_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These jobs have no pictures.
+    fn no_fonts() -> FontShelf<'static> {
+        FontShelf {
+            data: Path::new("no-fonts"),
+            offline: true,
+        }
+    }
 
     use moru_core::archive::{Archive, NewMember, write_zip};
     use moru_translate::JobState;
@@ -1500,6 +1614,97 @@ mod tests {
         job.write_result(&json!({"job":"export","entries":entries,"stats":stats}))
             .unwrap();
         job
+    }
+
+    /// A picture nobody can draw into without its font keeps its words, and
+    /// they are listed; the text around it is delivered.
+    #[test]
+    fn a_picture_without_its_font_stays_as_it_is() {
+        let temp = TempDir::new().unwrap();
+        let mut job = installable_job(&temp, false);
+        let button = "config/fancymenu/assets/exit.png";
+        let picture = moru_core::textures::Rgba {
+            width: 64,
+            height: 32,
+            pixels: vec![[20, 20, 60, 255]; 64 * 32],
+        };
+        let png = picture.png();
+        let pack = temp.path().join("pack");
+        fs::create_dir_all(pack.join(button).parent().unwrap()).unwrap();
+        fs::write(pack.join(button), &png).unwrap();
+        let id = moru_core::textures::id_of(&png);
+        let readings = json!({"read": {&id: {
+            "file": button, "key": id, "width": 64, "height": 32,
+            "place": "in the menus", "pieces": [{
+                "text": "EXIT", "box": [200, 200, 800, 800],
+                "role": "words", "color": "#ffffff",
+            }],
+        }}});
+        fs::write(job.dir.join("pictures.json"), readings.to_string()).unwrap();
+        let row = format!("{id}.0_text");
+        let mut entries: Vec<Value> =
+            serde_json::from_slice::<Value>(&fs::read(job.dir.join(RESULT_FILE)).unwrap()).unwrap()
+                ["entries"]
+                .as_array()
+                .unwrap()
+                .clone();
+        entries.push(json!({
+            "file": button, "key": row, "source_text": "EXIT",
+            "translated_text": "나가기", "errors": [], "status": "passed",
+        }));
+        let stats = Stats {
+            total_entries: entries.len(),
+            ..Default::default()
+        };
+        job.write_result(&json!({"job": "export", "entries": entries, "stats": stats}))
+            .unwrap();
+
+        let exported = export_job(&job, no_fonts(), &temp.path().join("exports")).unwrap();
+        assert_eq!(exported.pictures, 0);
+        let [left] = &exported.withheld.rows[..] else {
+            panic!("{:?}", exported.withheld);
+        };
+        assert_eq!(
+            (left.id.file.as_str(), left.id.key.as_str()),
+            (button, &*row)
+        );
+        assert!(
+            left.reasons[0].starts_with("the font "),
+            "{:?}",
+            left.reasons
+        );
+        let file = |wanted| {
+            let mut files = exported.files.iter();
+            &files.find(|(kind, _)| *kind == wanted).unwrap().1
+        };
+        let mut overrides = Archive::open(file(ExportKind::Overrides)).unwrap();
+        let mut has = |path: &str| overrides.read(path).unwrap().is_some();
+        assert!(has("kubejs/assets/pack/lang/ko_kr.json") && !has(button));
+        let lock = lock::Lock::read(file(ExportKind::MoruLock)).unwrap();
+        assert!(lock.files().keys().all(|path| !path.ends_with(".png")));
+
+        // As folders it is the same.
+        let lane = |path: &str, key: &str| LaneFile {
+            path: path.into(),
+            handler: "language".into(),
+            namespace: "pack".into(),
+            source: [(key.to_owned(), "Read the book".to_owned())].into(),
+            existing: Default::default(),
+        };
+        let files = [lane("kubejs/assets/pack/lang/en_us.json", "gui.pack.extra")];
+        let folder = temp.path().join("folders");
+        let made = export_folders(&job, no_fonts(), &folder, &files).unwrap();
+        assert_eq!((made.override_files.len(), made.refused.len()), (1, 1));
+        assert!(!folder.join("overrides").join(button).exists());
+
+        // Left out by the person, nobody misses it.
+        job.record.options.scope = Some(moru_translate::Scope {
+            kinds: [moru_translate::TextKind::Pictures].into(),
+            ..Default::default()
+        });
+        job.save().unwrap();
+        let exported = export_job(&job, no_fonts(), &temp.path().join("exports")).unwrap();
+        assert!(exported.withheld.is_empty(), "{:?}", exported.withheld);
     }
 
     /// One row of a guide: `(source, saved translation, saved status)`.
@@ -1590,7 +1795,7 @@ mod tests {
 
     /// The same job exported and prepared for publication.
     fn delivered(job: &JobDir, temp: &TempDir) -> [(PathBuf, Withheld); 2] {
-        let exported = export_job(job, &temp.path().join("exports")).unwrap();
+        let exported = export_job(job, no_fonts(), &temp.path().join("exports")).unwrap();
         let pack = exported
             .files
             .into_iter()
@@ -1602,7 +1807,16 @@ mod tests {
             ..Default::default()
         };
         let options = ManualExportOptions::default();
-        let prepared = prepare(job, &stage, Some(&mut metadata), options, &names(), None).unwrap();
+        let prepared = prepare(
+            job,
+            &stage,
+            Some(&mut metadata),
+            options,
+            &names(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             metadata.stats.failed_entries,
             Some(prepared.withheld.failed() as u64)
@@ -1709,7 +1923,7 @@ mod tests {
         );
         let exports = temp.path().join("exports");
         assert_eq!(
-            export_job(&job, &exports).unwrap_err(),
+            export_job(&job, no_fonts(), &exports).unwrap_err(),
             format!("no installable translations in this job{because}")
         );
         assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
@@ -1723,6 +1937,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
             None,
         );
         assert_eq!(
@@ -1738,7 +1953,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let job = installable_job(&temp, false);
         fs::remove_file(Path::new(&job.record.modpack).join("mods/both.jar")).unwrap();
-        let exported = export_job(&job, &temp.path().join("exports")).unwrap();
+        let exported = export_job(&job, no_fonts(), &temp.path().join("exports")).unwrap();
         let mut metadata = PackMetadata {
             modpack_name: "Fixture".into(),
             ..Default::default()
@@ -1749,6 +1964,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
             None,
         )
         .unwrap();
@@ -1790,10 +2006,10 @@ mod tests {
         let job = installable_job(&temp, false);
         // Missing folders are made.
         let deep = temp.path().join("a/b/c");
-        export_job(&job, &deep).unwrap();
+        export_job(&job, no_fonts(), &deep).unwrap();
         let file = temp.path().join("taken");
         fs::write(&file, "").unwrap();
-        let error = export_job(&job, &file.join("exports")).unwrap_err();
+        let error = export_job(&job, no_fonts(), &file.join("exports")).unwrap_err();
         assert!(
             error.starts_with(&format!("{}: ", file.join("exports").display())),
             "{error}"
@@ -1807,7 +2023,7 @@ mod tests {
             // An administrator writes there all the same.
             if fs::write(locked.join("probe"), "").is_err() {
                 assert_eq!(
-                    export_job(&job, &locked).unwrap_err(),
+                    export_job(&job, no_fonts(), &locked).unwrap_err(),
                     format!("{}: access denied", locked.display())
                 );
             }
@@ -1841,6 +2057,7 @@ mod tests {
 
         let files = export_job_with_options(
             &job,
+            no_fonts(),
             &out,
             ManualExportOptions {
                 bilingual: false,
@@ -1885,9 +2102,10 @@ mod tests {
         }
         drop(base);
         // The same pack again: a numbered folder beside the first, same file names.
-        let default = export_job_with_options(&job, &out, Default::default(), &pack(), None)
-            .unwrap()
-            .files;
+        let default =
+            export_job_with_options(&job, no_fonts(), &out, Default::default(), &pack(), None)
+                .unwrap()
+                .files;
         let again = out.join("FTB Evolution Lite 한글패치 1.4.0 (2)");
         assert!(
             default
@@ -1919,9 +2137,16 @@ mod tests {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
 
         // A rebuild of the first folder takes its place and keeps its name.
-        let rebuilt = export_job_with_options(&job, &out, Default::default(), &pack(), Some(&dir))
-            .unwrap()
-            .files;
+        let rebuilt = export_job_with_options(
+            &job,
+            no_fonts(),
+            &out,
+            Default::default(),
+            &pack(),
+            Some(&dir),
+        )
+        .unwrap()
+        .files;
         assert_eq!(file_names(&rebuilt), file_names(&default));
         assert!(
             rebuilt
@@ -1932,7 +2157,7 @@ mod tests {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
 
         // The command line names the folder after the modpack folder.
-        let cli = export_job(&job, &temp.path().join("cli")).unwrap();
+        let cli = export_job(&job, no_fonts(), &temp.path().join("cli")).unwrap();
         assert!(cli.withheld.is_empty());
         assert!(cli.files.contains(&(
             ExportKind::ResourcePack,
@@ -2115,6 +2340,7 @@ mod tests {
                 Default::default(),
                 &names(),
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(prepared.excluded_source_files, usize::from(mixed));
@@ -2210,6 +2436,7 @@ mod tests {
                 options,
                 &names(),
                 None,
+                None,
             )
             .map(|_| ())
         };
@@ -2238,6 +2465,7 @@ mod tests {
                 Some(metadata),
                 Default::default(),
                 &names(),
+                None,
                 None,
             )
             .err()
@@ -2279,6 +2507,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
             None,
         )
         .unwrap();
@@ -2352,6 +2581,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2396,6 +2626,7 @@ mod tests {
         fs::create_dir(&out).unwrap();
         let exported: BTreeMap<_, _> = export_job_with_options(
             &job,
+            no_fonts(),
             &out,
             ManualExportOptions {
                 bilingual: false,
@@ -2424,6 +2655,7 @@ mod tests {
                 Some(metadata),
                 Default::default(),
                 &names(),
+                None,
                 None,
             )
             .err()
@@ -2527,9 +2759,10 @@ mod tests {
             bilingual: true,
             per_mod: true,
         };
-        let exported = export_job_with_options(&job, &out, every_variant, &pack(), None)
-            .unwrap()
-            .files;
+        let exported =
+            export_job_with_options(&job, no_fonts(), &out, every_variant, &pack(), None)
+                .unwrap()
+                .files;
         let lock_beside = exported[0].1.parent().unwrap().join(lock::FILE_NAME);
         assert!(exported.contains(&(ExportKind::MoruLock, lock_beside.clone())));
         assert!(lock_beside.is_file());
@@ -2545,6 +2778,7 @@ mod tests {
             Some(&mut metadata),
             Default::default(),
             &names(),
+            None,
             None,
         )
         .unwrap()
@@ -2615,6 +2849,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&share),
+            None,
         )
         .unwrap();
         assert!(prepared.files.overrides.is_none());
@@ -2666,6 +2901,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&share),
+            None,
         )
         .unwrap();
         assert_eq!((prepared.mods_skipped, prepared.mods_failed), (0, 0));
@@ -2709,6 +2945,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&ModShare::default()),
+            None,
         )
         .unwrap();
         assert!(unnamed.mod_packs.is_empty());
@@ -2795,6 +3032,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
+            None,
         )
         .unwrap();
         let v2 = serde_json::to_value(metadata.stats_v2.unwrap()).unwrap();
@@ -2829,6 +3067,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&share),
+            None,
         )
         .unwrap();
         let metadata = json!({"pack": &metadata, "stats_v2": &metadata.stats_v2});

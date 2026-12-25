@@ -60,6 +60,7 @@ fn catalog_covers_every_procedure_the_apps_own_screens_do_not() {
         "map apply",
         "map fingerprint",
         "map patch",
+        "map pictures",
         "map scenes",
         "publish",
         "review all",

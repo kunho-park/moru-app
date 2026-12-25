@@ -307,8 +307,6 @@ export type MapInfo = {
   unreadable: { compressions: Record<string, number>; damaged_chunks: number; files: string[] };
   /** Names and texts that stay whatever is translated. */
   left: MapLeft[];
-  /** Rows of the map that a resource pack alone covers (language keys). */
-  pack_rows?: number;
   /** The resource pack used with this map (bundled or chosen separately); null when none. */
   pack?: MapResourcePack | null;
 };

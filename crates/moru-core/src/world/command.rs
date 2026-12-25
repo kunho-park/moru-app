@@ -1122,9 +1122,7 @@ impl Visitor<'_> {
             dimension,
             number: self.next_thing(),
         };
-        self.step(Step::Thing(thing), |visitor| {
-            visitor.set_value(around, path, value)
-        })
+        self.of_thing(thing, |visitor| visitor.set_value(around, path, value))
     }
 
     fn set_value(&mut self, around: Around, path: &str, value: At<'_>) -> Parse<()> {

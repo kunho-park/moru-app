@@ -14,6 +14,12 @@ pub(crate) trait Node: Copy {
     fn string(&self) -> Parse<Option<Cow<'_, str>>>;
     /// Whether a boolean, in any of its spellings, is set.
     fn is_true(self) -> bool;
+    /// What a text document has for a number, a boolean or a macro's argument.
+    fn literal(&self) -> &str {
+        ""
+    }
+    /// A whole number, in any of its spellings.
+    fn number(self) -> Option<i64>;
     /// Every member of an object, in document order.
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()>;
     fn items(self, visit: &mut dyn FnMut(Self) -> Parse<()>) -> Parse<()>;
@@ -39,6 +45,26 @@ impl<'a> Node for Value<'a> {
 
     fn is_true(self) -> bool {
         matches!(self.raw(), "true" | "1b" | "1B")
+    }
+
+    fn literal(&self) -> &str {
+        self.raw()
+    }
+
+    fn number(self) -> Option<i64> {
+        let raw = self.raw();
+        let (sign, digits) = match raw.strip_prefix('-') {
+            Some(digits) => (-1, digits),
+            None => (1, raw),
+        };
+        let number = match digits.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+            None => {
+                let digits = digits.trim_end_matches(|c: char| "bslBSL".contains(c));
+                digits.parse::<f64>().ok()? as i64
+            }
+        };
+        Some(sign * number)
     }
 
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()> {
@@ -74,6 +100,10 @@ impl Node for Tag<'_> {
 
     fn is_true(self) -> bool {
         Tag::is_true(self)
+    }
+
+    fn number(self) -> Option<i64> {
+        Tag::number(self)
     }
 
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()> {

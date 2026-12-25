@@ -160,7 +160,7 @@ fn translated(
     // which is only known once the place is written.
     let mut unwritable = HashSet::new();
     loop {
-        let (answers, refused) = scanned.plan.answers(&translated, &unwritable);
+        let (answers, refused) = scanned.plan.answers(&translated, &unwritable, false);
         let mut written = rewrite(save, scanned, &answers, changes.tiles, stage, observer)?;
         let texts = texts(save, scanned, &answers, &mut written.refused)?;
         let before = unwritable.len();
@@ -306,7 +306,7 @@ fn texts(
 
 /// A document's new NBT or text; `None` when nothing in it changed. When the
 /// result outgrew its format, everything translated in it is refused.
-fn visit(
+pub(super) fn visit(
     piece: &Piece<'_>,
     bytes: &[u8],
     answers: &Answers,
@@ -352,6 +352,7 @@ fn document(
         path,
         version: save.version,
         id: touched.document.id(),
+        looks: false,
     };
     if !is_nbt(piece.kind) {
         return visit(&piece, bytes, answers, refuse);
@@ -381,6 +382,7 @@ fn region_file(
         path,
         version: save.version,
         id: touched.document.id(),
+        looks: false,
     };
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut files = Vec::new();

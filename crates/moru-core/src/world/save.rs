@@ -127,6 +127,7 @@ impl dyn Storage + '_ {
 }
 
 /// The zip with a save in it.
+#[derive(Clone)]
 struct Zipped {
     zip: Arc<dyn Storage>,
     /// The folder the save lies in, with its slash; empty at the top.
@@ -135,6 +136,7 @@ struct Zipped {
     outer: Option<Outer>,
 }
 
+#[derive(Clone)]
 struct Outer {
     zip: Arc<dyn Storage>,
     /// The number and the name of the save's own zip in it.
@@ -161,6 +163,40 @@ pub(super) struct Save {
     pub disabled_packs: Vec<String>,
     /// Members of the zip whose names would lead out of a folder.
     pub unsafe_names: Vec<String>,
+}
+
+/// The way back to a save someone looks into now and then. A world folder is
+/// let go of in between: Minecraft can't open one that is held, and neither
+/// can anyone here.
+pub(super) struct Resting(Left);
+
+enum Left {
+    #[cfg(feature = "native")]
+    Folder(disk::Left),
+    Zip(Zipped),
+}
+
+impl Resting {
+    pub fn new(save: Save) -> Self {
+        Resting(match save.origin {
+            #[cfg(feature = "native")]
+            Origin::Folder(folder) => Left::Folder(folder.leave()),
+            Origin::Zip(zipped) => Left::Zip(zipped),
+        })
+    }
+
+    /// The save, as long as it is still what it was.
+    pub fn open(&self) -> Result<Save> {
+        match &self.0 {
+            #[cfg(feature = "native")]
+            Left::Folder(folder) => folder.open(),
+            Left::Zip(zipped) => {
+                let save = Save::open_zip(zipped.clone(), Path::new(""))?;
+                save.verify()?;
+                Ok(save)
+            }
+        }
+    }
 }
 
 impl Zipped {

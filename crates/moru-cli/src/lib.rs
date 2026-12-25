@@ -9,6 +9,7 @@ mod export;
 mod glossary;
 mod llm;
 mod lock;
+mod look;
 mod map;
 mod publish;
 mod review;

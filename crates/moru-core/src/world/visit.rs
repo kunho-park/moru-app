@@ -10,9 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use super::blocks::{Blocks, Cell, Side, Wired};
+use super::blocks::{self, Blocks, Cell, Side, Wired};
 use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
+use super::look::runs::Runs;
+use super::look::sketch::{Dye, Frame, Panel, Sketches, Stands, Words};
 use super::nbt::{LIST, Tag};
 use super::patch::mark;
 use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
@@ -184,6 +186,8 @@ pub(super) struct Found {
     pub faces: Vec<([i32; 3], Option<Side>)>,
     /// Objectives the sidebar shows, now or later.
     pub sidebar: Vec<String>,
+    /// How its places look, when someone wants to see one.
+    pub sketches: Option<Sketches>,
 }
 
 /// Gives the pieces of a text new ones. It hears what the text is to its
@@ -258,6 +262,8 @@ pub(super) struct Visitor<'a> {
     books: usize,
     /// The document, and how many texts were met in it.
     next: SiteId,
+    /// The number of the last text, when it had words.
+    met: Option<usize>,
     pub(super) trail: Vec<Step>,
     /// The trail as texts share it, until it changes.
     shared: Option<Trail>,
@@ -308,6 +314,7 @@ impl<'a> Visitor<'a> {
             depth: 0,
             books: 0,
             next: SiteId::default(),
+            met: None,
             trail: Vec::new(),
             shared: None,
             things: 0,
@@ -365,12 +372,26 @@ impl<'a> Visitor<'a> {
     /// Read an item, its name and all.
     fn of_item<R>(&mut self, id: Option<&str>, read: impl FnOnce(&mut Self) -> R) -> R {
         self.items += 1;
-        let id = id.map(|id| id.strip_prefix("minecraft:").unwrap_or(id));
+        let id = id.map_or("", |id| id.strip_prefix("minecraft:").unwrap_or(id));
         let item = Item {
-            id: id.unwrap_or_default().to_owned(),
+            id: id.to_owned(),
             number: self.items,
         };
-        self.step(Step::Item(item), read)
+        let frame = || Frame::Item { id: id.to_owned() };
+        self.framed(frame, |visitor| visitor.step(Step::Item(item), read))
+    }
+
+    /// Read what a block or an entity has.
+    pub(super) fn of_thing<R>(&mut self, thing: Thing, read: impl FnOnce(&mut Self) -> R) -> R {
+        let frame = self.found.sketches.is_some().then(|| Frame::Thing {
+            id: thing.id.clone(),
+            block: None,
+            panel: Panel::default(),
+        });
+        self.framed(
+            || frame.unwrap_or(Frame::Alone),
+            |visitor| visitor.step(Step::Thing(thing), read),
+        )
     }
 
     pub fn start(&mut self, what: Started, after: Option<u32>) {
@@ -432,6 +453,149 @@ impl<'a> Visitor<'a> {
         result
     }
 
+    /// Read a place that a player looks at as one.
+    pub(super) fn framed<R>(
+        &mut self,
+        frame: impl FnOnce() -> Frame,
+        read: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if let Some(sketches) = &mut self.found.sketches {
+            sketches.enter(frame());
+        }
+        let result = read(self);
+        if let Some(sketches) = &mut self.found.sketches {
+            sketches.leave();
+        }
+        result
+    }
+
+    /// Keep how the components of a text look. `sites` are the numbers of the
+    /// text and of those beside it.
+    fn sketch<N: Located>(
+        &mut self,
+        nodes: &[N],
+        class: Class,
+        encoded: bool,
+        sites: &[Option<usize>],
+    ) -> Parse<()> {
+        fn read<N: Node>(node: N, room: usize) -> Parse<(Runs, Vec<Vec<usize>>)> {
+            let flows = flow::read(node, room)?.into_iter();
+            let start = |piece: flow::Piece<N>| piece.node.start();
+            let pieces = flows.map(|(flow, _)| flow.into_iter().map(start).collect());
+            Ok((Runs::of(node, room)?, pieces.collect()))
+        }
+        let room = MAX_DEPTH - self.depth;
+        let (text, mut beside) = (sites[0], sites[1..].iter());
+        for (index, node) in nodes.iter().enumerate() {
+            let mut found = None;
+            if node.kind() != Kind::String {
+                found = Some(read(*node, room)?);
+            } else {
+                node.open(self, &mut |_, document| {
+                    if Read::of(document.text, encoded) == Read::Json {
+                        found = Some(read(document.value(json(document)?), room)?);
+                    }
+                    Ok(())
+                })?;
+            }
+            let (runs, pieces) = match found {
+                Some(found) => found,
+                None => {
+                    let text = node.string()?.unwrap_or_default();
+                    let blank = encoded && *text == *NOTHING;
+                    (Runs::plain(if blank { "" } else { &text }), vec![vec![0]])
+                }
+            };
+            let more = pieces.len().saturating_sub(1);
+            let sites = [text]
+                .into_iter()
+                .chain(beside.by_ref().take(more).copied());
+            let words = Words {
+                stands: self.stands(class, index),
+                runs,
+                sites: sites.collect(),
+                pieces,
+            };
+            self.put_words(words);
+        }
+        Ok(())
+    }
+
+    /// [`Self::sketch`] for a string that is no component.
+    fn sketch_plain(&mut self, text: &str, class: Class, beside: Option<Beside>) {
+        if self.found.sketches.is_none() {
+            return;
+        }
+        let words = Words {
+            stands: match beside {
+                Some(Beside::Author) => Stands::Author,
+                _ => self.stands(class, 0),
+            },
+            runs: Runs::plain(text),
+            pieces: vec![vec![0]],
+            sites: vec![self.met],
+        };
+        self.put_words(words);
+    }
+
+    fn put_words(&mut self, words: Words) {
+        if let Some(sketches) = &mut self.found.sketches {
+            sketches.put(words);
+        }
+    }
+
+    /// What the `index`th component of a text of this class is there.
+    fn stands(&mut self, class: Class, index: usize) -> Stands {
+        let sketches = self.found.sketches.as_mut();
+        match class {
+            Class::Sign(_) | Class::Lore => Stands::Line(index),
+            Class::Page | Class::Quill => Stands::Page(match sketches.and_then(Sketches::now) {
+                Some(Frame::Book { pages, .. }) => *pages,
+                _ => 1,
+            }),
+            Class::Title if self.lane != Lane::Level => Stands::Title,
+            Class::Name(Named::Container) => Stands::Window,
+            Class::Name(_) => {
+                let own = sketches.map(|sketches| std::mem::take(&mut sketches.own_name));
+                match own {
+                    Some(true) => Stands::ItemName,
+                    _ => Stands::Name,
+                }
+            }
+            _ => Stands::Text,
+        }
+    }
+
+    /// Read a book's pages and what is on its cover as one place.
+    fn as_book<N: Located, R>(
+        &mut self,
+        content: N,
+        signed: bool,
+        read: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let generation = content.fields(["generation"]).ok();
+        let generation = generation.and_then(|[generation]| generation?.number());
+        let frame = || Frame::Book {
+            signed,
+            generation: generation.and_then(|n| n.try_into().ok()).unwrap_or(0),
+            pages: 0,
+        };
+        self.framed(frame, read)
+    }
+
+    /// Keep what the text of `side`, a sign's, is dyed.
+    fn dyed<N: Located>(&mut self, side: N) -> Parse<()> {
+        if let Some(sketches) = &mut self.found.sketches {
+            let [new, old, glows, glowed] =
+                side.fields(["color", "Color", "has_glowing_text", "GlowingText"])?;
+            sketches.dye = Dye {
+                color: id_of(&new.or(old))?,
+                glowing: glows.or(glowed).is_some_and(N::is_true),
+            };
+        }
+        Ok(())
+    }
+
     /// What is read here is no work of its own.
     pub fn following(&mut self, read: impl FnOnce(&mut Self) -> Parse<()>) -> Parse<()> {
         let role = std::mem::replace(&mut self.role, Role::Follows);
@@ -481,11 +645,21 @@ impl<'a> Visitor<'a> {
         }
         let unit = Unit { class, lines };
         let answer = self.unit(&unit, lane, key, None, moves);
+        let mut met = self.found.sketches.is_some().then(|| vec![self.met]);
         let hover = format!("{key}.hover");
         let answers: Vec<Option<Answer>> = beside
             .iter()
-            .map(|(unit, kind, moves)| self.unit(unit, lane, &hover, *kind, *moves))
+            .map(|(unit, kind, moves)| {
+                let answer = self.unit(unit, lane, &hover, *kind, *moves);
+                if let Some(met) = &mut met {
+                    met.push(self.met);
+                }
+                answer
+            })
             .collect();
+        if let Some(met) = met {
+            self.sketch(nodes, class, encoded, &met)?;
+        }
         if answer.is_none() && answers.iter().all(Option::is_none) {
             return Ok(());
         }
@@ -525,11 +699,13 @@ impl<'a> Visitor<'a> {
             let printed = unit.texts().flat_map(arguments).map(str::to_owned);
             self.printed.extend(printed);
         }
+        self.met = None;
         if !unit.texts().any(worded) {
             return None;
         }
         self.next.number += 1;
         let id = self.next;
+        self.met = Some(id.number);
         let answer = self.answers.and_then(|answers| {
             answers.of(unit, id, matches!(self.role, Role::Loose | Role::Kept))
         });
@@ -732,8 +908,8 @@ impl<'a> Visitor<'a> {
                 continue;
             };
             for (piece, text) in flow.iter().zip(&new.texts) {
-                if let (Some(node), Some(text)) = (piece.node, text) {
-                    node.replace(&mut self.edits, text, escapes);
+                if let Some(text) = text {
+                    piece.node.replace(&mut self.edits, text, escapes);
                 }
             }
             for (at, &from) in new
@@ -792,7 +968,9 @@ impl<'a> Visitor<'a> {
             return Ok(());
         };
         let unit = Unit::of(class, &text);
-        if let Some(answer) = self.unit(&unit, lane, key, beside, false)
+        let answer = self.unit(&unit, lane, key, beside, false);
+        self.sketch_plain(&text, class, beside);
+        if let Some(answer) = answer
             && let Some(Some(chosen)) = answer[0].texts.first()
         {
             node.replace(&mut self.edits, chosen, self.escapes);
@@ -1435,9 +1613,10 @@ impl<'a> Visitor<'a> {
             dimension: super::place::order(&self.trail).and_then(|order| order.dimension.clone()),
             number: self.next_thing(),
         };
-        self.step(Step::Thing(thing), |visitor| {
-            visitor.members(node, around, id)
-        })
+        if let Some(sketches) = &mut self.found.sketches {
+            sketches.panel = Panel::of(node)?;
+        }
+        self.of_thing(thing, |visitor| visitor.members(node, around, id))
     }
 
     fn members<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
@@ -1470,6 +1649,7 @@ impl<'a> Visitor<'a> {
                     return Ok(());
                 }
                 let lines: Vec<N> = lines.into_iter().flatten().collect();
+                self.dyed(node)?;
                 self.sign(&lines, id, "front", true)
             }
             "CustomName" | "custom_name" if around == Around::Block => {
@@ -1578,6 +1758,7 @@ impl<'a> Visitor<'a> {
 
     pub fn sign_side<N: Located>(&mut self, side: N, id: Option<&str>, key: &str) -> Parse<()> {
         let [messages] = side.fields(["messages"])?;
+        self.dyed(side)?;
         match messages {
             Some(messages) => self.sign_lines(messages, id, key),
             None => Ok(()),
@@ -1622,13 +1803,20 @@ impl<'a> Visitor<'a> {
         }
         board.old = bare && self.game == 0;
         let before = std::mem::replace(&mut self.bare, bare);
-        let result = self.components(
-            lines,
-            Class::Sign(board),
-            encoded,
-            Lane::Signs,
-            &board.key(side),
-        );
+        let frame = || Frame::Sign {
+            id: id.unwrap_or_default().to_owned(),
+            back: side == "back",
+            dye: Dye::default(),
+        };
+        let result = self.framed(frame, |visitor| {
+            visitor.components(
+                lines,
+                Class::Sign(board),
+                encoded,
+                Lane::Signs,
+                &board.key(side),
+            )
+        });
         self.bare = before;
         result
     }
@@ -1703,19 +1891,23 @@ impl<'a> Visitor<'a> {
         };
         let label = title_text.or(label);
         self.books += 1;
-        tag.members(&mut |key, value| match key {
-            "pages" if book => self.pages(value, label.as_deref(), true),
-            "pages" if id == Some("writable_book") => self.pages(value, label.as_deref(), false),
-            "title" if book => self.title(value, label.as_deref()),
-            "author" if book => self.author(value),
-            "display" | "pages" | "title" | "author" | "filtered_title" | "filtered_pages" => {
-                Ok(())
-            }
-            "SkullOwner" if label.is_none() => self.head(value),
-            "SkullOwner" | "AttributeModifiers" => Ok(()),
-            "BlockEntityTag" => self.tree(value, Around::Block, id),
-            "EntityTag" => self.tree(value, Around::Entity, None),
-            _ => self.own_data(value, Slot::Own(vec![key.to_owned()])),
+        self.as_book(tag, book, |visitor| {
+            tag.members(&mut |key, value| match key {
+                "pages" if book => visitor.pages(value, label.as_deref(), true),
+                "pages" if id == Some("writable_book") => {
+                    visitor.pages(value, label.as_deref(), false)
+                }
+                "title" if book => visitor.title(value, label.as_deref()),
+                "author" if book => visitor.author(value),
+                "display" | "pages" | "title" | "author" | "filtered_title" | "filtered_pages" => {
+                    Ok(())
+                }
+                "SkullOwner" if label.is_none() => visitor.head(value),
+                "SkullOwner" | "AttributeModifiers" => Ok(()),
+                "BlockEntityTag" => visitor.tree(value, Around::Block, id),
+                "EntityTag" => visitor.tree(value, Around::Entity, None),
+                _ => visitor.own_data(value, Slot::Own(vec![key.to_owned()])),
+            })
         })
     }
 
@@ -1755,6 +1947,9 @@ impl<'a> Visitor<'a> {
         let named = label.is_some();
         let label = label.as_deref().or(id);
         for (key, value) in components {
+            if let Some(sketches) = &mut self.found.sketches {
+                sketches.own_name = bare(key) == "item_name";
+            }
             match bare(key).as_str() {
                 "profile" if !named => self.head(*value)?,
                 "custom_name" | "item_name" => self.name(*value, "item", false)?,
@@ -1798,13 +1993,15 @@ impl<'a> Visitor<'a> {
         };
         let label = text.as_deref().or(label);
         self.books += 1;
-        if let Some(title) = title {
-            self.title(title, label)?;
-        }
-        if let Some(author) = author.filter(|_| written) {
-            self.author(author)?;
-        }
-        pages.map_or(Ok(()), |pages| self.pages(pages, label, written))
+        self.as_book(content, written, |visitor| {
+            if let Some(title) = title {
+                visitor.title(title, label)?;
+            }
+            if let Some(author) = author.filter(|_| written) {
+                visitor.author(author)?;
+            }
+            pages.map_or(Ok(()), |pages| visitor.pages(pages, label, written))
+        })
     }
 
     /// Who wrote a book: someone of the story, or the player who signed it.
@@ -1860,6 +2057,10 @@ impl<'a> Visitor<'a> {
         let mut number = 0;
         pages.items(&mut |page| {
             number += 1;
+            let now = self.found.sketches.as_mut().and_then(Sketches::now);
+            if let Some(Frame::Book { pages, .. }) = now {
+                *pages = number;
+            }
             let Some(page) = raw(page)? else {
                 return Ok(());
             };
@@ -2014,6 +2215,9 @@ impl<'a> Visitor<'a> {
             for thing in root.get(list).into_iter().flat_map(Tag::list) {
                 if let Some(data) = thing.get(b"nbt") {
                     number += 1;
+                    if let Some(sketches) = &mut self.found.sketches {
+                        sketches.block = template_block(root, thing);
+                    }
                     self.within(&format!("{number}"), |visitor| {
                         visitor.tree(data, around, None)
                     })?;
@@ -2380,7 +2584,9 @@ impl<'a> Visitor<'a> {
             class: Class::Line,
             lines: vec![parts],
         };
-        let Some(answer) = self.unit(&unit, self.lane, "line", None, true) else {
+        let answer = self.unit(&unit, self.lane, "line", None, true);
+        self.sketch_plain(line.text, Class::Line, None);
+        let Some(answer) = answer else {
             return;
         };
         let new = &answer[0];
@@ -2823,6 +3029,16 @@ fn position(thing: Tag<'_>) -> Option<[i32; 3]> {
     Some([next()?, next()?, next()?])
 }
 
+/// What block `placed`, one of a structure template's, is.
+fn template_block(root: Tag<'_>, placed: Tag<'_>) -> Option<String> {
+    let state = usize::try_from(placed.get(b"state")?.int()?).ok()?;
+    // A template with several looks has a palette for each.
+    let several = || root.get(b"palettes")?.list().next();
+    let palette = root.get(b"palette").or_else(several)?;
+    let (block, _) = blocks::named(palette.list().nth(state)?)?;
+    Some(block.into_owned())
+}
+
 /// The first of `ends` outside brackets and quotes, from `at`.
 pub(super) fn until(bytes: &[u8], mut at: usize, ends: &[u8]) -> Parse<usize> {
     while let Some(byte) = bytes.get(at) {
@@ -2901,9 +3117,23 @@ impl Visitor<'_> {
         }
         let value: At<'_> = document.value(value::parse_command(document.text, document.at)?);
         let escapes = std::mem::replace(&mut self.escapes, true);
-        let result = self.component(value, Class::Text, false, self.lane, key);
+        let result = self.as_message(key, |visitor| {
+            visitor.component(value, Class::Text, false, visitor.lane, key)
+        });
         self.escapes = escapes;
         result
+    }
+
+    /// Read what the command shows a player.
+    fn as_message<R>(&mut self, key: &str, read: impl FnOnce(&mut Self) -> R) -> R {
+        let looked_at = self.found.sketches.is_some();
+        let order = super::place::order(&self.trail).filter(|_| looked_at);
+        let runner = order.and_then(|order| order.runner.clone());
+        let frame = || Frame::Message {
+            key: key.to_owned(),
+            runner,
+        };
+        self.framed(frame, read)
     }
 
     /// Everything to the end of the line, as chat prints it.
@@ -2935,7 +3165,11 @@ impl Visitor<'_> {
         };
         let unit = Unit::of(class, id);
         let answer = self.in_slot(Slot::Title(id.to_owned()), |visitor| {
-            visitor.unit(&unit, visitor.lane, key, None, false)
+            visitor.as_message(key, |visitor| {
+                let answer = visitor.unit(&unit, visitor.lane, key, None, false);
+                visitor.sketch_plain(id, class, None);
+                answer
+            })
         });
         if let Some(answer) = answer
             && let Some(Some(chosen)) = answer[0].texts.first()
@@ -2962,7 +3196,12 @@ impl Visitor<'_> {
     /// Text a command takes as it stands, to the end of the line.
     fn raw_text(&mut self, document: Text<'_>, class: Class, key: &str) {
         let unit = Unit::of(class, document.text);
-        if let Some(answer) = self.unit(&unit, self.lane, key, None, false)
+        let answer = self.as_message(key, |visitor| {
+            let answer = visitor.unit(&unit, visitor.lane, key, None, false);
+            visitor.sketch_plain(document.text, class, None);
+            answer
+        });
+        if let Some(answer) = answer
             && let Some(Some(chosen)) = answer[0].texts.first()
         {
             if chosen.contains(char::is_control) || chosen.ends_with('\\') {

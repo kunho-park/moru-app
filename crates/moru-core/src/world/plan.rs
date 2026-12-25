@@ -861,14 +861,72 @@ impl Plan {
         (&lane.path, key, text)
     }
 
+    /// The row of `key` in the list at `path`.
+    pub fn row_of(&self, path: &str, key: &str) -> Option<RowId> {
+        let lane = self.lanes.iter().position(|lane| lane.path == path)?;
+        let index = self.lanes[lane].rows.get_index_of(key)?;
+        self.rows.iter().position(|row| *row == (lane, index))
+    }
+
+    /// The row each piece of `unit` is from where it stands at `place`, line
+    /// by line and in the order `answer` gives them. `loose` as in
+    /// [`Answers::of`].
+    pub fn origins(
+        &self,
+        unit: &Unit,
+        place: SiteId,
+        loose: bool,
+        answer: Option<&Answer>,
+    ) -> Vec<Vec<Option<RowId>>> {
+        let mut rows: Vec<Vec<Option<RowId>>> = unit
+            .lines
+            .iter()
+            .map(|line| vec![None; line.len()])
+            .collect();
+        let named = match unit.class {
+            Class::Name(of) => Some(of),
+            _ => loose.then_some(Named::Item),
+        };
+        let name = unit.single().and_then(|name| self.names.get(name));
+        let name = name
+            .zip(named)
+            .and_then(|(name, of)| name.rows[of as usize]);
+        let group = self.groups.get(&place).copied().unwrap_or(0);
+        if name.is_some() {
+            rows.iter_mut().flatten().for_each(|row| *row = name);
+        } else if let Some(meanings) = self.units.get(unit)
+            && let Some(own) = meanings.get(group).or(meanings.first())
+        {
+            for (sentence, row) in own {
+                for (line, piece) in sentence.pieces(unit) {
+                    rows[line][piece] = *row;
+                }
+            }
+        }
+        let Some(answer) = answer else { return rows };
+        let moved = rows.iter().zip(answer).map(|(rows, new)| {
+            let mut pieces = Vec::with_capacity(rows.len() + new.added.len());
+            for at in 0..rows.len() {
+                let row = rows[new.order.get(at).copied().unwrap_or(at)];
+                pieces.push(row);
+                let added = new.added.iter().filter(|(after, _)| *after == at);
+                pieces.extend(added.map(|_| row));
+            }
+            pieces
+        });
+        moved.collect()
+    }
+
     /// The translations as they go into a copy, and the rows whose
     /// translation it can't take. `unwritable` are units whose translation had
     /// no valid spelling in some place; the rest of their places keep the
-    /// source with it.
+    /// source with it. With `loose` those that are only too long are among
+    /// both.
     pub fn answers<'t>(
         &self,
         translated: &dyn Fn(&str, &str) -> Option<&'t str>,
         unwritable: &HashSet<Unit>,
+        loose: bool,
     ) -> (Answers, Vec<RefusedRow>) {
         // A line with no spelling at one of its steps has none.
         let mut unwritable = Cow::Borrowed(unwritable);
@@ -885,6 +943,7 @@ impl Plan {
             let (path, key, source) = self.source(row);
             translated(path, key).filter(|text| *text != source)
         };
+        let taken = |why: Option<Refusal>| why.is_none_or(|why| loose && why.is_length());
         let mut answers = Answers::default();
         let mut refused = Vec::new();
         let mut refuse = |row: RowId, why: Refusal| {
@@ -906,9 +965,11 @@ impl Plan {
                 } else {
                     check(Class::Name(kind), self.source(row).2, text)
                 };
-                match why {
-                    Some(why) => refuse(row, why),
-                    None => answer[kind as usize] = Some(text.to_owned()),
+                if let Some(why) = why {
+                    refuse(row, why);
+                }
+                if taken(why) {
+                    answer[kind as usize] = Some(text.to_owned());
                 }
             }
             if answer.iter().any(Option::is_some) {
@@ -956,9 +1017,11 @@ impl Plan {
             } else {
                 check(Class::Holder, self.source(row).2, text)
             };
-            match why {
-                Some(why) => refuse(row, why),
-                None => drop(answers.holders.insert(name.clone(), one_word(text))),
+            if let Some(why) = why {
+                refuse(row, why);
+            }
+            if taken(why) {
+                answers.holders.insert(name.clone(), one_word(text));
             }
         }
         // One name for two would add up their scores.
@@ -990,7 +1053,8 @@ impl Plan {
                     }
                     continue;
                 }
-                all.push(self.unit_answer(unit, sentences, &given, &answers, &mut refuse));
+                let given = (&given as &dyn Fn(RowId) -> Option<&'t str>, loose);
+                all.push(self.unit_answer(unit, sentences, given, &answers, &mut refuse));
             }
             if all.iter().any(Option::is_some) {
                 answers.units.insert(unit.clone(), all);
@@ -1045,12 +1109,13 @@ impl Plan {
     }
 
     /// What a unit becomes, `None` when nothing in it changes. `refuse` hears
-    /// of the rows that keep their source all the same.
+    /// of the rows that keep their source all the same, and with `loose` of
+    /// those too long to.
     fn unit_answer<'t>(
         &self,
         unit: &Unit,
         sentences: &[(Sentence, Option<RowId>)],
-        given: &dyn Fn(RowId) -> Option<&'t str>,
+        (given, loose): (&dyn Fn(RowId) -> Option<&'t str>, bool),
         answers: &Answers,
         refuse: &mut dyn FnMut(RowId, Refusal),
     ) -> Option<Answer> {
@@ -1058,9 +1123,16 @@ impl Plan {
         for (sentence, row) in sentences {
             if let Some(row) = *row
                 && let Some(text) = given(row)
-                && let Err(why) = sentence.fill(unit, self.source(row).2, text, &mut answer)
             {
-                refuse(row, why);
+                let source = self.source(row).2;
+                let mut fill = |loose| sentence.fill(unit, source, text, loose, &mut answer);
+                if let Err(why) = fill(false) {
+                    refuse(row, why);
+                    if loose && why.is_length() {
+                        // One that breaks more than the room keeps its source.
+                        let _ = fill(true);
+                    }
+                }
             }
             let speaker = sentence.speaker();
             if let Some(name) = speaker.and_then(|name| answers.name(name, Named::Entity)) {

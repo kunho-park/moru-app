@@ -2,6 +2,7 @@
 
 pub mod assets;
 mod deliver;
+pub mod looks;
 mod map;
 pub mod mods;
 mod mojang;

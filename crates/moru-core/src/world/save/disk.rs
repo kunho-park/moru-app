@@ -391,6 +391,32 @@ impl Folder {
     }
 }
 
+/// A world folder that is not held, and what was in it.
+pub(super) struct Left {
+    root: PathBuf,
+    entries: Vec<Entry>,
+}
+
+impl Folder {
+    pub(super) fn leave(self) -> Left {
+        Left {
+            root: self.root,
+            entries: self.entries,
+        }
+    }
+}
+
+impl Left {
+    /// The same save, held again.
+    pub fn open(&self) -> Result<Save> {
+        let save = Save::open_folder(&self.root)?;
+        match save.folder() {
+            Some(folder) if folder.entries == self.entries => Ok(save),
+            _ => Err(super::CHANGED.into()),
+        }
+    }
+}
+
 fn slashed(path: &Path) -> String {
     let text = path.to_string_lossy();
     if cfg!(windows) {

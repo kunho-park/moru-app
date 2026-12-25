@@ -2,6 +2,7 @@
 
 mod files;
 mod hostile;
+mod look;
 mod patch;
 mod pictures;
 mod pieces;

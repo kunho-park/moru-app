@@ -14,6 +14,8 @@ pub(crate) trait Node: Copy {
     fn string(&self) -> Parse<Option<Cow<'_, str>>>;
     /// Whether a boolean, in any of its spellings, is set.
     fn is_true(self) -> bool;
+    /// A whole number, whatever its type.
+    fn number(self) -> Option<i64>;
     /// Every member of an object, in document order.
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()>;
     fn items(self, visit: &mut dyn FnMut(Self) -> Parse<()>) -> Parse<()>;
@@ -39,6 +41,11 @@ impl<'a> Node for Value<'a> {
 
     fn is_true(self) -> bool {
         matches!(self.raw(), "true" | "1b" | "1B")
+    }
+
+    fn number(self) -> Option<i64> {
+        let typed = ['b', 'B', 's', 'S', 'l', 'L'];
+        self.raw().trim_end_matches(typed).parse().ok()
     }
 
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()> {
@@ -74,6 +81,10 @@ impl Node for Tag<'_> {
 
     fn is_true(self) -> bool {
         Tag::is_true(self)
+    }
+
+    fn number(self) -> Option<i64> {
+        Tag::number(self)
     }
 
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()> {

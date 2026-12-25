@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use serde::Serialize;
 
 use crate::parallel::*;
+use crate::structured::datapack::node::Node;
 use crate::world::nbt::Tag;
 use crate::world::region::{self, Slot};
 use crate::world::save::Save;
@@ -163,14 +164,17 @@ fn in_frame(entity: Tag<'_>, version: i32) -> Option<Hung> {
     })
 }
 
+/// Whether this is the ID of a map item.
+pub(in crate::world) fn is_map_item<N: Node>(id: N) -> bool {
+    match id.string() {
+        Ok(Some(id)) => id.strip_prefix("minecraft:").unwrap_or(&id) == "filled_map",
+        _ => id.number() == Some(FILLED_MAP),
+    }
+}
+
 /// The number of a map item, wherever a game of `version` has it.
 fn number(item: Tag<'_>, version: i32) -> Option<i32> {
-    let id = item.get(b"id")?;
-    let is_map = match id.string() {
-        Some(id) => id.strip_prefix("minecraft:").unwrap_or(&id) == "filled_map",
-        None => id.number() == Some(FILLED_MAP),
-    };
-    if !is_map {
+    if !is_map_item(item.get(b"id")?) {
         return None;
     }
     // Since Java 1.20.5, since 1.13, and before.

@@ -24,7 +24,9 @@ use crate::parallel::*;
 use crate::structured::datapack::structure;
 
 pub use frames::Facing;
+pub(super) use frames::is_map_item;
 pub(super) use palette::COLORS;
+use palette::{DARKEST, LEVEL, WATER};
 pub use palette::{map_color, nearest_map_color};
 
 /// Cells along a side of a map item.
@@ -83,9 +85,11 @@ pub struct MapTile {
     pub colors: Vec<u8>,
 }
 
-/// The pictures of the map at `path`, a world folder or a zip, by the numbers
-/// of their map items. One without more than a colour on any of these has
-/// nothing to read and is left out.
+/// The pictures a player comes by in the map at `path`, a world folder or a
+/// zip, by the numbers of their map items: those in frames, and those that
+/// lie somewhere or that a command or a data pack gives out. One without more
+/// than a colour on any of these has nothing to read and is left out, and so
+/// is a view of the world that hangs nowhere.
 #[cfg(feature = "native")]
 pub fn pictures(path: &Path) -> Result<Vec<(MapPicture, MapPixels)>, String> {
     of(&Save::open(path)?)
@@ -111,7 +115,17 @@ fn of(save: &Save) -> Result<Vec<(MapPicture, MapPixels)>, String> {
         .filter_map(listed)
         .take(MAX_TILES)
         .collect();
-    let items = Items(read(save, &wanted, |cells| Some(Item::new(cells)))?);
+    let mut items = Items(read(save, &wanted, |map, data, cells| {
+        let item = Item::new(cells);
+        let dull = || item.blank || is_view(data, cells);
+        (framed.contains(&map) || !dull()).then_some(item)
+    })?);
+    if items.0.keys().any(|map| !framed.contains(map)) {
+        let met = scan::map_items(save)?;
+        let any = met.contains(&None);
+        let is_met = |map: &i32| any || framed.contains(map) || met.contains(&Some(*map));
+        items.0.retain(|map, _| is_met(map));
+    }
     save.verify()?;
     let mut shown = walls::shown(&hung, &items);
     let loose = items.0.keys().filter(|map| !framed.contains(map));
@@ -133,14 +147,43 @@ struct Item {
 }
 
 impl Item {
-    fn new(cells: Vec<u8>) -> Self {
+    fn new(cells: &[u8]) -> Self {
         let first = map_color(cells[0]);
         Item {
-            look: xxh3_128(&cells),
+            look: xxh3_128(cells),
             blank: cells.iter().all(|cell| map_color(*cell) == first),
-            cells,
+            cells: cells.to_vec(),
         }
     }
+}
+
+/// Whether this is just the world as the game drew it around whoever held the
+/// map item. A picture that someone wants to keep is locked, and tools that
+/// paint one turn off the mark of its holder or use the darkest shade: the
+/// game has that only on maps to a treasure or a mansion, which mark their
+/// holder from afar. Anything else is a view where it has hills. What is flat
+/// may be a picture laid out in blocks for the game to draw.
+fn is_view(data: Tag<'_>, cells: &[u8]) -> bool {
+    let is = |name: &[u8], unsaid| data.get(name).and_then(Tag::number).unwrap_or(unsaid) != 0;
+    if is(b"locked", 0) || !is(b"trackingPosition", 1) {
+        return false;
+    }
+    if is(b"unlimitedTracking", 0) {
+        return true;
+    }
+    let (mut dry, mut hilly) = (0, 0);
+    for cell in cells {
+        match (cell / 4, cell % 4) {
+            // A shade of water tells how deep it is.
+            (0 | WATER, _) => {}
+            (_, DARKEST) => return false,
+            (_, shade) => {
+                dry += 1;
+                hilly += usize::from(shade != LEVEL);
+            }
+        }
+    }
+    hilly * 20 >= dry
 }
 
 /// What a frame shows: the cells of its map item, and how they are turned.
@@ -273,12 +316,12 @@ pub(super) fn files(save: &Save) -> BTreeMap<i32, usize> {
         .collect()
 }
 
-/// What `look` makes of the cells of each of these map items, without those
-/// that have none the game would show.
+/// What `look` makes of the data and the cells of each of these map items,
+/// without those that have none the game would show.
 pub(super) fn read<T: Send>(
     save: &Save,
     files: &[(i32, usize)],
-    look: impl Fn(Vec<u8>) -> Option<T> + Sync + Send,
+    look: impl Fn(i32, Tag<'_>, &[u8]) -> Option<T> + Sync + Send,
 ) -> Result<BTreeMap<i32, T>, String> {
     let read: Vec<Option<(i32, T)>> = files
         .par_iter()
@@ -289,9 +332,11 @@ pub(super) fn read<T: Send>(
                 let bytes = reader.read(*file);
                 let path = &save.files[*file].path;
                 let bytes = bytes.map_err(|error| format!("world-changed: {path}: {error}"))?;
-                let nbt = scan::unpack(&bytes).ok();
-                let cells = nbt.and_then(|(_, nbt)| Some(nbt[cells(&nbt)?].to_vec()));
-                Ok::<_, String>(cells.and_then(|cells| Some((*map, look(cells)?))))
+                let seen = scan::unpack(&bytes).ok().and_then(|(_, nbt)| {
+                    let (data, cells) = painted(&nbt)?;
+                    Some((*map, look(*map, data, &nbt[cells])?))
+                });
+                Ok::<_, String>(seen)
             },
         )
         .collect::<Result<_, _>>()?;
@@ -303,12 +348,13 @@ pub(super) fn missing(map: i32) -> String {
     format!("world-changed: There is no map item {map} with a picture.")
 }
 
-/// Where the cells are in the NBT of a map item. The game leaves one with
-/// more or fewer empty.
-fn cells(nbt: &[u8]) -> Option<Range<usize>> {
-    let colors = Tag::root(nbt).ok()?.get(b"data")?.get(b"colors")?;
+/// The data in the NBT of a map item, and where its cells are. The game
+/// leaves one with more or fewer empty.
+fn painted(nbt: &[u8]) -> Option<(Tag<'_>, Range<usize>)> {
+    let data = Tag::root(nbt).ok()?.get(b"data")?;
+    let colors = data.get(b"colors")?;
     let end = colors.range().end;
-    (colors.ty == BYTES && colors.array().len() == CELLS).then(|| end - CELLS..end)
+    (colors.ty == BYTES && colors.array().len() == CELLS).then(|| (data, end - CELLS..end))
 }
 
 /// The file of a map item with the cells of `tile`, in colours a game of
@@ -319,7 +365,7 @@ pub(super) fn repainted(
     version: i32,
 ) -> Result<Option<Vec<u8>>, String> {
     let (header, nbt) = scan::unpack(bytes)?;
-    let cells = cells(&nbt).ok_or_else(|| missing(tile.map))?;
+    let (_, cells) = painted(&nbt).ok_or_else(|| missing(tile.map))?;
     let known = palette::known_to(version);
     let mut new = nbt.to_vec();
     for (cell, new) in new[cells].iter_mut().zip(&tile.colors) {

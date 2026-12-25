@@ -170,6 +170,8 @@ pub(super) fn dimension(path: &str) -> Option<(String, (i64, i64))> {
 /// Java 1.21, whose data packs have `function` where there was `functions`,
 /// and so for every folder. The game doesn't look into the old ones.
 const NEW_FOLDERS: i32 = 3953;
+/// Java 1.21.6, which doesn't load a file that isn't JSON to the letter.
+const STRICT_JSON: i32 = 4435;
 
 /// What a data pack's file is, by its registry.
 fn registry(directory: &str, extension: &str) -> Option<Kind> {
@@ -400,8 +402,12 @@ impl Piece<'_> {
             map: SourceMap::Direct(0),
         };
         visitor.at_key(&resource_key(self.path));
-        let Ok(root) = value::parse_json(document.text, document.at) else {
-            // The game may still read it, being more lenient about JSON.
+        let root = value::parse_json(document.text, document.at).ok();
+        let lenient = || {
+            let old = self.version < STRICT_JSON;
+            old.then(|| value::parse_lenient(document.text, document.at).ok())?
+        };
+        let Some(root) = root.or_else(lenient) else {
             visitor.unread(source);
             return Ok(visitor.finish());
         };

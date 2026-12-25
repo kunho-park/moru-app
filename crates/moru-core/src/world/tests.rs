@@ -5,6 +5,7 @@ mod hostile;
 mod patch;
 mod pictures;
 mod pieces;
+mod places;
 mod resources;
 mod sample;
 mod scenes;

@@ -5,11 +5,13 @@
 //! Nothing here knows what the picture is for, reads a file or asks a model.
 
 mod colour;
+mod draw;
 mod fill;
 mod find;
 mod fonts;
 mod frame;
 mod mask;
+mod near;
 mod set;
 mod settle;
 #[cfg(test)]
@@ -35,6 +37,27 @@ impl Image {
 
     fn at_mut(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
         &mut self.pixels[(y * self.width + x) as usize]
+    }
+
+    /// The part something is to be seen in: left, top, right and bottom, the
+    /// last two not included.
+    fn seen(&self) -> [u32; 4] {
+        let mut seen = [self.width, self.height, 0, 0];
+        for (y, row) in (0..).zip(self.pixels.chunks(self.width.max(1) as usize)) {
+            let solid = |pixel: &[u8; 4]| pixel[3] > 0;
+            if let (Some(first), Some(last)) =
+                (row.iter().position(solid), row.iter().rposition(solid))
+            {
+                let [left, top, right, _] = seen;
+                seen = [
+                    left.min(first as u32),
+                    top.min(y),
+                    right.max(last as u32 + 1),
+                    y + 1,
+                ];
+            }
+        }
+        seen
     }
 }
 

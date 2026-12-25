@@ -19,6 +19,7 @@ tiny-skia = "0.12"
 [dev-dependencies]
 png.workspace = true
 serde_json.workspace = true
+write-fonts = { version = "0.56", features = ["read"] }
 
 [lints]
 workspace = true

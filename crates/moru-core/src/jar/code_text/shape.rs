@@ -67,7 +67,13 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
 /// Whether there is something to translate in a text the code shows.
 pub fn is_translatable(text: &str) -> bool {
     let text = text.trim();
-    !CODE.is_match(text) && has_word(&NO_WORDS.replace_all(text, " "))
+    (!CODE.is_match(text) || explains(text)) && has_word(&NO_WORDS.replace_all(text, " "))
+}
+
+/// A line of help that begins with its command: `/cu log: post links to logs`.
+fn explains(text: &str) -> bool {
+    let said = text.split_once(": ").or_else(|| text.split_once(" - "));
+    text.starts_with('/') && said.is_some_and(|(_, said)| said.trim().contains(' '))
 }
 
 #[cfg(test)]
@@ -121,6 +127,7 @@ mod tests {
             assert!(!is_translatable(code), "{code}");
         }
         for text in [
+            "/cu log: post links to logs",
             "Speed: \u{1}",
             "Speed:",
             "Quit",

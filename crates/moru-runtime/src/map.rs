@@ -20,7 +20,7 @@ use moru_web_client::{
 use serde::Serialize;
 
 use crate::deliver::{Names, PackName, PublishError, listed_cost, still_approved};
-use crate::pictures::{FontShelf, Gallery};
+use crate::pictures::{self, FontShelf, Gallery};
 
 /// A translated copy of a job's map.
 #[derive(Debug, Serialize)]
@@ -438,12 +438,16 @@ impl Drawings {
         files: &[FileOutput],
         fonts: FontShelf<'_>,
     ) -> Result<Self, String> {
+        let mut drawings = Self::default();
+        if let Some(patch) = pictures::shared_patch(job)? {
+            (drawings.tiles, _) = patch.tiles(Path::new(&job.record.modpack))?;
+            drawings.count = pictures::painted(job)?.len();
+        }
         let rows = files.iter().find(|file| file.source_path == PICTURES);
         let Some(rows) = rows.filter(|rows| !rows.fresh.is_empty()) else {
-            return Ok(Self::default());
+            return Ok(drawings);
         };
         let text = |key: &str| rows.fresh.get(key).map(String::as_str);
-        let mut drawings = Self::default();
         for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
             drawings.count += usize::from(!drawn.tiles.is_empty());
             drawings.tiles.extend(drawn.tiles);

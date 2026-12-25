@@ -360,7 +360,7 @@ export const flowSamples = {
     review: { rest: true, cost: paid(0.03, 0.05), problem: null } }),
   '5-done-map': ended({
     job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
-    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, pictures: 8 },
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
     samples: [

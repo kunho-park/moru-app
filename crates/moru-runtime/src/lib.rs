@@ -2,6 +2,8 @@
 
 pub mod assets;
 mod deliver;
+mod fetch;
+pub mod lettering;
 mod map;
 pub mod mods;
 mod mojang;

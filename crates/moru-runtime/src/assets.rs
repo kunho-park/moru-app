@@ -1,16 +1,14 @@
 //! Resolve the exact vanilla language pair before deriving glossary rules.
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use moru_core::glossary::store::is_locale;
 use moru_core::glossary::{LangPair, TermRule, vanilla};
-use tempfile::NamedTempFile;
 
+use super::fetch::{read_bounded, remember};
 use super::mojang::{LANG_LIMIT, LanguageSource, Manifest, Mojang};
 
 const MAX_VERSION_LENGTH: usize = 64;
@@ -306,43 +304,6 @@ fn parse_language(bytes: &[u8]) -> Result<Language, String> {
         return Err("empty language JSON".to_owned());
     }
     Ok(language)
-}
-
-fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds the size limit",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn remember(path: &Path, bytes: &[u8], stop: &dyn Fn() -> bool) {
-    if stop() {
-        return;
-    }
-    let write = || -> io::Result<()> {
-        let dir = path.parent().expect("cache files have a parent directory");
-        fs::create_dir_all(dir)?;
-        let mut temp = NamedTempFile::new_in(dir)?;
-        temp.write_all(bytes)?;
-        if stop() {
-            return Ok(());
-        }
-        temp.persist(path).map_err(|error| error.error)?;
-        Ok(())
-    };
-    if let Err(error) = write() {
-        moru_core::warn!(
-            "could not cache vanilla data at {}: {error}",
-            path.display()
-        );
-    }
 }
 
 fn safe_version(version: &str) -> Result<&str, String> {

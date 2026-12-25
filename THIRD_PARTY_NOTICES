@@ -46,3 +46,417 @@ Used in crates/moru-core: assets/vanilla/1.21.5/{en_us,ja_jp,ko_kr,zh_cn}.json,
 the game's official translations for Minecraft 1.21.5, copied unchanged from
 that repository's mirror of the game assets. The vanilla glossary is derived
 from them. Minecraft and its translations are © Mojang AB / Microsoft.
+
+================================================================================
+Fonts for the lettering in pictures
+--------------------------------------------------------------------------------
+moru does not contain these. crates/moru-runtime/src/lettering fetches each of
+them unchanged from a public address the first time a picture needs it. All are
+under the SIL Open Font License 1.1, which follows them, and Unifont also under
+the GNU General Public License.
+
+Alegreya, by Juan Pablo del Peral and HT Fonts
+  Copyright 2011 The Alegreya Project Authors
+  https://github.com/huertatipografica/Alegreya
+
+Baloo 2, by Ek Type
+  Copyright 2019 The Baloo 2 Project Authors
+  https://github.com/EkType/Baloo2
+
+Baloo Bhaijaan 2, by Ek Type
+  Copyright 2019 The Baloo 2 Project Authors
+  https://github.com/EkType/Baloo2
+
+Boutique Bitmap 7x7, by Cen-cyun Liu and Luke Liu
+  Copyright 2022 fancy type foundry
+  https://github.com/scott0107000/BoutiqueBitmap7x7
+
+Boutique Bitmap 9x9, by Cen-cyun Liu and Luke Liu
+  Copyright 2026 fancy type foundry
+  https://github.com/scott0107000/BoutiqueBitmap9x9
+
+Bungee, by David Jonathan Ross
+  Copyright 2023 The Bungee Project Authors
+  https://github.com/djrrb/Bungee
+
+Cairo, by Mohamed Gaber and Accademia di Belle Arti di Urbino
+  Copyright 2009 The Cairo Project Authors
+  https://github.com/Gue3bara/Cairo
+
+Caveat, by Impallari Type
+  Copyright 2014 The Caveat Project Authors
+  https://github.com/googlefonts/caveat
+
+Caveat Brush, by Impallari Type
+  Copyright 2015 Google Inc.
+  https://github.com/google/fonts/tree/main/ofl/caveatbrush
+
+Comfortaa, by Johan Aakerlund
+  Copyright 2011 The Comfortaa Project Authors, with Reserved Font Name
+  Comfortaa
+  https://github.com/alexeiva/comfortaa
+
+Cubic 11, by ACh, from JF Dot M+H 12 by Coji Morishita
+  Copyright 2022-2025 ACh and the Cubic 11 Project Authors
+  https://github.com/ACh-K/Cubic-11
+
+Dela Gothic One, by artakana
+  Copyright 2020 The Dela Gothic Project Authors
+  https://github.com/syakuzen/DelaGothic
+
+Do Hyeon, by Woowahan Brothers
+  Copyright 2018 The Do Hyeon Project Authors
+  https://github.com/google/fonts/tree/main/ofl/dohyeon
+
+East Sea Dokdo, by YoonDesign
+  Copyright YoonDesign Inc.
+  https://github.com/google/fonts/tree/main/ofl/eastseadokdo
+
+Frank Ruhl Libre, by Yanek Iontef
+  Copyright 2015 The Frank Ruhl Libre Project Authors
+  https://github.com/fontef/frankruhllibre
+
+Fredoka, by Milena Brandão and Hafontia
+  Copyright 2016 The Fredoka Project Authors
+  https://github.com/hafontia/Fredoka-One
+
+Fusion Pixel, by TakWolf
+  Copyright 2022 TakWolf
+  https://github.com/TakWolf/fusion-pixel-font
+
+Galmuri7, by Lee Minseo
+Galmuri9, by Lee Minseo
+Galmuri11, by Lee Minseo
+Galmuri14, by Lee Minseo
+  Copyright 2019-2025 Lee Minseo
+  https://github.com/quiple/galmuri
+
+Grenze Gotisch, by Omnibus-Type
+  Copyright 2020 The Grenze Gotisch Project Authors
+  https://github.com/Omnibus-Type/Grenze-Gotisch
+
+Gveret Levin, by AlefAlefAlef
+  Copyright 2024 The Gveret Levin Project Authors
+  https://github.com/AlefAlefAlef/gveret-levin
+
+Handjet, by Rosetta and David Březina
+  Copyright 2018 The Handjet Project Authors
+  https://github.com/rosettatype/Handjet
+
+Heebo, by Oded Ezer
+  Copyright 2014 The Heebo Project Authors
+  https://github.com/OdedEzer/heebo
+
+Huninn, by justfont
+  Copyright 2025 The Huninn Project Authors
+  https://github.com/justfont/Huninn
+
+Iansui, by But Ko
+  Copyright 2022 The Iansui Project Authors
+  https://github.com/ButTaiwan/iansui
+
+Jua, by Woowahan Brothers
+  Copyright 2018 The Jua Project Authors
+  https://github.com/google/fonts/tree/main/ofl/jua
+
+Kaisei Tokumin, by Font-Kai
+  Copyright 2020 The Kaisei Project Authors
+  https://github.com/Font-Kai/Kaisei
+
+Kanit, by Cadson Demak
+  Copyright 2020 The Kanit Project Authors
+  https://github.com/cadsondemak/kanit
+
+Karantina, by Rony Koch
+  Copyright 2020 The Karantina Project Authors
+  https://github.com/ronykoch/Karantina
+
+Lalezar, by Borna Izadpanah
+  Copyright 2015 The Lalezar Project Authors
+  https://github.com/BornaIz/Lalezar
+
+Lobster, by Impallari Type
+  Copyright 2010 The Lobster Project Authors, with Reserved Font Name
+  Lobster
+  https://github.com/impallari/The-Lobster-Font
+
+Long Cang, by Chen Xiaomin
+  Copyright 2018 The Long Cang Project Authors
+  https://github.com/googlefonts/longcang
+
+LXGW Marker Gothic, by LXGW
+  Copyright 2024 The LXGW Marker Gothic Project Authors
+  https://github.com/lxgw/LxgwMarkerGothic
+
+M PLUS 1, by Coji Morishita
+  Copyright 2021 The M+ FONTS Project Authors
+  https://github.com/coz-m/MPLUS_FONTS
+
+Ma Shan Zheng, by Ma ShanZheng
+  Copyright 2018 The Ma Shan Zheng Project Authors
+  https://github.com/googlefonts/mashanzheng
+
+Mali, by Cadson Demak
+  Copyright 2018 The Mali Project Authors
+  https://github.com/cadsondemak/Mali
+
+Mansalva, by Carolina Short
+  Copyright 2019 The Mansalva Project Authors
+  https://github.com/carolinashort/mansalva
+
+Miseki Bitmap, by Mark Li, from Misaki Gothic by Num Kadoma
+  Copyright 2023-2024 Mark Li
+  https://github.com/ItMarki/MisekiBitmap
+
+Mitr, by Cadson Demak
+  Copyright 2015 The Mitr Project Authors
+  https://github.com/cadsondemak/mitr
+
+Mochiy Pop One, by FONTDASU
+  Copyright 2020 The Mochiypop Project Authors
+  https://github.com/fontdasu/Mochiypop
+
+Monomakh, by Aleksandr Andreev and Nikita Simmons
+  Copyright 2025 The Monomakh Project Authors
+  https://github.com/slavonic/Monomakh
+
+Mynerve, by Carolina Short
+  Copyright 2022 The Mynerve Project Authors
+  https://github.com/carolinashort/MyNerve
+
+Nanum Myeongjo, by Sandoll Communication
+  Copyright 2010 NHN Corporation, with Reserved Font Names Nanum,
+  NanumMyeongjo and others
+  https://github.com/google/fonts/tree/main/ofl/nanummyeongjo
+
+Nanum Pen Script, by Sandoll Communication
+  Copyright 2010 NHN Corporation, with Reserved Font Names Nanum, NanumPen
+  and others
+  https://github.com/google/fonts/tree/main/ofl/nanumpenscript
+
+Noto Naskh Arabic, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/arabic
+
+Noto Sans, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/latin-greek-cyrillic
+
+Noto Sans Armenian, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/armenian
+
+Noto Sans Georgian, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/georgian
+
+Noto Sans Kannada, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/kannada
+
+Noto Sans SC, by Adobe and Google
+Noto Sans TC, by Adobe and Google
+  Copyright 2014-2021 Adobe, with Reserved Font Name Source
+  https://github.com/notofonts/noto-cjk
+
+Noto Sans Tamil, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/tamil
+
+Noto Sans Thai, by Google
+Noto Serif Thai, by Google
+  Copyright 2022 The Noto Project Authors
+  https://github.com/notofonts/thai
+
+Noto Serif SC, by Adobe and Google
+Noto Serif TC, by Adobe and Google
+  Copyright 2017-2024 Adobe
+  https://github.com/notofonts/noto-cjk
+
+Nunito, by Vernon Adams, Cyreal and Jacques Le Bailly
+  Copyright 2014 The Nunito Project Authors
+  https://github.com/googlefonts/nunito
+
+Oswald, by Vernon Adams, Kalapi Gajjar and Cyreal
+  Copyright 2016 The Oswald Project Authors
+  https://github.com/googlefonts/OswaldFont
+
+Patrick Hand, by Patrick Wagesreiter
+  Copyright 2010-2012 Patrick Wagesreiter
+  https://github.com/google/fonts/tree/main/ofl/patrickhand
+
+Pattaya, by Cadson Demak
+  Copyright 2015 Cadson Demak, 2010 Pablo Impallari and 2010-2011 Alexei
+  Vanyashin, with Reserved Font Name Lobster
+  https://github.com/google/fonts/tree/main/ofl/pattaya
+
+Playpen Sans Arabic, by TypeTogether and Azza Alameddine
+Playpen Sans Hebrew, by TypeTogether and Tom Grace
+  Copyright 2023 The Playpen Sans Project Authors
+  https://github.com/TypeTogether/Playpen-Sans
+
+Potta One, by Font Zone 108
+  Copyright 2020 The Potta Project Authors
+  https://github.com/go108go/Potta
+
+Press Start 2P, by CodeMan38
+  Copyright 2012 The Press Start 2P Project Authors, with Reserved Font Name
+  Press Start 2P
+  https://github.com/google/fonts/tree/main/ofl/pressstart2p
+
+Pretendard, by Kil Hyung-jin
+  Copyright 2021 Kil Hyung-jin, with Reserved Font Name Pretendard
+  https://github.com/orioncactus/pretendard
+
+Rakkas, by Zeynep Akay
+  Copyright 2016 Zeynep Akay
+  https://github.com/google/fonts/tree/main/ofl/rakkas
+
+Reem Kufi, by Khaled Hosny and Santiago Orozco
+  Copyright 2015-2022 The Reem Kufi Project Authors, with Reserved Font Name
+  Josefin Sans
+  https://github.com/aliftype/reem-kufi
+
+Roboto Condensed, by Christian Robertson
+  Copyright 2011 The Roboto Project Authors
+  https://github.com/googlefonts/roboto-classic
+
+Rooyin, by Mohammad Darvishi
+  Copyright 2025 The Rooyin-Perfect Project Authors, with Reserved Font Name
+  Rooyin
+  https://github.com/MohamadDarvishi/Rooyin
+
+Rubik Mono One, by Hubert and Fischer
+  Copyright 2015 The Rubik Project Authors
+  https://github.com/google/fonts/tree/main/ofl/rubikmonoone
+
+Russo One, by Jovanny Lemonad
+  Copyright 2011-2012 Jovanny Lemonad, with Reserved Font Name Russo
+  https://github.com/google/fonts/tree/main/ofl/russoone
+
+Secular One, by Michal Sahar
+  Copyright 2016 The Secular One Project Authors
+  https://github.com/googlefonts/secular
+
+Sedgwick Ave Display, by Pedro Vergani and Kevin Burke
+  Copyright 2017 The Sedgwick Ave Project Authors
+  https://github.com/googlefonts/sedgwickave
+
+Source Sans 3, by Paul D. Hunt
+  Copyright 2010-2020 Adobe, with Reserved Font Name Source
+  https://github.com/adobe-fonts/source-sans
+
+Unifont, by Roman Czyborra, Paul Hardy and others
+  Copyright 1998-2026 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew
+  Miller, Johnnie Weaver, David Corbett, Ælla Chiana Moskopp, Rebecca
+  Bettencourt, Ho-Seok Ee and others
+  https://unifoundry.com/unifont/
+
+Unixel, by Mohammad Darvishi
+  Copyright 2023 The Unixel Project Authors
+  https://github.com/MDarvishi5124/Unixel
+
+WDXL Lubrifont SC, by NightFurySL2001
+WDXL Lubrifont TC, by NightFurySL2001
+WDXL Lubrifont JP N, by NightFurySL2001
+  Copyright 2025 The WDXL Lubrifont Project Authors and 2018-2020 The ZCOOL
+  QingKe HuangYou Project Authors
+  https://github.com/NightFurySL2001/WD-XL-font
+
+ZCOOL KuaiLe, by Liu Bingke, Yang Kang and Wu Shaojie
+  Copyright 2018 The ZCOOL KuaiLe Project Authors
+  https://github.com/googlefonts/zcool-kuaile
+
+Zen Kurenaido, by Yoshimichi Ohira
+  Copyright 2021 The Zen Kurenaido Project Authors
+  https://github.com/googlefonts/zen-kurenaido
+
+Zen Maru Gothic, by Yoshimichi Ohira
+  Copyright 2021 The Zen Maru Gothic Project Authors
+  https://github.com/googlefonts/zen-marugothic
+
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.

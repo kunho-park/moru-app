@@ -71,6 +71,18 @@ fn routes_by_where_the_file_lives() {
         ("patchouli_books/book/en_us/entries/a.json", Route::Override),
         ("mods/m.jar!/assets/m/lang/en_us.json", Route::ResourcePack),
         (
+            "mods/kubejs.jar!/assets/kubejs/lang/en_us.json",
+            Route::ResourcePack,
+        ),
+        (
+            "mods/a.jar!/META-INF/jarjar/b.jar!/assets/fzzy_config/lang/en_us.lang",
+            Route::ResourcePack,
+        ),
+        (
+            "config/m.zip!/assets/m/lang/en_us.json",
+            Route::SkipExtracted,
+        ),
+        (
             "resourcepacks/pack/assets/m/lang/en_us.json",
             Route::ResourcePack,
         ),
@@ -889,6 +901,25 @@ fn overrides_only_export_writes_the_lock_without_a_pack() {
             .join("moru.lock")
             .exists()
     );
+}
+
+/// A mod without a language file has one here once its code has a text.
+#[test]
+fn text_in_the_code_of_a_mod_without_a_lang_file_is_in_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = code_text::key("sample", "Quit");
+    let mut translated = file(
+        "mods/sample.jar!/assets/sample/lang/en_us.json",
+        &[(&key, "끝내기")],
+        &[(&key, "끝내기")],
+        "sample",
+    );
+    translated.source = entries(&[(&key, "Quit")]);
+    let result = generate(&config(tmp.path()), &[translated]).unwrap();
+    let lock = result.lock.unwrap();
+    assert_eq!((lock.entry_count(), result.lock_skipped), (1, 0));
+    let written = read_json(&result.resourcepack_files[0]);
+    assert_eq!(written.get(&key).map(String::as_str), Some("끝내기"));
 }
 
 #[test]

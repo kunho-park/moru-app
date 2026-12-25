@@ -7,7 +7,7 @@
   import { laneName } from './laneFiles.svelte';
   import { mapList, sceneName } from './mapCopy';
   import { overflowSummaryFor } from './mapLooks';
-  import { leftByKey, pictureIdOf, pictureLeftReason } from './mapPictures';
+  import { leftByKey, pictureIdOf, pictureLeftReason, pictureOrigin } from './mapPictures';
   import type { ReviewDesk } from './ReviewDesk.svelte';
   import RetranslatePrice from './RetranslatePrice.svelte';
   import ReviewIssues from './ReviewIssues.svelte';
@@ -43,9 +43,9 @@
   let anchor = $state('');
   let inlineErrors = $state<string[]>([]);
 
-  /** A map's rows go by the picture or scene they show in. */
+  /** A map's or modpack's rows go by the picture or scene they show in. */
   function groupOf(row: ReviewRow): string {
-    const picture = pictureIdOf(row.id);
+    const picture = pictureIdOf(row.id, d.places);
     if (picture) return `picture ${picture}`;
     const scene = mapMode ? d.sceneAt(row) : undefined;
     return scene === undefined ? row.id.file : `scene ${scene}`;
@@ -119,8 +119,8 @@
   function neighbours(row: ReviewRow): { prev: ReviewRow | null; next: ReviewRow | null } {
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
-    const pic = pictureIdOf(row.id);
-    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
+    const pic = pictureIdOf(row.id, d.places);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id, d.places) === pic) : list;
     const k = rowKey(row.id);
     const idx = scope.findIndex((item) => rowKey(item.id) === k);
     if (idx < 0) return { prev: null, next: null };
@@ -183,12 +183,15 @@
   {#each groups as [group, items] (group)}
     {@const file = items[0]!.row.id.file}
     {@const picId = group.startsWith('picture ') ? group.slice('picture '.length) : null}
-    {@const picNum = picId ? d.pictureGroups.findIndex(item => item.picture === picId) + 1 : 0}
+    {@const picIndex = picId ? d.pictureGroups.findIndex(item => item.picture === picId) : -1}
+    {@const picOrigin = picId && picIndex >= 0
+      ? pictureOrigin({ file }, picIndex, d.places, wb.locale, n => fmt(t.pictureTitle, { n: wb.number(n) }))
+      : null}
     {@const scene = !picId && group !== file ? d.scenes[d.sceneAt(items[0]!.row)!] : undefined}
     {@const info = scene || picId ? undefined : fileStats.get(file)}
     {@const mapScene = (scene && sceneName(scene, wb.locale)) ?? mapList(file, wb.locale)}
-    {@const title = picId && picNum > 0
-      ? fmt(t.pictureTitle, { n: wb.number(picNum) })
+    {@const title = picOrigin
+      ? (picOrigin.file ? `${picOrigin.title} · ${picOrigin.file}` : picOrigin.title)
       : mapScene ?? d.places.get(file)?.name ?? laneName(file, wb.locale)}
     <div class="file-group">
       <button type="button" class="review-group-head" aria-expanded={!shut(group)}

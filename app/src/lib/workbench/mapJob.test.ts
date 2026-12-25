@@ -124,6 +124,21 @@ test('a finished map is saved as a folder or a ZIP', async () => {
   expect(wb.commands).toContain('export');
 });
 
+test('a finished map can also export only a resource pack when language keys cover rows', async () => {
+  const pack = {
+    directory: '/resourcepacks', path: '/resourcepacks/Old Castle.zip',
+    translated: 340, of: 340, withheld: { rows: [], files: [] }, open_error: null,
+  };
+  const { wb, commands } = workbench({ export_map_pack: () => pack });
+  const mapJob = { ...job, after: { ...job.after!, pack_rows: 340 } };
+  wb.jobs = [mapJob];
+  expect(wb.mapPackCoverage(mapJob)).toEqual({ covered: 340, total: 340, full: true });
+  await wb.saveMapPack(mapJob.id);
+  expect(wb.mapPacks.get(mapJob.id)).toEqual(pack);
+  expect(wb.jobs[0]?.export_directory).toBe('/resourcepacks');
+  expect(commands()).toEqual(['export_map_pack']);
+});
+
 test('the chat saves a map’s copy, and never applies one', async () => {
   const { wb, calls } = workbench();
   wb.jobs = [job];

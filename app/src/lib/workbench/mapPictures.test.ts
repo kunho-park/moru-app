@@ -11,6 +11,7 @@ import {
   pictureErrorText,
   pictureIdOf,
   pictureLeftReason,
+  pictureOrigin,
   pictureRevision,
   pixelDisplaySize,
   translatedPictureIds,
@@ -103,7 +104,7 @@ describe('MapPictureShelf caching and redrawing', () => {
     const client = {
       kind: 'native',
       async call(command: string, args: { id: string; picture: string }) {
-        expect(command).toBe('map_picture');
+        expect(command).toBe('picture');
         expect(args).toEqual({ id: 'job-1', picture: 'pic-a' });
         calls++;
         return samplePic(`v${calls}`);
@@ -167,17 +168,46 @@ describe('MapPictureShelf caching and redrawing', () => {
   });
 });
 
-describe('pixel scaling, left reasons and errors', () => {
-  test('enlarges small pictures by whole integer steps and fits larger ones proportionally', () => {
+describe('pixel scaling, modpack origins, left reasons and errors', () => {
+  test('enlarges small coarse pictures by whole integer steps and scales soft-edge pictures smoothly without upscaling', () => {
     expect(pixelDisplaySize(128, 128, 420, 420)).toEqual({ width: 384, height: 384, zoom: 3 });
     expect(pixelDisplaySize(256, 128, 520, 300)).toEqual({ width: 512, height: 256, zoom: 2 });
     expect(pixelDisplaySize(640, 512, 320, 400)).toEqual({ width: 320, height: 256, zoom: 0.5 });
+    // Soft-edge modpack pictures (coarse: false) never upscale past 1x and shrink smoothly up to 4000px.
+    expect(pixelDisplaySize(256, 128, 600, 400, 4, false)).toEqual({ width: 256, height: 128, zoom: 1 });
+    expect(pixelDisplaySize(4000, 2000, 500, 400, 4, false)).toEqual({ width: 500, height: 250, zoom: 0.125 });
   });
 
-  test('translates known undrawn reasons and error codes in all four languages', () => {
+  test('detects modpack picture rows and labels them by mod or menu instead of only Picture N', () => {
+    const places = new Map([
+      ['config/fancymenu/assets/exit.png', { name: null, kind: 'pictures' as const }],
+      ['mods/create.jar!/assets/create/textures/gui/title.png', { name: 'Create', kind: 'pictures' as const }],
+    ]);
+    const menuRow: ReviewRow = {
+      id: { file: 'config/fancymenu/assets/exit.png', key: 'menu01.0_text', source_digest: 'm0' },
+      source_text: 'EXIT', translated_text: '나가기', status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    };
+    const modRow: ReviewRow = {
+      id: { file: 'mods/create.jar!/assets/create/textures/gui/title.png', key: 'mod01.0_text', source_digest: 'c0' },
+      source_text: 'CREATE', translated_text: '크리에이트', status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    };
+    expect(pictureIdOf(menuRow.id, places)).toBe('menu01');
+    expect(pictureIdOf(modRow.id, places)).toBe('mod01');
+    expect(isPictureRow(menuRow, places)).toBe(true);
+    const groups = groupPictureRows([menuRow, modRow], places);
+    expect(groups.map(g => g.picture)).toEqual(['menu01', 'mod01']);
+    expect(pictureOrigin(groups[0]!, 0, places, 'ko', n => `그림 ${n}`)).toEqual({ title: '메뉴', file: 'exit.png' });
+    expect(pictureOrigin(groups[1]!, 1, places, 'ko', n => `그림 ${n}`)).toEqual({ title: 'Create', file: 'title.png' });
+    expect(pictureOrigin({ file: MAP_PICTURES_FILE }, 0, places, 'ko', n => `그림 ${n}`)).toEqual({ title: '그림 1', file: null });
+  });
+
+  test('translates known undrawn reasons including missing fonts and error codes in all four languages', () => {
     for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
       expect(pictureLeftReason('the letters of this text were not found in its picture', locale).length).toBeGreaterThan(0);
       expect(pictureLeftReason('no font has the letters of this translation', locale).length).toBeGreaterThan(0);
+      const missing = 'the font East Sea Dokdo could not be fetched: no connection (dns error)';
+      expect(pictureLeftReason(missing, locale)).toContain('East Sea Dokdo');
+      expect(pictureLeftReason(missing, locale)).not.toContain('dns');
       expect(pictureErrorText('picture-gone: missing', locale).length).toBeGreaterThan(0);
       expect(pictureErrorText('world-open: lock', locale).length).toBeGreaterThan(0);
     }

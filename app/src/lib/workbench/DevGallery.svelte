@@ -15,7 +15,7 @@
   import Review from './Review.svelte';
   import { ReviewDesk } from './ReviewDesk.svelte';
   import { resolveSampleLook, sampleAllLookKinds, sampleMapSceneRows, sampleMapScenes } from './sampleLooks';
-  import { sampleBannerPicture, samplePlaquePicture } from './samplePictures';
+  import { sampleBannerPicture, sampleMenuPicture, samplePlaquePicture } from './samplePictures';
   import SettingsSurface, { type SettingsTab } from './SettingsSurface.svelte';
   import { WorkbenchState } from './state.svelte';
   import { ThemePreference } from './theme.svelte';
@@ -29,19 +29,26 @@
   const extraIds = [
     '1-from-v20',
     '3-start-map-pictures-off',
+    '3-start-pack-pictures-off',
     '4-working-review',
     '4-working-keep-open',
     '5-done-launcher',
     '5-done-other',
+    '5-done-pack-pictures',
+    '5-done-map-pack-full',
+    '5-done-map-pack-partial',
     'drawer-chat',
     'drawer-chat-confirm',
     'drawer-chat-busy',
     'drawer-history',
     'modal-export',
     'modal-export-map',
+    'modal-export-map-pack-full',
+    'modal-export-map-pack-partial',
     'modal-delete',
     'view-settings',
     'view-review',
+    'view-review-pack-pictures',
     'view-review-map',
     'view-review-focus-sign',
     'view-review-table-sign',
@@ -49,7 +56,6 @@
     'view-review-focus-picture',
     'view-review-map-pictures',
     'view-review-map-pictures-states',
-    'view-review-pictures',
     'view-workbench',
     'view-log',
   ] as const;
@@ -248,8 +254,36 @@
   const liveMapRows = sampleMapRows.map(row => ({ ...row }));
   const liveStateRows = samplePictureStateRows.map(row => ({ ...row }));
   const liveSceneRows = sampleMapSceneRows.map(row => ({ ...row }));
+  const samplePackPictureRows: ReviewRow[] = [
+    {
+      id: { file: 'config/fancymenu/assets/exit.png', key: 'pack-menu.0_text', source_digest: 'pm0' },
+      source_text: 'HOLLOW ERA II',
+      translated_text: '할로우 에라 II',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: 'config/fancymenu/assets/exit.png', key: 'pack-menu.1_text', source_digest: 'pm1' },
+      source_text: 'START ADVENTURE',
+      translated_text: '모험 시작하기',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: 'mods/create.jar!/assets/create/textures/gui/title.png', key: 'pack-create.0_text', source_digest: 'pc0' },
+      source_text: 'LEVEL 1',
+      translated_text: '레벨 1',
+      status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
+    },
+    {
+      id: { file: 'mods/create.jar!/assets/create/textures/gui/title.png', key: 'pack-create.1_text', source_digest: 'pc1' },
+      source_text: 'JUMP ACROSS',
+      translated_text: '건너뛰세요',
+      status: 'warning', errors: ["Much longer than its source: something is added"], revision: 1, reviewed: false, changed: false,
+    },
+  ];
+  const livePackPictureRows = samplePackPictureRows.map(row => ({ ...row }));
 
   const doneBannerPreview: MapPicture = sampleBannerPicture();
+  const doneMenuPreview: MapPicture = sampleMenuPicture();
 
   const sampleTerms: ReviewTerm[] = [
     { source: 'Ember Core', target: '잔불 코어', key_scope: [] },
@@ -270,21 +304,26 @@
     async call(command, args, ..._listener) {
       if (command === 'review_rows') {
         const id = (args as { id?: string }).id;
-        if (id === 'job-map') return liveMapRows.map(r => ({ ...r })) as never;
+        if (id === 'job-map' || id === 'job-map-pack-full' || id === 'job-map-pack-partial') return liveMapRows.map(r => ({ ...r })) as never;
         if (id === 'job-map-states') return liveStateRows.map(r => ({ ...r })) as never;
         if (id === 'job-map-scenes') return liveSceneRows.map(r => ({ ...r })) as never;
+        if (id === 'job-hollow-pics') return [...livePackPictureRows.map(r => ({ ...r })), ...sampleRows.slice(0, 4)] as never;
         return sampleRows as never;
       }
       if (command === 'review_places') {
         const { id, files = [] } = args as { id?: string; files?: string[] };
         return {
-          files: files.map(file => ({ name: null, kind: file.startsWith('level.dat!/') ? 'world' : 'language' })),
+          files: files.map(file => {
+            if (file === 'config/fancymenu/assets/exit.png') return { name: null, kind: 'pictures' };
+            if (file === 'mods/create.jar!/assets/create/textures/gui/title.png') return { name: 'Create', kind: 'pictures' };
+            return { name: null, kind: file.startsWith('level.dat!/') ? 'world' : 'language' };
+          }),
           scenes: id === 'job-map-scenes' ? sampleMapScenes : [],
         } as never;
       }
       if (command === 'review_edit') {
         const { id, edits } = args as { id: string; edits: { id: RowId; text: string }[] };
-        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : id === 'job-map-scenes' ? liveSceneRows : sampleRows;
+        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : id === 'job-map-scenes' ? liveSceneRows : id === 'job-hollow-pics' ? livePackPictureRows : sampleRows;
         return {
           job: id,
           changes: edits.map(({ id: rowId, text }) => {
@@ -296,7 +335,7 @@
       }
       if (command === 'review_commit') {
         const { id, preview } = args as { id: string; preview: ReviewPreview };
-        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : id === 'job-map-scenes' ? liveSceneRows : sampleRows;
+        const pool = id === 'job-map' ? liveMapRows : id === 'job-map-states' ? liveStateRows : id === 'job-map-scenes' ? liveSceneRows : id === 'job-hollow-pics' ? livePackPictureRows : sampleRows;
         for (const change of preview.changes) {
           const row = pool.find(r => r.id.file === change.id.file && r.id.key === change.id.key);
           if (row) {
@@ -315,8 +354,28 @@
         const pool = id === 'job-map-scenes' ? liveSceneRows : liveMapRows;
         return resolveSampleLook(file, key, texts, pool) as never;
       }
-      if (command === 'map_picture') {
+      if (command === 'export_map_pack') {
+        return {
+          directory: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\resourcepacks',
+          path: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\resourcepacks\\Eldoria-ko.zip',
+          translated: 871,
+          of: 871,
+          withheld: { rows: [], files: [] },
+          open_error: null,
+        } as never;
+      }
+      if (command === 'picture') {
         const { picture } = args as { id: string; picture: string };
+        if (picture === 'pack-menu') {
+          const r0 = livePackPictureRows.find(r => r.id.key === 'pack-menu.0_text')?.translated_text ?? '할로우 에라 II';
+          const r1 = livePackPictureRows.find(r => r.id.key === 'pack-menu.1_text')?.translated_text ?? '모험 시작하기';
+          return sampleMenuPicture(r0, r1) as never;
+        }
+        if (picture === 'pack-create') {
+          const r0 = livePackPictureRows.find(r => r.id.key === 'pack-create.0_text')?.translated_text ?? '레벨 1';
+          const r1 = livePackPictureRows.find(r => r.id.key === 'pack-create.1_text')?.translated_text ?? '건너뛰세요';
+          return sampleBannerPicture(r0, r1) as never;
+        }
         if (picture === 'pic-banner') {
           const r0 = liveMapRows.find(r => r.id.key === 'pic-banner.0_text')?.translated_text ?? '레벨 1';
           const r1 = liveMapRows.find(r => r.id.key === 'pic-banner.1_text')?.translated_text ?? '건너뛰세요';
@@ -416,11 +475,23 @@
         directory: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria (한국어)',
         path: 'C:\\Users\\player\\AppData\\Roaming\\.minecraft\\saves\\The Lost Ruins of Eldoria (한국어)',
         zip: false,
-        pictures: 8,
         behind: false,
       },
+      pictures: 8,
     },
     instance: { name: 'The Lost Ruins of Eldoria', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true },
+  };
+  const sampleMapPackFullJob: Job = {
+    ...sampleMapJob,
+    id: 'job-map-pack-full',
+    quality: { rows: 871, read: 871, unread: 0, corrected: {}, redone: 0, names: 24, kept_source: 0 },
+    after: { ...sampleMapJob.after!, pack_rows: 871 },
+  };
+  const sampleMapPackPartialJob: Job = {
+    ...sampleMapJob,
+    id: 'job-map-pack-partial',
+    quality: { rows: 871, read: 871, unread: 0, corrected: {}, redone: 0, names: 24, kept_source: 0 },
+    after: { ...sampleMapJob.after!, pack_rows: 620 },
   };
   wb.mapCopies.set(sampleMapJob.id, {
     directory: sampleMapJob.export_directory!,
@@ -434,17 +505,24 @@
     ],
     open_error: null,
   });
+  wb.mapCopies.set(sampleMapPackFullJob.id, { ...wb.mapCopies.get(sampleMapJob.id)!, translated: 871 });
+  wb.mapCopies.set(sampleMapPackPartialJob.id, { ...wb.mapCopies.get(sampleMapJob.id)!, translated: 871 });
 
   const sampleMapStatesJob: Job = { ...sampleMapJob, id: 'job-map-states' };
   const sampleMapScenesJob: Job = { ...sampleMapJob, id: 'job-map-scenes' };
+  const samplePackPicsJob: Job = { ...sampleJob, id: 'job-hollow-pics' };
 
   const packDesk = new ReviewDesk(mockClient, 'job-hollow');
+  const packPicsDesk = new ReviewDesk(mockClient, 'job-hollow-pics');
   const mapDesk = new ReviewDesk(mockClient, 'job-map');
   const mapStatesDesk = new ReviewDesk(mockClient, 'job-map-states');
   const mapScenesDesk = new ReviewDesk(mockClient, 'job-map-scenes');
   void packDesk.ensureLoaded().then(() => {
     packDesk.filters.clear();
     if (sampleRows[1]) packDesk.edit(sampleRows[1]);
+  });
+  void packPicsDesk.ensureLoaded().then(() => {
+    packPicsDesk.filters.clear();
   });
   void mapDesk.ensureLoaded().then(() => {
     mapDesk.filters.clear();
@@ -489,7 +567,33 @@
       base = flowSamples[id as keyof typeof flowSamples];
     } else if (id === '3-start-map-pictures-off') {
       const m = flowSamples['3-start-map'];
-      base = { ...m, start: m.start ? { ...m.start, scope: { files: [MAP_PICTURES_FILE] } } : null };
+      base = { ...m, start: m.start ? { ...m.start, scope: { kinds: ['pictures'] } } : null };
+    } else if (id === '3-start-pack-pictures-off') {
+      const p = flowSamples['3-start'];
+      base = { ...p, start: p.start ? { ...p.start, scope: { kinds: ['pictures'] } } : null };
+    } else if (id === '5-done-pack-pictures') {
+      const d = flowSamples['5-done'];
+      base = { ...d, done: d.done ? { ...d.done, pictures: 4, picture: doneMenuPreview } : null };
+    } else if (id === '5-done-map-pack-full') {
+      const d = flowSamples['5-done-map'];
+      base = {
+        ...d,
+        done: d.done ? {
+          ...d.done,
+          quality: { lines: 871, reviewed: 871, corrected: 18, terms: 42, left: 0 },
+          packOnly: { covered: 871, total: 871, full: true },
+        } : null,
+      };
+    } else if (id === '5-done-map-pack-partial') {
+      const d = flowSamples['5-done-map'];
+      base = {
+        ...d,
+        done: d.done ? {
+          ...d.done,
+          quality: { lines: 871, reviewed: 871, corrected: 18, terms: 42, left: 0 },
+          packOnly: { covered: 620, total: 871, full: false },
+        } : null,
+      };
     } else if (id === '4-working-keep-open') {
       base = { ...flowSamples['4-working'], runsWithoutWindow: false };
     } else if (id === '4-working-review') {
@@ -514,8 +618,8 @@
       base = { ...d, done: d.done ? { ...d.done, play: null } : null };
     } else if (id === 'view-workbench' || id === 'view-log') {
       base = flowSamples['4-working'];
-    } else if (id.startsWith('view-review') || id === 'view-looks-all' || id === 'modal-export' || id === 'modal-export-map') {
-      base = id === 'modal-export-map' || id.startsWith('view-review-map') || id.startsWith('view-review-focus-') || id === 'view-review-table-sign' || id === 'view-looks-all'
+    } else if (id.startsWith('view-review') || id === 'view-looks-all' || id.startsWith('modal-export')) {
+      base = id.startsWith('modal-export-map') || id.startsWith('view-review-map') || id.startsWith('view-review-focus-') || id === 'view-review-table-sign' || id === 'view-looks-all'
         ? flowSamples['5-done-map']
         : flowSamples['5-done'];
     } else if (id === 'drawer-history') {
@@ -538,7 +642,7 @@
         : line),
     } : base.work;
 
-    const doneBase = base.done && base.done.copy?.pictures
+    const doneBase = base.done && (base.done.pictures ?? 0) > 0 && !base.done.picture
       ? { ...base.done, picture: doneBannerPreview }
       : base.done;
     const done = doneBase && locale === 'en' && doneBase.copy ? {
@@ -593,6 +697,7 @@
       async findFolder() { switchSample('5-done'); },
       async translateFresh() { switchSample('4-working'); },
       async reviewAll() { switchSample('4-working-review'); },
+      async savePack() { shell?.showToast('리소스팩을 저장했어요'); return true; },
     };
   }
 
@@ -654,7 +759,13 @@
   });
 
   let activeDelete = $derived(deleteModal ?? (selectedId === 'modal-delete' ? flow.past[2] ?? flow.past[0] ?? null : null));
-  let activeExport = $derived(exportModal || selectedId === 'modal-export' || selectedId === 'modal-export-map');
+  let activeExport = $derived(exportModal || selectedId.startsWith('modal-export'));
+  let exportModalJob = $derived(
+    selectedId === 'modal-export-map-pack-full' ? sampleMapPackFullJob
+      : selectedId === 'modal-export-map-pack-partial' ? sampleMapPackPartialJob
+      : selectedId === 'modal-export-map' ? sampleMapJob
+      : sampleJob
+  );
 </script>
 
 {#if showChrome}
@@ -714,35 +825,7 @@
         onOpenSetup={() => switchSample('0-ready')}
       />
     {:else if active === 'review'}
-      {#if selectedId === 'view-review-pictures'}
-        <section class="pic-preview-stage stage-enter">
-          <div class="pic-head">
-            <h1 class="hero-title-sm">이미지 글자 검수</h1>
-            <span class="fact-line">assets/hollow/textures/gui/title_banner.png · 512 × 256 px</span>
-          </div>
-          <div class="pic-stage">
-            <div class="plate-list">
-              <div class="kv-row active-file"><strong>title_banner.png</strong><span class="pill pill-sage">2</span></div>
-              <div class="kv-row"><span>quest_chapter_1.png</span><span class="pill">1</span></div>
-              <div class="kv-row"><span>forge_diagram.png</span><span class="pill">3</span></div>
-            </div>
-            <div class="plate plate-pad pic-canvas-box">
-              <div class="mock-texture">
-                <div class="region-box r1"><span>1</span><strong>HOLLOW ERA II</strong></div>
-                <div class="region-box r2"><span>2</span><strong>THE PALE KING</strong></div>
-              </div>
-              <div class="action-bar">
-                <button type="button" class="btn btn-sm btn-primary" onclick={() => shell?.showToast('리소스팩에 저장했어요')}>리소스팩에 저장</button>
-                <button type="button" class="btn btn-sm btn-secondary">박스 미리보기</button>
-              </div>
-            </div>
-            <div class="plate plate-pad region-inputs">
-              <label class="field-label"><span>영역 1 · 원문: HOLLOW ERA II</span><input class="text-input" value="할로우 에라 II" /></label>
-              <label class="field-label"><span>영역 2 · 원문: THE PALE KING</span><input class="text-input" value="창백한 왕" /></label>
-            </div>
-          </div>
-        </section>
-      {:else if selectedId === 'view-looks-all'}
+      {#if selectedId === 'view-looks-all'}
         <section class="looks-wall stage-enter" aria-label="In-game looks">
           <h1 class="hero-title-sm">In-game looks</h1>
           <div class="looks-grid">
@@ -751,6 +834,15 @@
             {/each}
           </div>
         </section>
+      {:else if selectedId === 'view-review-pack-pictures'}
+        {#key selectedId}
+          <Review
+            {wb}
+            job={samplePackPicsJob}
+            deskOverride={packPicsDesk}
+            initialTab="pictures"
+          />
+        {/key}
       {:else if selectedId === 'view-review-map-pictures' || selectedId === 'view-review-map-pictures-states'}
         {#key selectedId}
           <Review
@@ -785,7 +877,6 @@
             job={selectedId === 'view-review-map' ? sampleMapScenesJob : sampleJob}
             deskOverride={selectedId === 'view-review-map' ? mapScenesDesk : packDesk}
             initialTab={selectedId === 'view-review-map' ? 'map' : 'lines'}
-            onOpenPictures={selectedId === 'view-review-map' ? undefined : () => switchSample('view-review-pictures')}
           />
         {/key}
       {/if}
@@ -814,8 +905,8 @@
         onCancel={() => { deleteModal = null; if (selectedId === 'modal-delete') switchSample('1-home'); }} />
     {/if}
     {#if activeExport}
-      <ManualExportModal {wb} job={selectedId === 'modal-export-map' ? sampleMapJob : sampleJob} {locale}
-        onClose={() => { exportModal = false; if (selectedId === 'modal-export' || selectedId === 'modal-export-map') switchSample('5-done'); }} />
+      <ManualExportModal {wb} job={exportModalJob} {locale}
+        onClose={() => { exportModal = false; if (selectedId.startsWith('modal-export')) switchSample('5-done'); }} />
     {/if}
   {/snippet}
 </AppShell>
@@ -839,27 +930,6 @@
     background: var(--surface);
     color: var(--fg);
   }
-  .pic-preview-stage { display: flex; flex-direction: column; gap: 16px; width: 100%; }
-  .pic-head { display: flex; flex-direction: column; gap: 4px; }
-  .pic-stage { display: grid; grid-template-columns: 220px minmax(0, 1.2fr) minmax(260px, 0.95fr); gap: 14px; align-items: start; }
-  .active-file { background: var(--surface-2); }
-  .pic-canvas-box, .region-inputs { display: flex; flex-direction: column; gap: 12px; }
   .looks-wall { display: flex; flex-direction: column; gap: 16px; width: 100%; }
   .looks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 14px; align-items: start; }
-  .mock-texture {
-    position: relative;
-    aspect-ratio: 2 / 1;
-    border-radius: var(--radius-card);
-    background: var(--bg-deep);
-    border: 1px solid var(--line);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 14px;
-    padding: 20px;
-  }
-  .region-box { position: relative; padding: 10px 22px; border: 2px solid var(--sage); border-radius: 6px; background: var(--sage-soft); color: var(--fg); font-family: var(--font-en); letter-spacing: 0.06em; }
-  .region-box span { position: absolute; top: -10px; left: -10px; width: 22px; height: 22px; border-radius: 50%; background: var(--sage); color: var(--on-sage); font-size: var(--fs-xs); font-weight: 700; display: grid; place-items: center; }
-  @media (max-width: 960px) { .pic-stage { grid-template-columns: minmax(0, 1fr); } }
 </style>

@@ -81,8 +81,8 @@
     if (!row) return { prev: null as ReviewRow | null, next: null as ReviewRow | null };
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
-    const pic = pictureIdOf(row.id);
-    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
+    const pic = pictureIdOf(row.id, d.places);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id, d.places) === pic) : list;
     const idx = scope.findIndex((item) => rowKey(item.id) === rowIdKey);
     if (idx < 0) return { prev: null, next: null };
     return { prev: scope[idx - 1] ?? null, next: scope[idx + 1] ?? null };

@@ -23,13 +23,11 @@
     job,
     deskOverride = null,
     initialTab = 'lines',
-    onOpenPictures,
   }: {
     wb: WorkbenchState;
     job: Job;
     deskOverride?: ReviewDesk | null;
     initialTab?: 'lines' | 'table' | 'map' | 'pictures';
-    onOpenPictures?: () => void;
   } = $props();
 
   let d = $derived(deskOverride ?? (wb.reviewDesk?.id === job.id ? wb.reviewDesk : null));
@@ -77,7 +75,7 @@
     }
   });
 
-  let hasMapPictures = $derived(Boolean(d && (d.pictureGroups.length > 0 || (job.is_map && initialTab === 'pictures'))));
+  let hasPictures = $derived(Boolean(d && (d.pictureGroups.length > 0 || initialTab === 'pictures')));
 
   let fileOptions = $derived.by(() => {
     if (!d) return [];
@@ -290,18 +288,13 @@
             <MapIcon size={15} aria-hidden="true" />{f.revTabMap}
           </button>
         {/if}
-        {#if hasMapPictures}
+        {#if hasPictures}
           <button type="button" role="tab" aria-selected={deskTab === 'pictures'} class={['chip-btn', { 'is-active': deskTab === 'pictures' }]}
             onclick={() => { pickedTab = true; deskTab = 'pictures'; }}>
             <ImageIcon size={15} aria-hidden="true" />{f.revTabMapPictures}
             {#if d.loaded && d.pictureGroups.length > 0}
               <span class="chip-num">{wb.number(d.pictureGroups.length)}</span>
             {/if}
-          </button>
-        {/if}
-        {#if onOpenPictures && !job.is_map}
-          <button type="button" class="chip-btn" onclick={onOpenPictures}>
-            <ImageIcon size={15} aria-hidden="true" />{f.revTabPictures}
           </button>
         {/if}
       </div>

@@ -36,8 +36,8 @@ test('descriptions never repeat the command name', () => {
   expect(commandDetail('검수', '검수')).toBeNull();
   expect(commandDetail('번역', '번역 시작')).toBeNull();
   expect(commandDetail('logs', 'Log')).toBeNull();
-  expect(commandDetail('pictures', '이미지 번역 · 베타')).toBe('이미지 번역 · 베타');
-  expect(commandDetail('이미지', '이미지 번역 · 베타')).toBeNull();
+  expect(commandDetail('map', '맵 번역')).toBe('맵 번역');
+  expect(commandDetail('맵', '맵 번역')).toBeNull();
   expect(commandDetail('로그인', '디스코드')).toBe('디스코드');
   expect(commandDetail('확인', '모드팩 확인')).toBe('모드팩 확인');
 });

@@ -130,5 +130,68 @@ export function samplePlaquePicture(
     before,
     after,
     left,
+    coarse: true,
+  };
+}
+
+const menuSpec: SignSpec = {
+  width: 960,
+  height: 360,
+  bg: '#243038',
+  trim: '#141c22',
+  inner: '#3a505e',
+  titleColor: '#f3f0e7',
+  subColor: '#a6c875',
+  accent: '#ded5bd',
+  titleSize: 82,
+  subSize: 40,
+};
+
+/** High-resolution soft-edge modpack menu graphic (`coarse: false`). */
+export function sampleMenuPicture(
+  topAfter = '할로우 에라 II',
+  bottomAfter = '모험 시작하기',
+  left: [string, string][] = [],
+): MapPicture {
+  const drawSmooth = (top: string, bottom: string): string => {
+    if (typeof document === 'undefined') return 'data:image/png;base64,';
+    const canvas = document.createElement('canvas');
+    canvas.width = menuSpec.width;
+    canvas.height = menuSpec.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return 'data:image/png;base64,';
+    ctx.imageSmoothingEnabled = true;
+
+    const grad = ctx.createLinearGradient(0, 0, menuSpec.width, menuSpec.height);
+    grad.addColorStop(0, '#1e2830');
+    grad.addColorStop(1, '#2d3f4a');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, menuSpec.width, menuSpec.height);
+
+    ctx.strokeStyle = '#ded5bd';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(20, 20, menuSpec.width - 40, menuSpec.height - 40);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const cx = menuSpec.width / 2;
+    ctx.font = `700 ${menuSpec.titleSize}px "Pretendard Variable", Pretendard, system-ui, sans-serif`;
+    ctx.fillStyle = menuSpec.titleColor;
+    ctx.fillText(top, cx, menuSpec.height * 0.42, menuSpec.width - 96);
+
+    ctx.font = `600 ${menuSpec.subSize}px "Pretendard Variable", Pretendard, system-ui, sans-serif`;
+    ctx.fillStyle = menuSpec.subColor;
+    ctx.fillText(bottom, cx, menuSpec.height * 0.72, menuSpec.width - 96);
+    return canvas.toDataURL('image/png');
+  };
+
+  return {
+    width: menuSpec.width,
+    height: menuSpec.height,
+    about: 'smooth title menu banner',
+    before: drawSmooth('HOLLOW ERA II', 'START ADVENTURE'),
+    after: topAfter || bottomAfter ? drawSmooth(topAfter || 'HOLLOW ERA II', bottomAfter || 'START ADVENTURE') : null,
+    left,
+    coarse: false,
   };
 }

@@ -545,7 +545,7 @@ export class LiveFlow implements Flow {
       this.wb.scan = scan;
       const look = { scan, shared, rest };
       const lines = scan.pending;
-      const hasPictures = Boolean(pack.map && (scan.pictures ?? 0) > 0);
+      const hasPictures = (scan.pictures ?? 0) > 0;
       if (before) {
         const fresh = rest?.lines ? { lines: rest.lines, cost: this.#cost(rest, before.crew.translate) } : null;
         this.#show({ state: 'nothing', why: 'translated', lines: scan.entries, files: scan.files, job: this.#card(before), fresh, taken: before.taken !== null, problem: null }, look);
@@ -672,7 +672,7 @@ export class LiveFlow implements Flow {
       if (!leavesOut(scope, unit, file)) files.set(file.kind, (files.get(file.kind) ?? 0) + 1);
     }
     const first = this.#cards.find(card => card.status === 'running' || card.status === 'queued') ?? null;
-    const pictures = scan.map ? (scan.pictures ?? 0) : 0;
+    const pictures = scan.pictures ?? 0;
     const picturesIncluded = pictures > 0 && !picturesLeftOut(scope);
     return {
       pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
@@ -885,10 +885,10 @@ export class LiveFlow implements Flow {
       pack.zip && !pack.map ? known(client.call('export_manifest', { id })) : null,
     ]);
     let picture: MapPicture | null = this.#finished.get(id)?.picture ?? null;
-    if (job.is_map && (job.after?.copy?.pictures ?? 0) > 0) {
+    if ((job.after?.pictures ?? 0) > 0) {
       const allRows = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'all' }))) ?? [];
       for (const picId of translatedPictureIds(allRows).slice(0, 3)) {
-        const preview = await known(this.wb.serial(id, () => client.call('map_picture', { id, picture: picId })));
+        const preview = await known(this.wb.serial(id, () => client.call('picture', { id, picture: picId })));
         if (preview?.after) { picture = preview; break; }
       }
     }
@@ -933,7 +933,8 @@ export class LiveFlow implements Flow {
     return {
       job: this.#card(job), place: going(after?.place), takenOut: job.apply && after?.place.state === 'off',
       share: { ...going(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
-      applied: read?.applied ?? null, copy: after?.copy ?? null,
+      applied: read?.applied ?? null, copy: after?.copy ?? null, pictures: after?.pictures ?? 0,
+      packOnly: this.wb.mapPackCoverage(job),
       behind: { place: after?.copy ? after.copy.behind ?? false : read?.behind ?? false, share: publication?.changed ?? false },
       takenFrom: job.taken?.url ?? null, files: read?.files ?? [],
       quality: quality && {
@@ -1011,6 +1012,12 @@ export class LiveFlow implements Flow {
     const job = this.#jobAt;
     let saved: unknown = null;
     if (job) await this.#tell(job, async () => { saved = await this.wb.saveMap(job.id, true); });
+    return saved !== null;
+  }
+  async savePack(): Promise<boolean> {
+    const job = this.#jobAt;
+    let saved: unknown = null;
+    if (job) await this.#tell(job, async () => { saved = await this.wb.saveMapPack(job.id); });
     return saved !== null;
   }
   async retryLeft(): Promise<void> {

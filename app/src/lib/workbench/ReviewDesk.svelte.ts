@@ -28,7 +28,9 @@ export class ReviewDesk {
   }
   rows = $state.raw<ReviewRow[]>([]);
   byKey = $derived(new Map(this.rows.map(r => [rowKey(r.id), r])));
-  pictureGroups = $derived(groupPictureRows(this.rows));
+  /** Which mod a file is of and what its text is for; empty until the app looked it up. */
+  places = $state.raw<ReadonlyMap<string, ReviewPlaces['files'][number]>>(new Map());
+  pictureGroups = $derived(groupPictureRows(this.rows, this.places));
   pictureGroupById = $derived(new Map(this.pictureGroups.map(group => [group.picture, group])));
   batches = $state.raw<ReviewBatch[]>([]);
   receipt = $state.raw<ReviewBatch | null>(null);
@@ -68,8 +70,6 @@ export class ReviewDesk {
       ((r.status === 'failed' || r.status === 'warning') && this.filters.has(r.status))) &&
       (!needle || [r.id.key, r.id.file, r.source_text, r.translated_text].some(t => t?.toLocaleLowerCase().includes(needle))));
   });
-  /** Which mod a file is of and what its text is for; empty until the app looked it up. */
-  places = $state.raw<ReadonlyMap<string, ReviewPlaces['files'][number]>>(new Map());
   /** A map's scenes, and the one each row is in. */
   scenes = $state.raw<readonly MapScene[]>([]);
   sceneOf = $derived(new Map(this.scenes.flatMap((scene, at) => scene.rows.map(row => [`${row.file}\n${row.key}`, at] as const))));

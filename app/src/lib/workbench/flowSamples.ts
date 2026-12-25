@@ -284,7 +284,7 @@ export const flowSamples = {
   '2-nothing': checked({ pack: hollow, state: 'nothing', why: 'empty', lines: 0, files: 412, job: null, fresh: null, taken: false, problem: null }),
   '2-failed': checked({ pack: hollow, state: 'failed', problem: { code: 'folder-gone', detail: 'No such file or directory (os error 2)' } }),
 
-  '3-start': started({}),
+  '3-start': started({ pictures: 312 }),
   '3-start-sub': started({ offers: priced([[4, 6], [9, 14], [18, 27]], [included(0.03, 0.04), included(0.08, 0.1), included(0.22, 0.28)]) }),
   '3-start-local': started({ offers: priced([[30, 45], [60, 90], [120, 180]], [nothing, nothing, nothing]) }),
   '3-start-unpriced': started({ offers: [offer('balanced', null, { ...paid(0, 0), usd: null, capUsd: null, unpriced: 'custom/my-model' })] }),
@@ -360,7 +360,8 @@ export const flowSamples = {
     review: { rest: true, cost: paid(0.03, 0.05), problem: null } }),
   '5-done-map': ended({
     job: { ...finished, pack: ruins, applied: false }, applied: null, play: null,
-    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, pictures: 8 },
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false },
+    pictures: 8,
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
     samples: [

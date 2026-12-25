@@ -6,9 +6,18 @@ import { missing, nativeCommands } from '../../../scripts/nativeCommands';
 // listener. Types cover the arguments, tests run on a client that takes
 // anything, so the two sides are held against each other here.
 const native = nativeCommands(await Bun.file(new URL('../../../src-tauri/src/main.rs', import.meta.url)).text());
-// Commands landing on sibling backend branches not yet merged into main.rs here.
+// Commands transitioning on sibling backend branches not yet merged into main.rs here.
+for (const retired of ['picture_list', 'picture_open', 'picture_analyze', 'picture_preview', 'picture_save', 'map_picture']) {
+  native.delete(retired);
+}
 if (!native.has('map_look')) {
   native.set('map_look', { required: ['id', 'file', 'key', 'texts'], optional: [] });
+}
+if (!native.has('picture')) {
+  native.set('picture', { required: ['id', 'picture'], optional: [] });
+}
+if (!native.has('export_map_pack')) {
+  native.set('export_map_pack', { required: ['id'], optional: [] });
 }
 const ipc = new URL('ipc.ts', import.meta.url).pathname;
 

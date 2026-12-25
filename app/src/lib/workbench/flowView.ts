@@ -169,14 +169,17 @@ export function startActionInfo(start: StartView, locale: Locale, t: FlowCopy): 
     return { headline: t.startTitleNothing, ctaLabel: t.startCtaRestoreAll, ctaKind: 'restore-scope', disabled: false, note: null };
   }
   const updated = start.kept > 0 && !start.map;
-  const picturesOnly = Boolean(start.map && start.lines === 0 && (start.pictures ?? 0) > 0 && !picturesLeftOut(start.scope));
+  const picturesOnly = Boolean(start.lines === 0 && (start.pictures ?? 0) > 0 && !picturesLeftOut(start.scope));
+  const picNum = new Intl.NumberFormat(locale).format(start.pictures ?? 0);
   const headline = start.map
     ? picturesOnly
-      ? fmt(t.startTitleMapPictures, { pictures: new Intl.NumberFormat(locale).format(start.pictures ?? 0) })
+      ? fmt(t.startTitleMapPictures, { pictures: picNum })
       : fmt(t.startTitleMap, { lines: num })
-    : updated
-      ? fmt(t.startTitleUpdated, { lines: num })
-      : fmt(t.startTitleFresh, { lines: num });
+    : picturesOnly
+      ? fmt(t.startTitlePackPictures, { pictures: picNum })
+      : updated
+        ? fmt(t.startTitleUpdated, { lines: num })
+        : fmt(t.startTitleFresh, { lines: num });
   const baseCta = start.map
     ? t.startCtaMap
     : updated
@@ -251,7 +254,7 @@ export function workRecoveryAction(work: WorkView, locale: Locale, t: FlowCopy):
 
 type DoneButton =
   | 'play-game' | 'open-launcher' | 'other-pack' | 'open-map-folder' | 'apply-now' | 'find-folder' | 'send-fixes' | 'retry-left' | 'review'
-  | 'save-zip';
+  | 'save-zip' | 'save-pack';
 export type DonePrimary = {
   kind: DoneButton;
   label: string;
@@ -290,10 +293,17 @@ export function donePrimaryAction(done: DoneView, locale: Locale, t: FlowCopy): 
   if (place.state === 'waiting' && place.hold === 'game') return say(t.doneRunningTitle, 'info', now, other);
   const folder: Button | null = done.copy ? { kind: 'open-map-folder', label: t.ctaOpenMapFolder }
     : done.job.pack.zip ? { kind: 'open-map-folder', label: t.ctaOpenFolder } : null;
+  const packOnlyBtn: Button | null = done.packOnly ? { kind: 'save-pack', label: t.ctaSavePack } : null;
   if (folder) {
     const headline = done.copy ? t.doneMapTitle : t.doneTitle;
     if (send) return say(t.behindTitle, 'warn', send, folder);
+    if (done.copy && done.packOnly?.full && packOnlyBtn) {
+      return say(headline, 'sage', packOnlyBtn, retry ?? folder);
+    }
     return say(headline, 'sage', folder, retry ?? (done.copy ? { kind: 'save-zip', label: t.ctaSaveZip } : other));
+  }
+  if (map && done.packOnly?.full && packOnlyBtn && place.state === 'done') {
+    return say(t.doneMapTitle, 'sage', packOnlyBtn, retry ?? { kind: 'save-zip', label: t.ctaSaveZip });
   }
   if (place.state === 'failed') return say(map ? t.doneFailedCopyTitle : t.doneFailedPlaceTitle, 'warn', now, other);
   if (place.state === 'off') return say(done.takenOut ? t.doneTakenOutTitle : t.doneTitle, done.takenOut ? 'info' : 'sage', now, send ?? other);

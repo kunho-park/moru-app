@@ -1,7 +1,7 @@
 import { fmt } from './flowCopy';
 import type { Locale, LookDraft, PlaceLook, ReviewRow } from './ipc';
 import type { LookState } from './mapLookShelf.svelte';
-import { pictureIdOf } from './mapPictures';
+import { pictureIdOf, pictureOrigin } from './mapPictures';
 import type { PictureState } from './mapPictureShelf.svelte';
 import { reviewCopy } from './reviewCopy';
 import type { ReviewDesk } from './ReviewDesk.svelte';
@@ -27,7 +27,7 @@ export type RowLook =
   };
 
 export function isMapLookCandidate(row: ReviewRow, desk: ReviewDesk, isMap = false): boolean {
-  if (pictureIdOf(row.id) !== null) return false;
+  if (pictureIdOf(row.id, desk.places) !== null) return false;
   if (isMap) return true;
   if (row.id.file.startsWith('level.dat!/')) return true;
   return desk.places.get(row.id.file)?.kind === 'world';
@@ -45,18 +45,26 @@ export function rowLook(
   options: { isMap?: boolean; texts?: readonly LookDraft[] } = {},
 ): RowLook | null {
   if (!row) return null;
-  const picture = pictureIdOf(row.id);
+  const picture = pictureIdOf(row.id, desk.places);
   if (picture) {
     const group = desk.pictureGroupById.get(picture);
     const index = desk.pictureGroups.findIndex(item => item.picture === picture);
     const revision = group?.revision ?? '';
-    const num = new Intl.NumberFormat(locale).format(index >= 0 ? index + 1 : 1);
+    const num = new Intl.NumberFormat(locale);
+    const copy = reviewCopy(locale);
+    const origin = pictureOrigin(
+      { file: group?.file ?? row.id.file },
+      index >= 0 ? index : 0,
+      desk.places,
+      locale,
+      n => fmt(copy.pictureTitle, { n: num.format(n) }),
+    );
     return {
       kind: 'picture',
       picture,
       revision,
       entry: desk.pictures.get(picture) ?? null,
-      label: fmt(reviewCopy(locale).pictureTitle, { n: num }),
+      label: origin.file ? `${origin.title} · ${origin.file}` : origin.title,
       onRetry: () => { void desk.pictures.load(picture, revision); },
     };
   }
@@ -78,18 +86,27 @@ export function rowLook(
 /** Build a picture look directly for one picture group in the Pictures tab. */
 export function pictureGroupLook(
   picture: string,
+  file: string,
   revision: string,
   index: number,
   desk: ReviewDesk,
   locale: Locale,
 ): RowLook {
-  const num = new Intl.NumberFormat(locale).format(index + 1);
+  const num = new Intl.NumberFormat(locale);
+  const copy = reviewCopy(locale);
+  const origin = pictureOrigin(
+    { file },
+    index,
+    desk.places,
+    locale,
+    n => fmt(copy.pictureTitle, { n: num.format(n) }),
+  );
   return {
     kind: 'picture',
     picture,
     revision,
     entry: desk.pictures.get(picture) ?? null,
-    label: fmt(reviewCopy(locale).pictureTitle, { n: num }),
+    label: origin.file ? `${origin.title} · ${origin.file}` : origin.title,
     onRetry: () => { void desk.pictures.load(picture, revision); },
   };
 }

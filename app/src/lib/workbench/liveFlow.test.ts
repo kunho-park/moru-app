@@ -753,30 +753,36 @@ test('a map with wall pictures reports their count on start and shows the pictur
   expect(flow.work?.job.progress).toBeCloseTo(0.04, 2);
 });
 
-test('a finished map with translated pictures keeps their count and loads one translated picture for the done screen', async () => {
+test('a finished map or modpack with translated pictures keeps After.pictures and loads one preview via picture', async () => {
   const picRow = {
     id: { file: 'level.dat!/pictures', key: 'wall2.0_text', source_digest: 'p0' },
     source_text: 'LEVEL 1', translated_text: '레벨 1', status: 'passed', errors: [], revision: 1, reviewed: true, changed: false,
   };
   const drawn = {
     width: 512, height: 128, about: 'level banner',
-    before: 'data:image/png;base64,before', after: 'data:image/png;base64,after', left: [],
+    before: 'data:image/png;base64,before', after: 'data:image/png;base64,after', left: [], coarse: true,
   };
   const mapDone: Job = {
     ...ended,
     is_map: true,
     after: {
       files: step('off'), place: step('done'), share: step('off'),
-      copy: { directory: '/saves/Alpine 한글패치', path: '/saves/Alpine 한글패치', zip: false, pictures: 8, behind: false },
+      copy: { directory: '/saves/Alpine 한글패치', path: '/saves/Alpine 한글패치', zip: false, behind: false },
+      pictures: 8,
+      pack_rows: 664,
     },
   };
   const { flow, orders } = await opened([mapDone], {
     review_rows: ({ filter }) => filter === 'all' ? [picRow] : [],
-    map_picture: () => drawn,
+    picture: () => drawn,
+    export_map_pack: () => ({ directory: '/out', path: '/out/Alpine.zip', translated: 664, of: 664, withheld: { rows: [], files: [] }, open_error: null }),
   });
   flow.openJob(job.id);
   await Bun.sleep(5);
-  expect(flow.done?.copy?.pictures).toBe(8);
+  expect(flow.done?.pictures).toBe(8);
   expect(flow.done?.picture).toEqual(drawn);
-  expect(orders('map_picture')).toEqual([{ id: job.id, picture: 'wall2' }]);
+  expect(flow.done?.packOnly).toEqual({ covered: 664, total: 664, full: true });
+  expect(orders('picture')).toEqual([{ id: job.id, picture: 'wall2' }]);
+  expect(await flow.savePack()).toBe(true);
+  expect(orders('export_map_pack')).toEqual([{ id: job.id }]);
 });

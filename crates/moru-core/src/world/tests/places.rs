@@ -388,17 +388,53 @@ fn a_data_pack_describes_more_than_its_items() {
             "worldgen/biome/cave.json",
             r#"{"effects":{"name":"Not a text"}}"#,
         ),
+        (
+            "enchantment/tide.json",
+            r#"{"description":"Tide's Grip","max_level":3}"#,
+        ),
+        (
+            "instrument/hunt.json",
+            r#"{"description":{"text":"Call of the Hunt"},"range":256}"#,
+        ),
+        (
+            "jukebox_song/dawn.json",
+            r#"{"description":"Dawn over the Keep","comparator_output":3}"#,
+        ),
+        (
+            "trim_material/ash.json",
+            r#"{"asset_name":"ash","description":{"text":"Ash Material","color":"gray"}}"#,
+        ),
+        (
+            "trim_pattern/keep.json",
+            r#"{"asset_id":"p:keep","description":"Keep Trim"}"#,
+        ),
+        // Parts of the keys of lines, which are in language files.
+        (
+            "damage_type/chill.json",
+            r#"{"message_id":"The chill","exhaustion":0}"#,
+        ),
+        (
+            "banner_pattern/keep.json",
+            r#"{"asset_id":"p:keep","translation_key":"The keep"}"#,
+        ),
     ];
     let world = packed((4671, "1.21.11"), &files);
     let found = rows(&scan(&world.root));
+    let mut texts: Vec<(&str, &str)> = listed(&found);
+    texts.sort_unstable();
     assert_eq!(
-        listed(&found),
+        texts,
         [
-            ("signs/p/p#processor_list_inn.front", "The Inn"),
-            ("descriptions/p/p#shout.chat", "%s shouts: %s"),
+            ("descriptions/p/p#ash.description", "Ash Material"),
             ("descriptions/p/p#cave.error_message", "Too loud to sleep"),
-            ("descriptions/p/p#dusk.title", "Dusk"),
+            ("descriptions/p/p#dawn.description", "Dawn over the Keep"),
             ("descriptions/p/p#dusk.author", "The old keeper"),
+            ("descriptions/p/p#dusk.title", "Dusk"),
+            ("descriptions/p/p#hunt.description", "Call of the Hunt"),
+            ("descriptions/p/p#keep.description", "Keep Trim"),
+            ("descriptions/p/p#shout.chat", "%s shouts: %s"),
+            ("descriptions/p/p#tide.description", "Tide's Grip"),
+            ("signs/p/p#processor_list_inn.front", "The Inn"),
         ]
     );
     for (path, contents) in files {
@@ -850,5 +886,30 @@ fn a_picture_among_letters_stays_and_a_space_needs_not() {
             "언제"
         ),
         None
+    );
+}
+
+#[test]
+fn a_banner_and_its_mark_on_a_map_keep_one_name() {
+    let banner = r#"{id:"minecraft:white_banner",x:1,y:70,z:1,CustomName:'{"text":"Watchtower"}'}"#;
+    let world = small(3465, "1.20.1", banner, "say hi\n");
+    let mark = r#"{Color:"white",Name:'{"text":"Watchtower"}',Pos:{X:1,Y:70,Z:1}}"#;
+    let map = format!("{{data:{{scale:0b,banners:[{mark}]}}}}");
+    world.data("data/map_0.dat", &map);
+    let found = scan(&world.root);
+    let named = rows(&found)
+        .into_iter()
+        .filter(|(_, text)| text == "Watchtower");
+    assert_eq!(named.count(), 1);
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    let map = gzipped_text(&std::fs::read(copy.path.join("data/map_0.dat")).unwrap());
+    assert!(
+        map.contains("WATCHTOWER") && !map.contains("Watchtower"),
+        "{map}"
+    );
+    assert!(
+        texts(&copy.path)
+            .iter()
+            .any(|text| text.contains("WATCHTOWER"))
     );
 }

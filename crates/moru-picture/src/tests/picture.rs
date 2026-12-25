@@ -52,7 +52,7 @@ impl Image {
         Self::painted(64, 64, |x, y| {
             let far = (x as f32 - 32.0).hypot((y as f32 - 32.0) * 1.4);
             let [r, g, b] = match () {
-                () if x < 6 || x >= 58 || y < 8 || y >= 56 => FRAME,
+                () if !(6..58).contains(&x) || !(8..56).contains(&y) => FRAME,
                 () if (y == 20 || y == 44) && far > 26.0 => [200, 80, 40],
                 () if y == 20 || y == 44 || far > 30.0 => [235, 170, 75],
                 () if far > 22.0 => [240, 190, 120],

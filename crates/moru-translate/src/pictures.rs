@@ -534,18 +534,19 @@ fn understood(answer: &str, image: &Image) -> Option<(usize, Reading)> {
             about: about.trim().to_owned(),
             pieces: pieces.collect(),
         };
-        moru_picture::settle(image, &mut reading);
-        (told.len().min(MAX_PIECES) - reading.pieces.len(), reading)
+        let right = moru_picture::settle(image, &mut reading);
+        let lost = told.len().min(MAX_PIECES) - reading.pieces.len();
+        (right, (lost, reading))
     };
-    let (lost, reading) = settled(false);
+    let (right, understood) = settled(false);
     // Some models are used to telling the top before the left.
-    if lost * 2 > pieces.len() {
-        let other = settled(true);
-        if other.0 < lost {
+    if right * 2 < pieces.len() {
+        let (more, other) = settled(true);
+        if more > right {
             return Some(other);
         }
     }
-    Some((lost, reading))
+    Some(understood)
 }
 
 /// What a model counts its boxes in: thousandths as it was asked to, or else

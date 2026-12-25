@@ -9,8 +9,9 @@ use crate::near::{Ground, Near};
 use crate::{Image, Piece, Reading};
 
 /// Draw each box round the letters it means, and leave out the pieces whose
-/// letters are nowhere near: there is nothing of them to set anew.
-pub(crate) fn settle(image: &Image, reading: &mut Reading) {
+/// letters are nowhere near: there is nothing of them to set anew. Tells how
+/// many were about right.
+pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
     struct Told {
         bounds: [f32; 4],
         piece: Piece,
@@ -25,6 +26,7 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) {
             grows: true,
         })
         .collect();
+    let mut right = 0;
     for round in 0..6 {
         let frame = |told: &Told| Frame::of(&told.piece, image.width, image.height);
         let frames: Vec<Frame> = told.iter().map(frame).collect();
@@ -46,6 +48,7 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) {
             *grows = false;
             match found {
                 Letters::Here(ends) if is_likely(ends, frame) => {
+                    right += usize::from(round == 0);
                     let out = (ends[2] - frame.width / 2.0).max(-frame.width / 2.0 - ends[0]);
                     *grows = out > line_height(piece, frame) * 0.3;
                     bound(piece, frame, ends, image);
@@ -72,6 +75,7 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) {
             reading.pieces.push(piece);
         }
     }
+    right
 }
 
 /// Whether the letters are about as large as their box says.

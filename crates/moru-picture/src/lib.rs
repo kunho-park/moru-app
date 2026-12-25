@@ -191,9 +191,10 @@ pub fn redraw(
 }
 
 /// Put right where `reading` says its pieces are, by the letters that are
-/// there. A piece without any goes.
-pub fn settle(image: &Image, reading: &mut Reading) {
-    settle::settle(image, reading);
+/// there. A piece without any goes. Tells how many had theirs about where it
+/// said and as large: only a few do when it counts its boxes in another way.
+pub fn settle(image: &Image, reading: &mut Reading) -> usize {
+    settle::settle(image, reading)
 }
 
 /// About how many letters of a full-width script fit into a piece's lines

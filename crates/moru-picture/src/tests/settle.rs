@@ -173,7 +173,9 @@ fn a_piece_that_is_not_there_goes() {
         // Read where nothing is, in a colour nothing has, and twice.
         for more in [&elsewhere, &other, &one] {
             let mut read = reading(&image, &[&one, more]);
-            settle(&image, &mut read);
+            let twice = read.pieces[1] == read.pieces[0];
+            let right = settle(&image, &mut read);
+            assert_eq!(right, 1 + usize::from(twice), "{} on {ground}", more.text);
             assert_eq!(read.pieces, truth.pieces, "{} on {ground}", more.text);
         }
     }

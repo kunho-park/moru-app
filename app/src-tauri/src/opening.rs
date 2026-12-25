@@ -206,6 +206,20 @@ impl Workbench {
         self.drag(DropEvent::Dropped { token });
     }
 
+    /// The one thing that was dropped last, when `token` is still for it.
+    pub(crate) fn last_dropped(&self, token: Uuid) -> Option<PathBuf> {
+        let dropped = lock(&self.0.drops.dropped);
+        let (_, paths) = dropped.as_ref().filter(|(last, _)| *last == token)?;
+        match paths.as_slice() {
+            [path] => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn forget_dropped(&self, token: Uuid) {
+        lock(&self.0.drops.dropped).take_if(|(last, _)| *last == token);
+    }
+
     pub async fn open_dropped(&self, token: Uuid) -> Result<String, String> {
         let this = self.clone();
         blocking(move || {

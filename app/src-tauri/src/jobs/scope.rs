@@ -59,6 +59,8 @@ pub struct ScopePreview {
     previous: Option<PreviousPreview>,
     /// What translating the rest comes to with each preset.
     offers: Vec<super::quotes::Offer>,
+    /// The ways to translate a map, without what else `scope` leaves out.
+    ways: Vec<WayWork>,
 }
 
 /// A job's pack by mod and kind, with what the job leaves out of it.
@@ -69,7 +71,7 @@ pub struct JobScope {
     left_out: LeftView,
     /// Lines a resumed run would send with this choice.
     pending: usize,
-    /// The ways to translate a map, over all of it.
+    /// The ways to translate a map, without what else `scope` leaves out.
     ways: Vec<WayWork>,
 }
 
@@ -127,16 +129,26 @@ impl Scan {
         self.files.iter().filter(whole).chain(&self.left)
     }
 
-    /// The ways to translate a map, and what each comes to, whatever the job
-    /// leaves out; none for a modpack.
-    pub(super) fn ways(&self) -> Vec<WayWork> {
+    /// The ways to translate a map, and what each comes to without what else
+    /// `scope` leaves out; none for a modpack.
+    pub(super) fn ways(&self, scope: Option<&Scope>) -> Vec<WayWork> {
         if self.map.is_none() {
             return Vec::new();
         }
+        let others = JobOptions {
+            scope: scope.map(|scope| Scope {
+                way: MapWay::Copy,
+                ..scope.clone()
+            }),
+            ..JobOptions::default()
+        };
+        let files = self.everything();
+        let files = files.filter(|file| !others.leaves_out(&file.path));
         let pictures = self.pictures.iter().chain(&self.left_pictures);
         let pictures = pictures.map(|drawn| drawn.file.as_str());
+        let pictures = pictures.filter(|file| !others.leaves_out(file));
         let chosen = self.chosen_pack().is_some();
-        scope::ways(self.everything(), pictures, &self.target, chosen).into()
+        scope::ways(files, pictures, &self.target, chosen).into()
     }
 
     /// The resource pack a person chose for the map.
@@ -181,7 +193,7 @@ impl Workbench {
             .into_iter()
             .max_by_key(|(job, _)| job.record.created_ms)
             .and_then(|(job, _)| job.record.options.scope);
-        let ways: Option<[WayWork; 2]> = scan.ways().try_into().ok();
+        let ways: Option<[WayWork; 2]> = scan.ways(None).try_into().ok();
         if let Some(ways) = ways {
             let blocked = ways[0].blocked.is_some();
             let mut scope = latest.unwrap_or_else(|| Scope {
@@ -279,6 +291,7 @@ impl Workbench {
                 })
             }),
             offers: self.offers(scan, &scanned.pair, previous),
+            ways: scan.ways(Some(&scanned.scope)),
         }
     }
 
@@ -328,9 +341,9 @@ impl Workbench {
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
             Ok(JobScope {
                 pending: lines_left(&job, &scan)?,
+                ways: scan.ways(job.record.options.scope.as_ref()),
                 scope: job.record.options.scope.unwrap_or_default(),
                 left_out: (&scan.left_out).into(),
-                ways: scan.ways(),
                 units: scan.units,
             })
         })

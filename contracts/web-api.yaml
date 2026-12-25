@@ -1282,6 +1282,13 @@ components:
           type: integer
           minimum: 1
           description: v11, required with a map_patch - translated rows in it, the words in pictures among them
+        pictures:
+          type: integer
+          minimum: 1
+          description: >-
+            since app 2.2, only when there are any - pictures with translated
+            words, as the app shows them; the patch has them by map item,
+            several to a picture
         model:
           type: string
           maxLength: 100

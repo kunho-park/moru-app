@@ -311,7 +311,7 @@ impl Workbench {
                 left_out: (&scan.left_out).into(),
                 scope: scanned.scope.clone(),
                 map: scan.map.clone(),
-                ways: scan.ways(),
+                ways: scan.ways(Some(&scanned.scope)),
                 pictures: scan.pictures.len(),
             };
             *lock(&this.0.scanned) = Some(scanned);
@@ -719,7 +719,7 @@ pub(crate) fn pair(source: String, target: String) -> Result<LangPair, String> {
 /// Refuses a job of `scan` without anything to translate.
 fn require_files(scan: &Scan, scope: Option<&Scope>) -> Result<(), String> {
     let pack = scope.is_some_and(|scope| scope.way == MapWay::Pack);
-    if pack && scan.ways().iter().any(|way| way.blocked.is_some()) {
+    if pack && scan.ways(scope).iter().any(|way| way.blocked.is_some()) {
         return Err(moru_translate::scope::NOTHING_IN_A_PACK.into());
     }
     if !scan.files.iter().any(|file| !file.source.is_empty()) && scan.pictures.is_empty() {

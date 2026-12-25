@@ -533,8 +533,26 @@ fn a_chosen_pack_is_read_and_written_instead_of_the_maps_own() {
             }
             std::fs::create_dir(folder.join(".git")).unwrap();
             std::fs::write(folder.join(".git/config"), "[core]").unwrap();
+            // Whoever packed it may have packed the folder around it.
+            let around = world.out.join("Download");
+            let nested = members(std::fs::read(&zip).unwrap());
+            let nested: Vec<(String, Vec<u8>)> = nested
+                .into_iter()
+                .map(|(name, bytes)| (format!("Castle Pack v2/{name}"), bytes))
+                .collect();
+            let of_folder: Vec<(&str, &[u8])> = nested
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            let download = world.out.join("Download.zip");
+            std::fs::write(&download, zipped(&of_folder)).unwrap();
+            for (name, bytes) in &nested {
+                let file = around.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, bytes).unwrap();
+            }
 
-            for pack in [&zip, &folder] {
+            for pack in [&zip, &folder, &download, &around] {
                 let found = scan_with(&world, pack).unwrap();
                 let line = format!("{place}!/assets/castle/lang/en_us.json#castle.gate");
                 assert_eq!(

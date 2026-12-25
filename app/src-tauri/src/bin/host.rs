@@ -243,6 +243,9 @@ enum Command {
     ChooseMapPack {
         zip: bool,
     },
+    ChooseDroppedMapPack {
+        token: Uuid,
+    },
     ClearMapPack {},
     OpenDropped {
         token: Uuid,
@@ -674,6 +677,9 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
         ChooseMapPack { zip } => reply.finish(backend.choose_map_pack(zip).await),
+        ChooseDroppedMapPack { token } => {
+            reply.finish(backend.choose_dropped_map_pack(token).await)
+        }
         ClearMapPack {} => reply.finish(backend.clear_map_pack().await),
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use moru_core::output::{FileOutput, RefusedRow};
@@ -273,6 +274,7 @@ pub async fn publish_map(
             target_lang: record.target.clone(),
             fingerprint: patch.fingerprint,
             rows: patch.rows,
+            pictures: NonZeroUsize::new(patch.pictures),
             model: PublicModel::new(&record.model).ok(),
             cost_usd: listed_cost(&job)?,
         };

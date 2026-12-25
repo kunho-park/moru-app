@@ -196,6 +196,7 @@ commands! {
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
     choose_map(zip:bool) -> Option<String>;
     choose_map_pack(zip:bool) -> Option<moru_core::world::MapPack>;
+    choose_dropped_map_pack(token: Uuid) -> Option<moru_core::world::MapPack>;
     clear_map_pack() -> ();
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
@@ -648,6 +649,7 @@ fn main() -> std::process::ExitCode {
             picture_save,
             choose_map,
             choose_map_pack,
+            choose_dropped_map_pack,
             clear_map_pack,
             open_dropped,
             export_map,

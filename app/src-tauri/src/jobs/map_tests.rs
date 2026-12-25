@@ -175,7 +175,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         assert_eq!(after["place"]["state"], "done");
         assert_eq!(
             after["copy"],
-            json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false,
+            json!({"way": "copy", "directory": path_text(&beside), "path": path_text(&beside), "zip": false,
                 "pictures": 0, "behind": false})
         );
         assert_eq!(
@@ -556,8 +556,33 @@ async fn a_map_goes_the_way_a_person_chose_and_the_other_one_later() {
         fs::rename(&pack, root.join("elsewhere")).unwrap();
         let gone = wb.export_map_pack(id.clone()).await.err().unwrap();
         assert!(gone.starts_with("map-pack-gone: "), "{gone}");
-        let gone = wb.choose_map_pack(false).await.err().unwrap();
-        assert!(!gone.is_empty());
+        assert!(wb.choose_map_pack(false).await.is_err());
+        fs::rename(root.join("elsewhere"), &pack).unwrap();
+
+        // Let go over the window: the pack is for the open map, a map is not.
+        let last = Arc::new(Mutex::new(None));
+        let heard = last.clone();
+        wb.watch_drops(move |event| {
+            if let crate::DropEvent::Dropped { token } = event {
+                *lock(&heard) = Some(token);
+            }
+        });
+        for (dropped, taken) in [(&pack, true), (&map, false)] {
+            wb.dropped(vec![dropped.clone()]);
+            let token = lock(&last).take().unwrap();
+            let pack = wb.choose_dropped_map_pack(token).await.unwrap();
+            assert_eq!(pack.is_some(), taken);
+            assert_eq!(wb.last_dropped(token).is_none(), taken);
+        }
+        // A job whose pack moved asks for that, not for the map.
+        let mut job = wb.open_job(&id).unwrap();
+        job.record.options.map_pack = Some(path_text(&root.join("elsewhere")));
+        job.save().unwrap();
+        let found = wb.relocate_job(id.clone()).await.unwrap();
+        assert!(found.is_some());
+        let job = wb.open_job(&id).unwrap().record;
+        assert_eq!(job.options.map_pack.as_deref(), pack.to_str());
+        assert_eq!(job.modpack, path_text(&map));
     };
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", answer) => unreachable!(),

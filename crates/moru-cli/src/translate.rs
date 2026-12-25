@@ -13,7 +13,7 @@ use moru_core::world;
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::{
-    JobDir, JobOptions, JobRecord, JobState, PackFacts, Quality, ReviewDepth, Stop,
+    JobDir, JobOptions, JobRecord, JobState, PackFacts, Pictures, Quality, ReviewDepth, Stop,
 };
 use serde_json::json;
 
@@ -221,6 +221,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         data: &data,
         files: &files,
         scenes: &scan.scenes,
+        pictures: Pictures::default(),
         pack: Some(&PackFacts::of(&scan)),
         again: false,
     };

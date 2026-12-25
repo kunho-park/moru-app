@@ -10,7 +10,7 @@ use clap::{Args, Subcommand};
 use moru_core::scanner::Scanner;
 use moru_translate::job::JobDir;
 use moru_translate::review::{ManualEdit, Review, ReviewFilter, ReviewPreview, RowId};
-use moru_translate::{Quality, ReviewDepth, Stop, finished_files};
+use moru_translate::{Pictures, Quality, ReviewDepth, Stop, finished_files};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
@@ -127,6 +127,7 @@ fn read_over(
         data,
         files: &files,
         scenes: &scenes,
+        pictures: Pictures::default(),
         pack: None,
         again: true,
     };

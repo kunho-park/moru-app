@@ -20,6 +20,7 @@ use crate::finish::plan::{self, Line, Reading};
 use crate::graph::is_name_entry;
 use crate::job::{JobDir, JobError, JobOptions, source_digest};
 use crate::lane::{LaneFile, Stage};
+use crate::pictures::{PICTURES_ON_SHEET, SHEET_FROM};
 use crate::previous::Previous;
 use crate::review::Review;
 use crate::terms::curate::{self, MAX_MARKED, ROWS_PER_TABLE};
@@ -105,6 +106,8 @@ pub struct Estimate {
 /// How much of a pack is left to do, counted without a model.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Work {
+    /// Pictures nobody looked at for words yet ([`crate::pictures::unread`]).
+    pub pictures: usize,
     /// Rows a translator gets, and their text in tokens.
     pub rows: usize,
     tokens: f64,
@@ -305,6 +308,23 @@ impl Work {
 }
 
 impl Work {
+    /// With the rows its pictures may be expected to have.
+    fn with_drawn(&self) -> Work {
+        let rows = (looked_at(self.pictures) * DRAWN_ROWS) as usize;
+        let tokens = rows as f64 * DRAWN_TOKENS;
+        let calls = rows.div_ceil(crate::context::MAX_ROWS);
+        let mut work = self.clone();
+        work.rows += rows;
+        work.tokens += tokens;
+        work.batches += calls;
+        work.scenes.rows += rows;
+        work.scenes.calls += calls;
+        work.scenes.tokens += tokens;
+        work
+    }
+}
+
+impl Work {
     /// Count the translators' calls: whole scenes in reading order as long as
     /// they fit, each text once, and the names other rows mention before the
     /// rest.
@@ -355,6 +375,24 @@ impl Work {
 
 /// Names that other rows mention, which go out in calls of their own.
 const MENTIONED: f64 = 0.4;
+/// Of many pictures, the ones that turn out to have words.
+const WITH_WORDS: f64 = 0.3;
+/// Rows in a picture with words, and the tokens of one.
+const DRAWN_ROWS: f64 = 4.0;
+const DRAWN_TOKENS: f64 = 9.0;
+/// A picture as the models count it with the instructions, and what comes
+/// back about it.
+const PICTURE_PROMPT: f64 = 2_300.0;
+const PICTURE_ANSWER: f64 = 500.0;
+
+/// Pictures that are looked at one by one.
+fn looked_at(pictures: usize) -> f64 {
+    match pictures > SHEET_FROM {
+        true => (pictures as f64 * WITH_WORDS).ceil(),
+        false => pictures as f64,
+    }
+}
+
 // Counted on whole runs of a quest pack and a map with today's models.
 /// What a call of each part carries beside its rows, in tokens: its
 /// instructions with the brief.
@@ -428,6 +466,21 @@ pub fn estimate(
             parts.push((stage, role, calls, input, output));
         }
     };
+    if work.pictures > 0 {
+        let sheets = match work.pictures > SHEET_FROM {
+            true => work.pictures.div_ceil(PICTURES_ON_SHEET) as f64,
+            false => 0.0,
+        };
+        let looked = looked_at(work.pictures);
+        add(
+            Stage::Pictures,
+            Role::Terms,
+            sheets + looked,
+            (sheets + looked) * PICTURE_PROMPT,
+            looked * PICTURE_ANSWER + sheets * ROW,
+        );
+    }
+    let work = &work.with_drawn();
     let reviews = !options.review.is_off();
     if work.brief && (work.rows > 0 || reviews) {
         let sample = (work.tokens.max(work.scenes.tokens) * DENSE).min(BRIEF_SAMPLE);

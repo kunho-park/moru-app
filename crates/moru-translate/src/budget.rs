@@ -312,7 +312,8 @@ impl Budget {
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Translate,
-    /// The brief, the vocabulary and the questions about it.
+    /// What is drawn into pictures, the brief, the vocabulary and the
+    /// questions about it.
     Terms,
     /// Reading the translation over, and redoing what was refused.
     Review,
@@ -462,6 +463,10 @@ impl<'a> RunModel<'a> {
 impl<M: TranslationModel> TranslationModel for Metered<M> {
     fn id(&self) -> String {
         self.member.id()
+    }
+
+    fn sees(&self) -> bool {
+        self.member.sees()
     }
 
     fn complete<'b>(&'b self, request: &'b Request) -> BoxFuture<'b, AssistantMessage> {

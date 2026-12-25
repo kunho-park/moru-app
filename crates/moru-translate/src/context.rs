@@ -25,7 +25,7 @@ use crate::graph::is_name_entry;
 use crate::lane::LaneFile;
 
 /// Rows that go into one scene, unless one quest or book entry has more.
-const MAX_ROWS: usize = 30;
+pub(crate) const MAX_ROWS: usize = 30;
 const MAX_NOTE_CHARS: usize = 40;
 /// Things that two parts of a file have to share to be read side by side.
 const MIN_SHARED: usize = 3;

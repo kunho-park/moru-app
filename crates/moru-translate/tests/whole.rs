@@ -13,17 +13,20 @@ use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair};
 use moru_core::tm::Tm;
 use moru_core::world;
+use moru_picture::Image;
 use moru_translate::budget::Work;
 use moru_translate::job::{ModelUsage, now_ms};
 use moru_translate::lane::WorkerStage;
+use moru_translate::pictures::{Drawn, MAP_ROWS};
 use moru_translate::prompt::{Asked, Messages, answer, asked};
 use moru_translate::review::{
     FindingCategory, ManualEdit, Review, ReviewFilter, ReviewRow, ReviewedBy,
 };
 use moru_translate::{
     Brief, Budget, Crew, EntryStatus, JobControl, JobDir, JobGlossary, JobOptions, JobRecord,
-    JobState, LaneEvent, LaneFile, LaneOutcome, PauseReason, Quality, Reply, ReviewDepth, Role,
-    ScriptedModel, Stage, Stop, TermMessage, TransportPolicy, UsageTotals, WholeRun, run_whole_job,
+    JobState, LaneEvent, LaneFile, LaneOutcome, PauseReason, Pictures, Quality, Reply, ReviewDepth,
+    Role, ScriptedModel, Stage, Stop, TermMessage, TransportPolicy, UsageTotals, WholeRun,
+    run_whole_job,
 };
 use serde_json::{Value, json};
 
@@ -59,6 +62,8 @@ struct Script {
     again: Answers<(&'static str, &'static str), &'static str>,
     /// What all of them have to know, as the lead model writes it.
     brief: &'static str,
+    /// What the lead model reads in a picture.
+    drawn: &'static str,
     /// How long a call takes.
     takes: Duration,
 }
@@ -171,6 +176,7 @@ struct Cast {
     terms: ScriptedModel,
     reviewer: ScriptedModel,
     merger: ScriptedModel,
+    pictures: Vec<Drawn>,
     asked: Arc<Mutex<Vec<String>>>,
     stage: Arc<Mutex<WorkerStage>>,
 }
@@ -209,9 +215,11 @@ impl Cast {
                 "test/terms",
                 Box::new(move |script, messages| match *asks.lock().unwrap() {
                     WorkerStage::Brief => Reply::text(script.brief),
+                    WorkerStage::Pictures => Reply::text(script.drawn),
                     _ => script.curate(messages),
                 }),
-            ),
+            )
+            .seeing(),
             reviewer: model(
                 "test/reviewer",
                 Box::new(move |script, messages| match *now.lock().unwrap() {
@@ -220,6 +228,7 @@ impl Cast {
                 }),
             ),
             merger: model("test/merger", Box::new(Script::merge)),
+            pictures: Vec::new(),
             asked,
             stage,
         }
@@ -258,6 +267,10 @@ impl Cast {
             WholeRun {
                 files,
                 scenes: &[],
+                pictures: Pictures {
+                    drawn: &self.pictures,
+                    store: None,
+                },
                 pack: None,
                 again: false,
                 glossary,
@@ -1645,4 +1658,85 @@ async fn a_text_in_two_lines_is_read_and_corrected_as_one() {
     let (_, quality, lines) = run(&script).await;
     assert_eq!(quality.corrected[&FindingCategory::Style], 1);
     assert_eq!(lines.map(|line| line.corrected.is_some()), [false, true]);
+}
+
+/// A picture's words are rows like any other: read first, translated by what
+/// is said beside them, read over, and never asked about again.
+#[tokio::test]
+async fn what_is_drawn_into_a_picture_is_translated_with_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = new_job(dir.path(), options());
+    let mut script = script();
+    script.drawn = r##"{"about": "a poster", "pieces": [
+        {"text": "THE SUNKEN FORGE", "box": [100, 200, 900, 400], "role": "title", "color": "#000000"},
+        {"text": "Open all night", "box": [100, 600, 900, 800], "role": "words", "color": "#000000"}]}"##;
+    script.translated.insert("Open all night", "밤새 열어요");
+    script.corrected.insert(
+        ("Open all night", "밤새 열어요"),
+        fix("style", "밤새 영업", "포스터 문구예요"),
+    );
+    // Two bars of black where the words are.
+    let pixels = (0..100 * 100).map(|at| match at / 100 {
+        20..40 | 60..80 if (10..90).contains(&(at % 100)) && at % 100 % 20 < 16 => [0, 0, 0, 255],
+        _ => [255; 4],
+    });
+    let image = Image {
+        width: 100,
+        height: 100,
+        pixels: pixels.collect(),
+    };
+    let mut cast = Cast::new(&script);
+    cast.pictures.push(Drawn {
+        id: "poster".into(),
+        file: MAP_ROWS.into(),
+        key: "poster".into(),
+        width: 100,
+        height: 100,
+        image: Arc::new(move || image.clone()),
+        coarse: true,
+        place: "on the walls of the map \"Ember\"".into(),
+        shown: Vec::new(),
+    });
+    let stages = Mutex::new(Vec::new());
+    let outcome = cast
+        .run(&mut job, &pack(), &JobControl::new(), &|event| {
+            if let LaneEvent::Stage { stage, .. } = event {
+                stages.lock().unwrap().push(*stage);
+            }
+        })
+        .await;
+    assert_eq!(outcome.stop, Stop::Completed);
+    assert_eq!(stages.lock().unwrap()[0], Stage::Pictures);
+    let mut expected = settled();
+    expected.insert("poster.1_text".into(), Some("밤새 영업".into()));
+    assert_eq!(shown_rows(&job), expected);
+    let told = cast.asked();
+    let told = told.iter().find(|asked| asked.contains("Open all night"));
+    let told = told.expect("a translator got it");
+    assert!(
+        told.contains("Lettering in one picture (a poster) on the walls"),
+        "{told}"
+    );
+    assert!(told.contains("[room for "), "{told}");
+
+    // The next run finds all of it done.
+    let asked = cast.asked().len();
+    cast.finish(&mut job, &pack()).await;
+    assert_eq!(cast.asked().len(), asked);
+
+    // A job from before pictures were read gets their words, and only those.
+    let mut earlier = new_job(&dir.path().join("earlier"), options());
+    let blind = Cast::new(&script);
+    blind.finish(&mut earlier, &pack()).await;
+    let asked = cast.asked().len();
+    cast.finish(&mut earlier, &pack()).await;
+    assert_eq!(shown_rows(&earlier), expected);
+    let new = &cast.asked()[asked..];
+    assert!(
+        new.iter()
+            .filter(|asked| asked.contains("The forge remembers"))
+            .count()
+            <= 1,
+        "{new:#?}"
+    );
 }

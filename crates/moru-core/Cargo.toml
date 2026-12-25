@@ -31,7 +31,7 @@ flate2.workspace = true
 indexmap.workspace = true
 json5 = "1.3"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
-png = { version = "0.18.1", optional = true }
+png = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 regex.workspace = true
 regex-syntax = { version = "0.8", default-features = false, features = ["unicode-perl"] }

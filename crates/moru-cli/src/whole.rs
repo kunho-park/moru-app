@@ -14,7 +14,7 @@ use moru_translate::budget::{self, Estimate, Price, Work};
 use moru_translate::model::BoxFuture;
 use moru_translate::{
     Crew, JobControl, JobDir, JobRecord, LaneEvent, LaneFile, LaneOutcome, MockScript, PackFacts,
-    ReviewDepth, Role, ScriptedModel, Stage, TranslationModel, TransportPolicy, WholeRun,
+    Pictures, ReviewDepth, Role, ScriptedModel, Stage, TranslationModel, TransportPolicy, WholeRun,
     run_whole_job,
 };
 
@@ -158,6 +158,7 @@ pub struct Inputs<'a> {
     pub files: &'a [LaneFile],
     /// A map's own; none for a pack.
     pub scenes: &'a [Scene],
+    pub pictures: Pictures<'a>,
     pub pack: Option<&'a PackFacts>,
     /// Read what was reviewed before once more.
     pub again: bool,
@@ -166,8 +167,10 @@ pub struct Inputs<'a> {
 /// What the run is expected to take, for the person who waits for it and
 /// pays.
 pub fn expect(job: &JobDir, inputs: &Inputs<'_>) -> Result<Estimate, String> {
-    let work =
+    let mut work =
         Work::left(job, inputs.files, inputs.scenes, inputs.again).map_err(|e| e.to_string())?;
+    let Pictures { drawn, store } = inputs.pictures;
+    work.pictures = moru_translate::pictures::unread(Some(job), drawn, store);
     let options = &job.record.options;
     let of = |own: &Option<String>| own.clone().unwrap_or_else(|| job.record.model.clone());
     Ok(budget::estimate(&work, options, |role| {
@@ -230,6 +233,7 @@ pub fn run(job: &mut JobDir, inputs: &Inputs<'_>, args: &RunArgs) -> Result<Lane
     let whole = WholeRun {
         files: inputs.files,
         scenes: inputs.scenes,
+        pictures: inputs.pictures,
         pack: inputs.pack,
         again: inputs.again,
         glossary,

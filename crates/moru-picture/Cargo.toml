@@ -17,7 +17,7 @@ skrifa = "0.50"
 tiny-skia = "0.12"
 
 [dev-dependencies]
-png = "0.18.1"
+png.workspace = true
 serde_json.workspace = true
 
 [lints]

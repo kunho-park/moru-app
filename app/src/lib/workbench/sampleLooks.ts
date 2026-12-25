@@ -368,6 +368,17 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     },
   },
   {
+    id: 'name-map',
+    look: {
+      places: [{
+        rows: [{ file: 'level.dat!/names', key: 'map.north_harbor' }],
+        before: { kind: 'name', of: 'map', id: 'banner', line: { spans: [{ text: 'North Harbor', color: '#ffffff', x: 0, width: 66, row: 0 }], width: 66 } },
+        after: { kind: 'name', of: 'map', id: 'banner', line: { spans: [{ text: '북쪽 항구', color: '#ffffff', x: 0, width: 42, row: 0 }], width: 42 } },
+      }],
+      count: 1,
+    },
+  },
+  {
     id: 'chat-values-obfuscated',
     look: {
       places: [{
@@ -481,19 +492,19 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
       places: [{
         rows: [{ file: 'level.dat!/level', key: 'sidebar.alpine' }],
         before: {
-          kind: 'sidebar', line_height: 9,
+          kind: 'sidebar', width: 78, line_height: 9,
           title: { spans: [{ text: 'Parkour Alpine', color: '#ffff55', bold: true, x: 0, width: 78, row: 0 }], width: 78 },
           entries: [
-            { name: { spans: [{ text: 'Level', color: '#ffffff', x: 0, width: 28 }], width: 28 }, score: { spans: [{ text: '3', color: '#ff5555', x: 0, width: 6 }], width: 6 } },
-            { name: { spans: [{ text: 'Falls', color: '#aaaaaa', x: 0, width: 24 }], width: 24 }, score: { spans: [{ text: '12', color: '#ff5555', x: 0, width: 12 }], width: 12 } },
+            { name: { spans: [{ text: 'Level', color: '#ffffff', x: 0, width: 28 }], width: 28 }, score: { spans: [{ text: '3', color: '#ff5555', x: 74, width: 6 }], width: 6 } },
+            { name: { spans: [{ text: 'Falls', color: '#aaaaaa', x: 0, width: 24 }], width: 24 }, score: { spans: [{ text: '12', color: '#ff5555', x: 68, width: 12 }], width: 12 } },
           ],
         },
         after: {
-          kind: 'sidebar', line_height: 9,
-          title: { spans: [{ text: '파쿠르 알파인', color: '#ffff55', bold: true, x: 0, width: 58, row: 0 }], width: 58 },
+          kind: 'sidebar', width: 66, line_height: 9,
+          title: { spans: [{ text: '파쿠르 알파인', color: '#ffff55', bold: true, x: 4, width: 58, row: 0 }], width: 58 },
           entries: [
-            { name: { spans: [{ text: '단계', color: '#ffffff', x: 0, width: 18 }], width: 18 }, score: { spans: [{ text: '3', color: '#ff5555', x: 0, width: 6 }], width: 6 } },
-            { name: { spans: [{ text: '낙하', color: '#aaaaaa', x: 0, width: 18 }], width: 18 }, score: { spans: [{ text: '12', color: '#ff5555', x: 0, width: 12 }], width: 12 } },
+            { name: { spans: [{ text: '단계', color: '#ffffff', x: 0, width: 18 }], width: 18 }, score: { spans: [{ text: '3', color: '#ff5555', x: 62, width: 6 }], width: 6 } },
+            { name: { spans: [{ text: '낙하', color: '#aaaaaa', x: 0, width: 18 }], width: 18 }, score: { spans: [{ text: '12', color: '#ff5555', x: 56, width: 12 }], width: 12 } },
           ],
         },
       }],
@@ -504,34 +515,64 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
     id: 'dialog',
     look: {
       places: [{
-        rows: [{ file: 'level.dat!/dialogs', key: 'difficulty.dialog' }],
+        rows: [{ file: 'level.dat!/dialogs/harbour/harbour', key: 'rules.title' }],
         before: {
           kind: 'dialog', columns: 2,
-          title: { spans: [{ text: 'Choose Difficulty', color: '#ffffff', bold: true, x: 0, width: 92, row: 0 }], width: 92 },
-          body: [{ item: 'ice', width: 180, lines: [{ spans: [{ text: 'Pick how checkpoints work on this run.', color: '#dddddd', x: 0, width: 176 }], width: 176 }] }],
+          title: { spans: [{ text: 'Harbour rules', color: '#ffffff', x: 0, width: 68, row: 0 }], width: 68 },
+          body: [
+            {
+              width: 192,
+              lines: [
+                { spans: [{ text: 'Nobody leaves the harbour at night.', color: '#ffffff', x: 10, width: 172 }], width: 172 },
+                { spans: [{ text: 'The lamps go out at ten.', color: '#ffffff', x: 35, width: 122 }], width: 122 },
+              ],
+            },
+            {
+              item: 'bell',
+              width: 192,
+              lines: [{ spans: [{ text: 'Do not ring it', color: '#ffffff', x: 0, width: 66 }], width: 66 }],
+            },
+          ],
           inputs: [
-            { of: 'boolean', width: 160, label: { spans: [{ text: 'Show timer', color: '#ffffff', x: 0, width: 58 }], width: 58 } },
-            { of: 'single_option', width: 160, label: { spans: [{ text: 'Mode', color: '#aaaaaa', x: 0, width: 28 }], width: 28 }, options: [{ spans: [{ text: 'Normal', color: '#ffffff', x: 0, width: 38 }], width: 38 }] },
+            { of: 'text', width: 200, label: { spans: [{ text: 'Your name', color: '#ffffff', x: 0, width: 52 }], width: 52 } },
+            { of: 'number_range', width: 200, label: { spans: [{ text: 'Fare: 3', color: '#ffffff', x: 0, width: 34 }], width: 34 } },
+            { of: 'single_option', width: 200, label: { spans: [{ text: 'Boat', color: '#ffffff', x: 0, width: 24 }], width: 24 }, options: [{ spans: [{ text: 'With a sail', color: '#ffffff', x: 0, width: 52 }], width: 52 }] },
+            { of: 'boolean', width: 200, label: { spans: [{ text: 'Show timer', color: '#ffffff', x: 0, width: 58 }], width: 58 } },
           ],
           buttons: [
-            { width: 88, label: { spans: [{ text: 'Start', color: '#ffffff', x: 0, width: 28 }], width: 28 } },
-            { width: 88, label: { spans: [{ text: 'Practice', color: '#ffffff', x: 0, width: 46 }], width: 46 } },
+            { width: 150, label: { spans: [{ text: 'I promise', color: '#ffffff', x: 0, width: 46 }], width: 46 } },
+            { width: 150, label: { spans: [{ text: 'Never', color: '#ffffff', x: 0, width: 28 }], width: 28 } },
           ],
-          exit: { width: 100, label: { spans: [{ text: 'Close', color: '#ffffff', x: 0, width: 28 }], width: 28 } },
+          exit: { width: 150, label: { spans: [{ text: 'Leave', color: '#ffffff', x: 0, width: 28 }], width: 28 } },
         },
         after: {
           kind: 'dialog', columns: 2,
-          title: { spans: [{ text: '난이도 선택', color: '#ffffff', bold: true, x: 0, width: 50, row: 0 }], width: 50 },
-          body: [{ item: 'ice', width: 180, lines: [{ spans: [{ text: '이번 도전의 체크포인트 방식을 고르세요.', color: '#dddddd', x: 0, width: 158 }], width: 158 }] }],
+          title: { spans: [{ text: '항구 규칙', color: '#ffffff', x: 0, width: 40, row: 0 }], width: 40 },
+          body: [
+            {
+              width: 192,
+              lines: [
+                { spans: [{ text: '밤에는 아무도 항구를 떠날 수 없어요. 등불은 열', color: '#ffffff', x: 4, width: 184 }], width: 184 },
+                { spans: [{ text: '시에 꺼져요.', color: '#ffffff', x: 70, width: 52 }], width: 52 },
+              ],
+            },
+            {
+              item: 'bell',
+              width: 192,
+              lines: [{ spans: [{ text: '울리지 마세요', color: '#ffffff', x: 0, width: 56 }], width: 56 }],
+            },
+          ],
           inputs: [
-            { of: 'boolean', width: 160, label: { spans: [{ text: '타이머 표시', color: '#ffffff', x: 0, width: 48 }], width: 48 } },
-            { of: 'single_option', width: 160, label: { spans: [{ text: '모드', color: '#aaaaaa', x: 0, width: 18 }], width: 18 }, options: [{ spans: [{ text: '보통', color: '#ffffff', x: 0, width: 18 }], width: 18 }] },
+            { of: 'text', width: 200, label: { spans: [{ text: '이름', color: '#ffffff', x: 0, width: 18 }], width: 18 } },
+            { of: 'number_range', width: 200, label: { spans: [{ text: '뱃삯: 3', color: '#ffffff', x: 0, width: 32 }], width: 32 } },
+            { of: 'single_option', width: 200, label: { spans: [{ text: '배', color: '#ffffff', x: 0, width: 10 }], width: 10 }, options: [{ spans: [{ text: '돛단배', color: '#ffffff', x: 0, width: 26 }], width: 26 }] },
+            { of: 'boolean', width: 200, label: { spans: [{ text: '타이머 표시', color: '#ffffff', x: 0, width: 48 }], width: 48 } },
           ],
           buttons: [
-            { width: 88, label: { spans: [{ text: '시작', color: '#ffffff', x: 0, width: 18 }], width: 18 } },
-            { width: 88, label: { spans: [{ text: '연습', color: '#ffffff', x: 0, width: 18 }], width: 18 } },
+            { width: 150, label: { spans: [{ text: '약속할게요', color: '#ffffff', x: 0, width: 44 }], width: 44 } },
+            { width: 150, label: { spans: [{ text: '싫어요', color: '#ffffff', x: 0, width: 26 }], width: 26 } },
           ],
-          exit: { width: 100, label: { spans: [{ text: '닫기', color: '#ffffff', x: 0, width: 18 }], width: 18 } },
+          exit: { width: 150, label: { spans: [{ text: '나가기', color: '#ffffff', x: 0, width: 26 }], width: 26 } },
         },
       }],
       count: 1,
@@ -543,12 +584,12 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
       places: [{
         rows: [{ file: 'level.dat!/advancements', key: 'summit.title' }],
         before: {
-          kind: 'advancement', frame: 'challenge', icon: 'nether_star', width: 120,
+          kind: 'advancement', frame: 'challenge', icon: 'nether_star', width: 125, description_width: 178,
           title: [{ spans: [{ text: 'Alpine Conqueror', color: '#ff55ff', x: 0, width: 92, row: 0 }], width: 92 }],
           description: [{ spans: [{ text: 'Finish all 10 courses without falling.', color: '#aaaaaa', x: 0, width: 178 }], width: 178 }],
         },
         after: {
-          kind: 'advancement', frame: 'challenge', icon: 'nether_star', width: 120,
+          kind: 'advancement', frame: 'challenge', icon: 'nether_star', width: 125, description_width: 184,
           title: [{ spans: [{ text: '알파인 정복자', color: '#ff55ff', x: 0, width: 58, row: 0 }], width: 58 }],
           description: [{ spans: [{ text: '한 번도 떨어지지 않고 10개 코스를 완주하세요.', color: '#aaaaaa', x: 0, width: 184 }], width: 184 }],
         },
@@ -562,11 +603,11 @@ export const sampleAllLookKinds: { id: string; look: MapLook }[] = [
       places: [{
         rows: [{ file: 'level.dat!/functions/alpine', key: 'hover.hint' }],
         before: {
-          kind: 'tooltip', line_height: 10,
+          kind: 'tooltip', width: 240, line_height: 10,
           lines: [{ spans: [{ text: 'Click to teleport to Level 1', color: '#ffff55', x: 0, width: 146, row: 0 }], width: 146 }],
         },
         after: {
-          kind: 'tooltip', line_height: 10,
+          kind: 'tooltip', width: 240, line_height: 10,
           lines: [{ spans: [{ text: '클릭해 레벨 1로 이동하기', color: '#ffff55', x: 0, width: 104, row: 0 }], width: 104 }],
         },
       }],

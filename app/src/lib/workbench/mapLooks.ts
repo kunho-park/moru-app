@@ -17,6 +17,7 @@ const words = {
   display: ['글자 표시', 'Text display', 'テキスト表示', '文本展示'],
   entityName: ['몹 이름', 'Entity name', 'モブの名前', '实体名称'],
   containerName: ['상자 이름', 'Container title', 'コンテナ名', '容器标题'],
+  mapName: ['지도 표식', 'Map marker', '地図のマーカー', '地图标记'],
   chat: ['채팅', 'Chat', 'チャット', '聊天'],
   title: ['화면 제목', 'Title', 'タイトル', '屏幕标题'],
   actionBar: ['액션바', 'Action bar', 'アクションバー', '快捷栏上方'],
@@ -127,7 +128,7 @@ export function lookKindLabel(look: Look, locale: Locale): string {
     case 'book': return look.page === null ? words.bookCover[col] : words.book[col];
     case 'item': return words.item[col];
     case 'display': return words.display[col];
-    case 'name': return look.of === 'container' ? words.containerName[col] : words.entityName[col];
+    case 'name': return look.of === 'container' ? words.containerName[col] : look.of === 'map' ? words.mapName[col] : words.entityName[col];
     case 'chat': return words.chat[col];
     case 'title': return words.title[col];
     case 'action_bar': return words.actionBar[col];
@@ -335,12 +336,16 @@ export function overflowSummaryFor(
 
   const look = place.after ?? place.before;
   let overLines = 0;
+  let overChars = 0;
   if (look.kind === 'book' && look.over?.length) {
-    if (rowIndex == null) {
+    const matched = rowIndex == null
+      ? look.over
+      : look.over.filter(line => line.spans.some(span => span.row === rowIndex) || line.spans.every(span => span.row == null));
+    if (matched.length > 0) {
       overLines = look.over.length;
-    } else {
-      const rowHasOver = look.over.some(line => line.spans.some(span => span.row === rowIndex) || line.spans.every(span => span.row == null));
-      if (rowHasOver) overLines = look.over.length;
+      for (const line of matched) {
+        overChars += countVisibleChars(line.spans.map(span => span.text).join(''));
+      }
     }
   }
 
@@ -357,7 +362,11 @@ export function overflowSummaryFor(
     }
   }
   if (overLines > 0) {
-    parts.push(replaceVars(words.pagesOver[col], { n: num.format(overLines) }));
+    if (overChars > 0) {
+      parts.push(replaceVars(words.linesCharsOver[col], { lines: num.format(overLines), n: num.format(overChars) }));
+    } else {
+      parts.push(replaceVars(words.pagesOver[col], { n: num.format(overLines) }));
+    }
   }
   if (!parts.length && info.titleWide && rowIndex == null) {
     parts.push(words.titleTooWide[col]);
@@ -441,14 +450,30 @@ export function lookCanvasSize(look: Look): { width: number; height: number; max
         const w = Math.max(176, measureLineWidth(look.line) + 16);
         return { width: w, height: 42, maxZoom: 3 };
       }
+      if (look.of === 'map') {
+        const w = Math.max(88, measureLineWidth(look.line) + 28);
+        return { width: w, height: 42, maxZoom: 3 };
+      }
       const w = Math.max(48, measureLineWidth(look.line) + 20);
       return { width: w, height: 24, maxZoom: 4 };
     }
     case 'chat': {
       const maxLineW = Math.max(150, ...look.lines.map(l => measureLineWidth(l)));
-      const boxW = Math.min(look.width, Math.ceil(maxLineW + 14));
+      const boxW = Math.min(look.width + 8, Math.ceil(maxLineW + 14));
+      let maxCutW = 0;
+      for (const line of look.lines) {
+        if (!line.cut?.length) continue;
+        const firstX = line.cut[0]!.x ?? look.width;
+        let lineEnd = firstX;
+        for (const span of line.cut) {
+          const end = (span.x ?? lineEnd) + (span.width ?? span.text.length * 6);
+          if (end > lineEnd) lineEnd = end;
+        }
+        maxCutW = Math.max(maxCutW, Math.ceil(lineEnd - firstX));
+      }
+      const cutPad = maxCutW > 0 ? Math.min(124, maxCutW + 10) : 0;
       const h = Math.max(1, look.lines.length) * look.line_height + 12;
-      return { width: boxW + 12, height: h, maxZoom: 3 };
+      return { width: boxW + 4 + cutPad, height: h, maxZoom: 3 };
     }
     case 'title': {
       const tw = measureLineWidth(look.title);
@@ -467,19 +492,26 @@ export function lookCanvasSize(look: Look): { width: number; height: number; max
       return { width: w, height: 28, maxZoom: 3 };
     }
     case 'sidebar': {
+      const entries = look.entries.slice(0, 15);
       const titleW = measureLineWidth(look.title);
-      const rowW = look.entries.reduce((m, entry) => {
+      const rowW = entries.reduce((m, entry) => {
         const nw = measureLineWidth(entry.name);
-        const sw = entry.score ? measureLineWidth(entry.score) + 12 : 0;
-        return Math.max(m, nw + sw);
-      }, 64);
-      const boxW = Math.max(titleW, rowW) + 10;
-      const lines = (look.title ? 1 : 0) + look.entries.length;
-      return { width: Math.max(100, boxW + 12), height: Math.max(1, lines) * look.line_height + 14, maxZoom: 3 };
+        const sw = entry.score ? measureLineWidth(entry.score) : 0;
+        const placedScoreEnd = entry.score?.spans[0]?.x != null && entry.score.spans[0].x > 0
+          ? sw - 2 : nw + (sw > 0 ? sw + 6 : 0);
+        return Math.max(m, nw, placedScoreEnd);
+      }, 48);
+      const innerW = look.width != null ? Math.ceil(look.width) : Math.max(titleW, rowW);
+      const boxW = Math.max(innerW + 4, 52);
+      const lines = (look.title ? 1 : 0) + entries.length;
+      return { width: Math.max(68, boxW + 8), height: Math.max(1, lines) * look.line_height + 12, maxZoom: 3 };
     }
     case 'dialog': {
       const bodyW = look.body.reduce((m, b) => Math.max(m, b.width + (b.item ? 22 : 0)), 0);
-      const inputW = look.inputs.reduce((m, i) => Math.max(m, i.width), 0);
+      const inputW = look.inputs.reduce((m, i) => {
+        const labelW = i.of === 'boolean' ? 22 + measureLineWidth(i.label) : i.width;
+        return Math.max(m, i.width, labelW);
+      }, 0);
       const cols = Math.max(1, look.columns || 1);
       const btnMaxW = look.buttons.reduce((m, b) => Math.max(m, b.width), 0);
       const gridW = btnMaxW > 0 ? cols * btnMaxW + (cols - 1) * 4 : 0;
@@ -487,8 +519,14 @@ export function lookCanvasSize(look: Look): { width: number; height: number; max
       const innerW = Math.max(140, Math.min(310, Math.max(measureLineWidth(look.title), bodyW, inputW, gridW, exitW)));
       let y = 12;
       if (look.title) y += 16;
-      for (const b of look.body) y += Math.max(1, b.lines.length) * 10 + 6;
-      for (const inp of look.inputs) y += (inp.label ? 11 : 0) + 18 + 6;
+      for (const b of look.body) {
+        const h = Math.max(b.item ? 16 : 0, Math.max(1, b.lines.length) * 10);
+        y += h + (b.item ? 8 : 6);
+      }
+      for (const inp of look.inputs) {
+        const labelAbove = inp.of === 'text' && inp.label !== null;
+        y += (labelAbove ? 11 : 0) + 20 + 6;
+      }
       if (look.buttons.length > 0) {
         const rows = Math.ceil(look.buttons.length / cols);
         y += rows * 20 + (rows - 1) * 4 + 8;
@@ -499,6 +537,7 @@ export function lookCanvasSize(look: Look): { width: number; height: number; max
     case 'advancement': {
       const textW = Math.max(
         look.width,
+        look.description_width,
         ...look.title.map(l => measureLineWidth(l)),
         ...look.description.map(l => measureLineWidth(l)),
       );
@@ -508,8 +547,9 @@ export function lookCanvasSize(look: Look): { width: number; height: number; max
       return { width: w, height: Math.max(36, 14 + titleH + (descH ? descH + 4 : 0)), maxZoom: 3 };
     }
     case 'tooltip': {
-      const maxW = Math.max(48, ...look.lines.map(l => measureLineWidth(l)));
-      return { width: Math.min(340, maxW + 16), height: Math.max(1, look.lines.length) * look.line_height + 14, maxZoom: 3 };
+      const room = Math.max(look.width, 200);
+      const maxW = Math.max(48, Math.min(room, Math.max(0, ...look.lines.map(l => measureLineWidth(l)))));
+      return { width: maxW + 16, height: Math.max(1, look.lines.length) * look.line_height + 14, maxZoom: 3 };
     }
     case 'text': {
       const maxW = Math.max(48, ...look.lines.map(l => measureLineWidth(l, true)));

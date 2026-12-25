@@ -74,7 +74,7 @@
     const zoom = afterSize ? Math.min(beforeSize.zoom, afterSize.zoom) : beforeSize.zoom;
     const viewW = Math.max(beforeSize.viewW, afterSize?.viewW ?? 0);
     const minHeight = Math.round(Math.max(beforeSize.viewH, afterSize?.viewH ?? 0) * zoom);
-    const lockViewW = place.before.kind === 'sign' ? viewW : null;
+    const lockViewW = place.before.kind === 'sign' || place.before.kind === 'chat' ? viewW : null;
     return { zoom, lockViewW, minHeight };
   });
 

@@ -55,13 +55,55 @@ describe('overflow inspection and field badges', () => {
     expect(row1Badge!.tone).toBe('danger');
   });
 
-  test('reports overflowing book lines below page 14', () => {
+  test('reports overflowing book lines and character count below page 14', () => {
     const place = sampleBookOverflowLook().places[0]!;
     const ov = inspectLookOverflow(place, false);
     expect(ov.overLines).toBeGreaterThan(0);
+    expect(ov.overChars).toBeGreaterThan(0);
     const badge = overflowSummaryFor(place, 'ko', 0);
     expect(badge).not.toBeNull();
     expect(badge!.label).toContain(`${ov.overLines}줄`);
+    expect(badge!.label).toContain(`${ov.overChars}자 넘침`);
+  });
+
+  test('reports cut characters on chat lines and labels map markers distinctly from entities', () => {
+    const chatPlace: PlaceLook = {
+      rows: [{ file: 'level.dat!/functions/test', key: 'say#1' }],
+      before: { kind: 'chat', width: 320, line_height: 9, lines: [{ spans: [{ text: 'Short', color: '#ffffff', x: 0, width: 30, row: 0 }], width: 30 }] },
+      after: {
+        kind: 'chat', width: 320, line_height: 9,
+        lines: [{
+          spans: [{ text: 'Long', color: '#ffffff', x: 0, width: 310, row: 0 }],
+          width: 310,
+          cut: [{ text: '넘친글', color: '#ffffff', x: 310, width: 24, row: 0 }],
+        }],
+      },
+    };
+    const badge = overflowSummaryFor(chatPlace, 'ko', 0);
+    expect(badge?.label).toBe('3자 넘침');
+    expect(lookCanvasSize(chatPlace.after!).width).toBeGreaterThan(lookCanvasSize(chatPlace.before).width);
+
+    const mapMarker = sampleAllLookKinds.find(item => item.id === 'name-map')!.look.places[0]!.after!;
+    const entityName = sampleAllLookKinds.find(item => item.id === 'name-entity')!.look.places[0]!.after!;
+    expect(lookKindLabel(mapMarker, 'ko')).toBe('지도 표식');
+    expect(lookKindLabel(mapMarker, 'en')).toBe('Map marker');
+    expect(lookCanvasSize(mapMarker).height).toBeGreaterThan(lookCanvasSize(entityName).height);
+  });
+
+  test('uses sidebar.width, advancement.description_width, and tooltip.width when sizing canvases', () => {
+    const wideSidebar = lookCanvasSize({
+      kind: 'sidebar', width: 140, line_height: 9,
+      title: { spans: [{ text: 'Hi', color: '#ffffff', x: 0, width: 12 }], width: 12 },
+      entries: [],
+    });
+    expect(wideSidebar.width).toBeGreaterThanOrEqual(152);
+
+    const wideAdv = lookCanvasSize({
+      kind: 'advancement', frame: 'task', icon: null, width: 125, description_width: 190,
+      title: [{ spans: [{ text: 'Title', color: '#ffffff', x: 0, width: 30 }], width: 30 }],
+      description: [{ spans: [{ text: 'Short', color: '#55ff55', x: 0, width: 30 }], width: 30 }],
+    });
+    expect(wideAdv.width).toBe(232);
   });
 
   test('detects runtime values and obfuscated spans', () => {

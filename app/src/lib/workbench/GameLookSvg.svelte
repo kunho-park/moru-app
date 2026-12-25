@@ -31,6 +31,7 @@
     onScale?: (zoom: number) => void;
   } = $props();
 
+  const uid = $props.id();
   const OBF_GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#@%&?$*+=~';
   const OUTLINE_OFFSETS = [
     [-1, -1], [0, -1], [1, -1],
@@ -143,7 +144,7 @@
     return fallbackX;
   }
 
-  /** Render layout for dialog boxes so markup stays readable. */
+  /** Render layout for dialog boxes matching Minecraft's Dialog screen proportions. */
   function dialogLayout(d: Extract<Look, { kind: 'dialog' }>, viewW: number) {
     const innerX = 10;
     const innerW = viewW - 20;
@@ -153,16 +154,17 @@
 
     const bodies = d.body.map((b) => {
       const top = y;
-      const h = Math.max(1, b.lines.length) * 10;
-      y += h + 6;
+      const h = Math.max(b.item ? 16 : 0, Math.max(1, b.lines.length) * 10);
+      y += h + (b.item ? 8 : 6);
       return { ...b, y: top, h };
     });
 
     const inputs = d.inputs.map((inp) => {
       const top = y;
-      const labelY = inp.label ? top : null;
-      const boxY = top + (inp.label ? 11 : 0);
-      y = boxY + 18 + 6;
+      const labelAbove = inp.of === 'text' && inp.label !== null;
+      const labelY = labelAbove ? top : null;
+      const boxY = top + (labelAbove ? 11 : 0);
+      y = boxY + 20 + 6;
       return { ...inp, labelY, boxY };
     });
 
@@ -179,12 +181,12 @@
       return {
         ...btn,
         x: gridX + col * (btnW + gap),
-        y: y + row * 22,
+        y: y + row * 24,
         w: Math.min(btn.width, btnW),
       };
     });
     if (d.buttons.length > 0) {
-      y += Math.ceil(d.buttons.length / cols) * 22 + 6;
+      y += Math.ceil(d.buttons.length / cols) * 24 + 4;
     }
 
     const exit = d.exit
@@ -464,7 +466,17 @@
         Page {look.page} of {Math.max(1, look.pages)}
       </text>
       {#each look.lines.slice(0, 14) as line, i (i)}
-        {@render renderSpans(line.spans, 23, 26 + i * look.line_height, { shadow: false })}
+        {@const ly = 26 + i * look.line_height}
+        {@render renderSpans(line.spans, 23, ly, { shadow: false })}
+        {#if line.cut?.length}
+          {@const cutOrigin = 23 + cutSpanStart(line, look.width)}
+          {@const normalizedCut = line.cut.map(s => ({
+            ...s,
+            x: s.x != null ? s.x - (line.cut![0]!.x ?? look.width) : null,
+          }))}
+          <rect x={cutOrigin - 1} y={ly} width={Math.max(8, size.viewW - cutOrigin - 1)} height={look.line_height} fill="#3a1816" />
+          {@render renderSpans(normalizedCut, cutOrigin, ly, { shadow: false, strikeCut: true, opacity: 0.92 })}
+        {/if}
       {/each}
 
       {#if look.over?.length}
@@ -540,6 +552,26 @@
         {/if}
       {/each}
       {@render renderSpans(look.line.spans, 8, 6, { shadow: false })}
+    {:else if look.of === 'map'}
+      <!-- In-game map banner marker: parchment map backdrop, banner pin above, compact dark label below -->
+      {@const lw = measureLineWidth(look.line)}
+      {@const pillW = Math.min(size.viewW - 12, lw + 6)}
+      {@const pillX = Math.floor((size.viewW - pillW) / 2)}
+      {@const cx = Math.floor(size.viewW / 2)}
+      <rect x="0" y="0" width={size.viewW} height={size.viewH} fill="#d7c496" />
+      <!-- Subtle crisp pixel terrain blocks (no copied textures) -->
+      <rect x="2" y="2" width={Math.floor(size.viewW * 0.42)} height="14" fill="#a2b476" opacity="0.5" />
+      <rect x={Math.floor(size.viewW * 0.64)} y="2" width={Math.floor(size.viewW * 0.34)} height="18" fill="#6d92ba" opacity="0.45" />
+      <rect x="2" y="26" width={Math.floor(size.viewW * 0.3)} height="14" fill="#c7b27f" opacity="0.55" />
+      <rect x="1" y="1" width={size.viewW - 2} height={size.viewH - 2} fill="none" stroke="#967e4f" stroke-width="1" />
+      <!-- Small pixel banner marker pin centered above label -->
+      <rect x={cx - 4} y="6" width="8" height="10" fill="#231c15" />
+      <rect x={cx - 3} y="7" width="6" height="8" fill="#c94f44" />
+      <rect x={cx - 2} y="8" width="4" height="2" fill="#e9c88b" />
+      <rect x={cx - 1} y="16" width="2" height="3" fill="#59432d" />
+      <!-- Compact map marker name label underneath -->
+      <rect x={pillX} y="22" width={pillW} height="12" fill="rgba(20, 17, 14, 0.72)" />
+      {@render renderSpans(look.line.spans, pillX + 3, 24, { shadow: false })}
     {:else}
       <!-- Entity overhead nametag: white text over #00000040 pill -->
       {@const lw = measureLineWidth(look.line)}
@@ -551,11 +583,32 @@
     {/if}
 
   {:else if look.kind === 'chat'}
-    <!-- Chat panel: width 320, line_height 9, continuation lines already indented x=4 -->
+    <!-- Chat panel: width 320, line_height 9, continuation lines already indented x=4; cut drawn in red lane -->
+    {@const hasCut = look.lines.some(line => Boolean(line.cut?.length))}
+    {@const maxLineW = Math.max(150, ...look.lines.map(l => measureLineWidth(l)))}
+    {@const boxW = Math.min(look.width + 8, Math.ceil(maxLineW + 14))}
     <rect x="0" y="0" width={size.viewW} height={size.viewH} fill="#1f252b" />
-    <rect x="2" y="2" width={size.viewW - 4} height={size.viewH - 4} fill="rgba(0, 0, 0, 0.56)" />
+    <rect x="2" y="2" width={hasCut ? boxW : size.viewW - 4} height={size.viewH - 4} fill="rgba(0, 0, 0, 0.56)" />
+    {#if hasCut}
+      {@const overX = 2 + boxW}
+      {@const overW = size.viewW - overX - 2}
+      {#if overW > 4}
+        <rect x={overX} y="2" width={overW} height={size.viewH - 4} fill="#3a1816" />
+        <rect x={overX} y="2" width={overW} height={size.viewH - 4} fill="none" stroke="#e3876f" stroke-width="0.75" stroke-dasharray="2 1.5" />
+      {/if}
+      <line x1={overX} y1="1" x2={overX} y2={size.viewH - 1} stroke="#ff7c68" stroke-width="1" stroke-dasharray="2 1" />
+    {/if}
     {#each look.lines as line, i (i)}
-      {@render renderSpans(line.spans, 6, 6 + i * look.line_height, { shadow: true })}
+      {@const ly = 6 + i * look.line_height}
+      {@render renderSpans(line.spans, 6, ly, { shadow: true })}
+      {#if line.cut?.length}
+        {@const cutOrigin = Math.max(4 + boxW, 6 + cutSpanStart(line, look.width))}
+        {@const normalizedCut = line.cut.map(s => ({
+          ...s,
+          x: s.x != null ? s.x - (line.cut![0]!.x ?? look.width) : null,
+        }))}
+        {@render renderSpans(normalizedCut, cutOrigin, ly, { shadow: false, strikeCut: true, opacity: 0.92 })}
+      {/if}
     {/each}
 
   {:else if look.kind === 'title'}
@@ -613,27 +666,57 @@
     {/if}
 
   {:else if look.kind === 'sidebar'}
-    <!-- Scoreboard sidebar panel -->
-    {@const boxW = size.viewW - 8}
+    <!-- Scoreboard sidebar panel: title #00000066, entries #0000004d (+1px above), box = width + 4px, max 15 entries -->
+    {@const entries = look.entries.slice(0, 15)}
+    {@const innerW = Math.max(48, Math.ceil(look.width ?? (size.viewW - 12)))}
+    {@const boxW = Math.min(size.viewW - 8, innerW + 4)}
+    {@const boxX = Math.floor((size.viewW - boxW) / 2)}
+    {@const originX = boxX + 2}
+    {@const titleH = look.title ? look.line_height : 0}
+    {@const startY = 5 + titleH + (look.title ? 1 : 0)}
     <rect x="0" y="0" width={size.viewW} height={size.viewH} fill="#1c2228" />
-    <rect x="4" y="4" width={boxW} height={size.viewH - 8} fill="rgba(0, 0, 0, 0.42)" />
     {#if look.title}
       {@const tw = measureLineWidth(look.title)}
-      <rect x="4" y="4" width={boxW} height={look.line_height + 2} fill="rgba(0, 0, 0, 0.25)" />
-      {@render renderSpans(look.title.spans, 4 + Math.floor((boxW - tw) / 2), 5, { shadow: false })}
+      {@const titleUsesOwnX = look.title.spans.some(s => (s.x ?? 0) > 0)}
+      <rect x={boxX} y="3" width={boxW} height={titleH + 2} fill="#00000066" />
+      {@render renderSpans(look.title.spans, titleUsesOwnX ? originX : originX + Math.max(0, Math.floor((innerW - tw) / 2)), 5, { shadow: false })}
     {/if}
-    {@const startY = 5 + (look.title ? look.line_height + 2 : 0)}
-    {#each look.entries as entry, i (i)}
+    {#if entries.length > 0}
+      <rect x={boxX} y={startY - 1} width={boxW} height={entries.length * look.line_height + 2} fill="#0000004d" />
+    {/if}
+    {#each entries as entry, i (i)}
       {@const ey = startY + i * look.line_height}
-      {@render renderSpans(entry.name.spans, 8, ey, { shadow: false })}
+      {@render renderSpans(entry.name.spans, originX, ey, { shadow: false })}
       {#if entry.score}
         {@const sw = measureLineWidth(entry.score)}
-        {@render renderSpans(entry.score.spans, size.viewW - 8 - sw, ey, { shadow: false })}
+        {@const scoreUsesOwnX = entry.score.spans.some(s => (s.x ?? 0) > 0)}
+        {@render renderSpans(entry.score.spans, scoreUsesOwnX ? originX : Math.max(originX, boxX + boxW - sw), ey, { shadow: false })}
       {/if}
     {/each}
 
   {:else if look.kind === 'dialog'}
     {@const dl = dialogLayout(look, size.viewW)}
+    <defs>
+      {#each dl.inputs as inp, ii (ii)}
+        {@const iw = Math.min(inp.width, dl.innerW)}
+        {@const ix = Math.floor((size.viewW - iw) / 2)}
+        {#if inp.of === 'number_range' || inp.of === 'single_option'}
+          <clipPath id={`${uid}-inp-${ii}`}>
+            <rect x={ix + 2} y={inp.boxY} width={Math.max(4, iw - 4)} height="20" />
+          </clipPath>
+        {/if}
+      {/each}
+      {#each dl.buttons as btn, bi (bi)}
+        <clipPath id={`${uid}-btn-${bi}`}>
+          <rect x={btn.x + 2} y={btn.y} width={Math.max(4, btn.w - 4)} height="20" />
+        </clipPath>
+      {/each}
+      {#if dl.exit}
+        <clipPath id={`${uid}-exit`}>
+          <rect x={dl.exit.x + 2} y={dl.exit.y} width={Math.max(4, dl.exit.w - 4)} height="20" />
+        </clipPath>
+      {/if}
+    </defs>
     <rect x="0" y="0" width={size.viewW} height={size.viewH} fill="#18191d" />
     <rect x="2" y="2" width={size.viewW - 4} height={size.viewH - 4} fill="none" stroke="#454852" stroke-width="1" />
     {#if look.title && dl.titleY !== null}
@@ -641,50 +724,98 @@
       {@render renderSpans(look.title.spans, Math.floor((size.viewW - tw) / 2), dl.titleY, { shadow: true })}
     {/if}
     {#each dl.bodies as body, bi (bi)}
-      {@const bx = Math.floor((size.viewW - Math.min(dl.innerW, body.width + (body.item ? 20 : 0))) / 2)}
+      {@const maxLineW = body.lines.length > 0 ? Math.max(...body.lines.map(l => measureLineWidth(l))) : 0}
+      {@const rowW = body.item
+        ? Math.min(dl.innerW, 16 + (maxLineW > 0 ? 4 + Math.min(body.width, maxLineW) : 0))
+        : Math.min(dl.innerW, body.width)}
+      {@const bx = Math.floor((size.viewW - rowW) / 2)}
+      {@const textOffsetY = body.item && body.lines.length === 1 ? Math.floor((body.h - 10) / 2) : 0}
       {#if body.item}
+        <!-- 16x16 item slot icon (visually distinct from checkbox) -->
         <rect x={bx} y={body.y} width="16" height="16" fill="#2c2f36" stroke="#666b78" stroke-width="0.75" />
-        <rect x={bx + 4} y={body.y + 4} width="8" height="8" fill="#9fb98a" opacity="0.75" />
+        <rect x={bx + 1} y={body.y + 1} width="14" height="1" fill="#181a1f" />
+        <rect x={bx + 1} y={body.y + 1} width="1" height="14" fill="#181a1f" />
+        <polygon points={`${bx + 8},${body.y + 3} ${bx + 13},${body.y + 8} ${bx + 8},${body.y + 13} ${bx + 3},${body.y + 8}`} fill="#d7b86a" />
+        <rect x={bx + 7} y={body.y + 6} width="2" height="2" fill="#fff0be" />
       {/if}
       {#each body.lines as line, li (li)}
-        {@render renderSpans(line.spans, bx + (body.item ? 20 : 0), body.y + li * 10, { shadow: true })}
+        {@render renderSpans(line.spans, bx + (body.item ? 20 : 0), body.y + textOffsetY + li * 10, { shadow: true })}
       {/each}
     {/each}
     {#each dl.inputs as inp, ii (ii)}
       {@const iw = Math.min(inp.width, dl.innerW)}
       {@const ix = Math.floor((size.viewW - iw) / 2)}
-      {#if inp.label && inp.labelY !== null}
-        {@render renderSpans(inp.label.spans, ix, inp.labelY, { shadow: true })}
-      {/if}
-      {#if inp.of === 'boolean'}
-        <rect x={ix} y={inp.boxY + 2} width="14" height="14" fill="#101114" stroke="#8a8f9c" stroke-width="1" />
-        <rect x={ix + 3} y={inp.boxY + 5} width="8" height="8" fill="#a6c875" />
-      {:else if inp.of === 'number_range'}
-        <rect x={ix} y={inp.boxY} width={iw} height="16" fill="#3a3d46" stroke="#101114" stroke-width="1" />
-        <rect x={ix + Math.floor(iw * 0.45)} y={inp.boxY + 1} width="8" height="14" fill="#8b909d" stroke="#d5d8e0" stroke-width="0.6" />
-      {:else if inp.of === 'single_option'}
-        <rect x={ix} y={inp.boxY} width={iw} height="16" fill="#5b5f6a" stroke="#101114" stroke-width="1" />
-        <rect x={ix + 1} y={inp.boxY + 1} width={iw - 2} height="1" fill="#8c909c" />
-        {#if inp.options?.[0]}
-          {@const ow = measureLineWidth(inp.options[0])}
-          {@render renderSpans(inp.options[0].spans, ix + Math.max(4, Math.floor((iw - ow) / 2)), inp.boxY + 3, { shadow: true })}
+      {#if inp.of === 'text'}
+        {#if inp.label && inp.labelY !== null}
+          {@render renderSpans(inp.label.spans, ix, inp.labelY, { shadow: true })}
         {/if}
-      {:else}
-        <rect x={ix} y={inp.boxY} width={iw} height="16" fill="#0d0e11" stroke="#8a8f9c" stroke-width="1" />
+        <rect x={ix} y={inp.boxY} width={iw} height="20" fill="#0d0e11" stroke="#8a8f9c" stroke-width="1" />
+      {:else if inp.of === 'boolean'}
+        {@const lw = measureLineWidth(inp.label)}
+        {@const pairW = Math.min(dl.innerW, 17 + (inp.label ? 5 + lw : 0))}
+        {@const cx = Math.floor((size.viewW - pairW) / 2)}
+        <rect x={cx} y={inp.boxY + 2} width="16" height="16" fill="#101114" stroke="#8a8f9c" stroke-width="1" />
+        <path d={`M ${cx + 3.5} ${inp.boxY + 10} L ${cx + 6.5} ${inp.boxY + 13} L ${cx + 12.5} ${inp.boxY + 6.5}`} fill="none" stroke="#a6c875" stroke-width="1.6" />
+        {#if inp.label}
+          {@render renderSpans(inp.label.spans, cx + 21, inp.boxY + 5, { shadow: true })}
+        {/if}
+      {:else if inp.of === 'number_range'}
+        <!-- Slider: label (already includes value like "Fare: 3") centered INSIDE the 20px bar -->
+        {@const knobX = ix + Math.max(2, Math.floor(iw * 0.24))}
+        <rect x={ix} y={inp.boxY} width={iw} height="20" fill="#3a3d46" stroke="#101114" stroke-width="1" />
+        <rect x={ix + 1} y={inp.boxY + 1} width={iw - 2} height="1" fill="#2a2d34" />
+        <rect x={knobX} y={inp.boxY + 1} width="8" height="18" fill="#585c68" stroke="#22242a" stroke-width="0.6" />
+        <rect x={knobX + 1} y={inp.boxY + 1.5} width="6" height="1" fill="#858a99" />
+        <rect x={knobX + 1} y={inp.boxY + 17.5} width="6" height="1" fill="#373a42" />
+        {#if inp.label}
+          {@const lw = measureLineWidth(inp.label)}
+          <g clip-path={`url(#${uid}-inp-${ii})`}>
+            {@render renderSpans(inp.label.spans, ix + Math.max(4, Math.floor((iw - lw) / 2)), inp.boxY + 5, { shadow: true })}
+          </g>
+        {/if}
+      {:else if inp.of === 'single_option'}
+        <!-- Cycle button: "Label: Option" (e.g. "Boat: With a sail") centered INSIDE the 20px button -->
+        {@const opt = inp.options?.[0] ?? null}
+        {@const labelW = measureLineWidth(inp.label)}
+        {@const optW = measureLineWidth(opt)}
+        {@const hasBoth = Boolean(inp.label && opt)}
+        {@const sepW = hasBoth ? 7 : 0}
+        {@const totalW = labelW + sepW + optW}
+        {@const textStart = ix + Math.max(4, Math.floor((iw - totalW) / 2))}
+        <rect x={ix} y={inp.boxY} width={iw} height="20" fill="#5b5f6a" stroke="#101114" stroke-width="1" />
+        <rect x={ix + 1} y={inp.boxY + 1} width={iw - 2} height="1" fill="#8c909c" />
+        <rect x={ix + 1} y={inp.boxY + 18} width={iw - 2} height="1" fill="#3c3f46" />
+        <g clip-path={`url(#${uid}-inp-${ii})`}>
+          {#if inp.label}
+            {@render renderSpans(inp.label.spans, textStart, inp.boxY + 5, { shadow: true })}
+          {/if}
+          {#if hasBoth}
+            <text class="g-text" x={textStart + labelW + 1} y={inp.boxY + 13.5} fill="#3f3f3f">: </text>
+            <text class="g-text" x={textStart + labelW} y={inp.boxY + 12.5} fill="#ffffff">: </text>
+          {/if}
+          {#if opt}
+            {@render renderSpans(opt.spans, textStart + labelW + sepW, inp.boxY + 5, { shadow: true })}
+          {/if}
+        </g>
       {/if}
     {/each}
     {#each dl.buttons as btn, bi (bi)}
       {@const lw = measureLineWidth(btn.label)}
-      <rect x={btn.x} y={btn.y} width={btn.w} height="18" fill="#5e616a" stroke="#101114" stroke-width="1" />
+      <rect x={btn.x} y={btn.y} width={btn.w} height="20" fill="#5e616a" stroke="#101114" stroke-width="1" />
       <rect x={btn.x + 1} y={btn.y + 1} width={btn.w - 2} height="1" fill="#8e929d" />
-      <rect x={btn.x + 1} y={btn.y + 16} width={btn.w - 2} height="1" fill="#3c3f46" />
-      {@render renderSpans(btn.label.spans, btn.x + Math.max(3, Math.floor((btn.w - lw) / 2)), btn.y + 4, { shadow: true })}
+      <rect x={btn.x + 1} y={btn.y + 18} width={btn.w - 2} height="1" fill="#3c3f46" />
+      <g clip-path={`url(#${uid}-btn-${bi})`}>
+        {@render renderSpans(btn.label.spans, btn.x + Math.max(4, Math.floor((btn.w - lw) / 2)), btn.y + 5, { shadow: true })}
+      </g>
     {/each}
     {#if dl.exit}
       {@const ew = measureLineWidth(dl.exit.label)}
-      <rect x={dl.exit.x} y={dl.exit.y} width={dl.exit.w} height="18" fill="#50535b" stroke="#101114" stroke-width="1" />
+      <rect x={dl.exit.x} y={dl.exit.y} width={dl.exit.w} height="20" fill="#50535b" stroke="#101114" stroke-width="1" />
       <rect x={dl.exit.x + 1} y={dl.exit.y + 1} width={dl.exit.w - 2} height="1" fill="#7d818b" />
-      {@render renderSpans(dl.exit.label.spans, dl.exit.x + Math.max(3, Math.floor((dl.exit.w - ew) / 2)), dl.exit.y + 4, { shadow: true })}
+      <rect x={dl.exit.x + 1} y={dl.exit.y + 18} width={dl.exit.w - 2} height="1" fill="#35373d" />
+      <g clip-path={`url(#${uid}-exit)`}>
+        {@render renderSpans(dl.exit.label.spans, dl.exit.x + Math.max(4, Math.floor((dl.exit.w - ew) / 2)), dl.exit.y + 5, { shadow: true })}
+      </g>
     {/if}
 
   {:else if look.kind === 'advancement'}

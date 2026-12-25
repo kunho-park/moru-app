@@ -15,12 +15,12 @@ if (import.meta.env.DEV && (params.has('gallery') || params.has('sample'))) {
   const { default: DevGallery } = await import('./lib/workbench/DevGallery.svelte');
   mount(DevGallery, { target });
 } else {
+  const workbench = new WorkbenchState(createDesktopClient());
   const launch = await openLaunch({
-    store: webStorageLaunchStore(localStorage),
+    store: { ...webStorageLaunchStore(localStorage), writeIntroSeen: async () => workbench.saw('intro') },
     reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
     clock: performance,
   });
-  const workbench = new WorkbenchState(createDesktopClient());
   const connected = workbench.initialize();
 
   // `?ready=<ms>` (dev only) stands in for a slow core so the hold-on-logo path can be tried in a browser.

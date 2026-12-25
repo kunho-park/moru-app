@@ -22,7 +22,7 @@ If a thing has a wrong name wherever it comes up, don't correct its rows: say it
 - "Decided names" are binding in every row that means that thing. Names listed "where a row means that thing" are binding there and nowhere else. Only the grammar around a name changes.
 
 ## Tokens
-`{{COLOR}}`, `{{RESET}}`, `{{TAG}}`, `{{ARG}}`, `{{VAR}}`, `{{BR}}` and `\n` stand for what the game needs in its place. Every token of the source comes back in a row you correct, spelled the same and exactly as often, around the words it belongs to. Where these stand in another order in {target}, their tokens do too, numbers and all: that is right and nothing to correct. Where a row has `{{ARG}}` more than once and {target} needs the values in another order, number all of them by their place in the original: `{{ARG2}} … {{ARG1}}`.
+`{{COLOR}}`, `{{RESET}}`, `{{TAG}}`, `{{ARG}}`, `{{VAR}}`, `{{BR}}` and `\n` stand for what the game needs in its place. Every token of the source comes back in a row you correct, spelled the same and exactly as often, around the words it belongs to. Where these stand in another order in {target}, their tokens do too, numbers and all: that is right and nothing to correct. Several values of a row are numbered, and a number is always the same value: `{{ARG1}}` of `{{ARG2}}` has to say in {target} what it says in the source.
 
 ## Answer
 Only a JSON object with the rows you correct and the names you want changed. Of a row first quote the words of its translation that are wrong, or the words of its source that are left out, then say in a few words of {target} what is wrong with them, then write the whole row as it should be:

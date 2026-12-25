@@ -449,11 +449,16 @@ async fn a_throttled_submission_waits_without_spinning() {
     // The first submission is throttled. Once its wait is over, the next
     // carries one request and never ends, while the other waits its turn
     // in the queue: nothing for the driver to do meanwhile.
-    let ran = tokio::time::timeout(Duration::from_millis(400), async {
-        tokio::join!(slow.drive(&drive), calls)
-    })
-    .await;
-    assert!(ran.is_err());
+    let idle = async {
+        while *remote.submissions.lock().unwrap() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    tokio::select! {
+        _ = async { tokio::join!(slow.drive(&drive), calls) } => panic!("a submission ended"),
+        done = tokio::time::timeout(Duration::from_secs(30), idle) => done.unwrap(),
+    }
     assert_eq!(*remote.submissions.lock().unwrap(), 2);
     assert_eq!(slow.lock().queued.len(), 1);
     assert!(

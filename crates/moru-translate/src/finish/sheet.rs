@@ -7,7 +7,7 @@ use moru_core::entry::{TranslationFiller, translation_filler};
 use moru_core::glossary::LangPair;
 use moru_core::glossary::miner::clean_text;
 use moru_core::lines;
-use moru_core::placeholder::{self, Placeholder, ProtectedText};
+use moru_core::placeholder;
 use moru_core::quality::{self, Flaw, FlawKind, Line};
 use moru_core::validator::{IssueType, Validator, check_protected};
 use moru_core::world;
@@ -222,10 +222,7 @@ impl<'a> Sheet<'a> {
         // Some models write the codes themselves.
         if row.lines.is_empty()
             && placeholder::tokens(answer).next().is_none()
-            && validate::preserves_literals(
-                &placeholder::protect(row.source),
-                &placeholder::protect(answer),
-            )
+            && placeholder::has_same_codes(row.source, answer, false)
         {
             return Ok(answer.trim().to_owned());
         }
@@ -246,7 +243,7 @@ impl<'a> Sheet<'a> {
     /// source as the source's tokens.
     pub fn shown(&self, row: usize, text: &str) -> String {
         let shielded = self.rows[row].at.shield();
-        tokenized(&shielded, &lines::unframed(&shielded, text))
+        shielded.told(&lines::unframed(&shielded, text))
     }
 
     /// What the quality checks find in `text`.
@@ -333,46 +330,6 @@ fn joined(now: Vec<Current<'_>>) -> (Option<Cow<'_, str>>, Cow<'_, [String]>) {
     )
 }
 
-/// `text` with the codes it shares with `source` as that one's tokens. A
-/// code the source does not have stays as it is.
-fn tokenized(source: &ProtectedText, text: &str) -> String {
-    if placeholder::tokens(text).next().is_some() {
-        return text.to_owned();
-    }
-    let mut own = placeholder::shield(text);
-    if own.placeholders.is_empty() && !source.placeholders.is_empty() {
-        // Coloured letter by letter, unlike its source.
-        own = placeholder::protect(text);
-    }
-    let collapsed = source.collapsed_positional_arg();
-    let numbered = |code: &str| {
-        let collapsed = collapsed.as_ref()?;
-        let (place, conversion) = code.strip_prefix('%')?.split_once('$')?;
-        let place: usize = place.parse().ok()?;
-        (collapsed.literal[1..] == *conversion && place <= collapsed.occurrences)
-            .then(|| format!("{{{{ARG{place}}}}}"))
-    };
-    let mut left: Vec<&Placeholder> = source.placeholders.iter().rev().collect();
-    let mut out = String::with_capacity(own.protected.len());
-    let mut rest = own.protected.as_str();
-    for code in own.placeholders.iter().rev() {
-        let Some((before, after)) = rest.split_once(code.token.as_str()) else {
-            break;
-        };
-        out.push_str(before);
-        match left
-            .iter()
-            .position(|known| known.original == code.original)
-        {
-            Some(at) => out.push_str(&left.remove(at).token),
-            None => out.push_str(&numbered(&code.original).unwrap_or(code.original.clone())),
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
 /// What the checks say of a text.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Verdict {
@@ -448,31 +405,5 @@ impl Verdict {
             .chain(self.doubts.iter().map(|doubt| &doubt.message))
             .cloned()
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_model_sees_a_translation_with_the_tokens_of_its_source() {
-        let shown = |source: &str, text: &str| tokenized(&placeholder::shield(source), text);
-        assert_eq!(
-            shown("Bring an §6Ember Core§r, %s!", "§6불씨 코어§r, %s!"),
-            "{{COLOR}}불씨 코어{{RESET}}, {{ARG}}!"
-        );
-        // In another order, and with a colour of its own.
-        assert_eq!(
-            shown("§6Core§r of §cEmber", "§c불씨§r의 §6핵§l"),
-            "{{COLOR2}}불씨{{RESET}}의 {{COLOR1}}핵§l"
-        );
-        assert_eq!(
-            shown("Added %s to %s", "%2$s에 %1$s 추가"),
-            "{{ARG2}}에 {{ARG1}} 추가"
-        );
-        // An answer nobody could use has them already.
-        assert_eq!(shown("%s logs", "{{ARG}} {{ARG}}"), "{{ARG}} {{ARG}}");
-        assert_eq!(shown("plain", "그냥"), "그냥");
     }
 }

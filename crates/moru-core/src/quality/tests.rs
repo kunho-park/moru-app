@@ -621,8 +621,17 @@ fn the_same_name_translated_two_ways_is_found_and_other_things_are_not() {
         line("sign.6", "Level 3: 55 %", "레벨 3: 55 %"),
         line("sign.7", "F-101", "F-101"),
         line("sign.8", "F-102", "F-102"),
+        line("say.1", "Gate 1 opened.", "문 1이 열렸어요."),
+        line("say.2", "Gate 2 opened.", "문 2가 열렸어요."),
+        line("say.3", "Gate 3 opened.", "문 3을 열었어요."),
+        line("say.4", "Gate 4 opened.", "문 4를 열었어요."),
     ];
-    let found = [(2, expected("3열")), (5, expected("3단계: 55 %"))];
+    let found = [
+        (2, expected("3열")),
+        (5, expected("3단계: 55 %")),
+        (10, expected("문 3이 열렸어요.")),
+        (11, expected("문 4가 열렸어요.")),
+    ];
     assert_eq!(uneven("ko_kr", true, series), found);
     // `1 дом`, `2 дома`, `5 домов`.
     assert!(uneven("ru_ru", true, series).is_empty());

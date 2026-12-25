@@ -102,6 +102,7 @@ const words = {
   pictureEmpty: ['글자가 있는 그림이 없어요', 'No pictures with text', '文字のある画像はありません', '没有包含文字的图片'],
   pictureFilterAll: ['전체', 'All', 'すべて', '全部'],
   pictureFilterIssues: ['확인 필요', 'Needs attention', '要確認', '待核对'],
+  picturePlaceholder: ['번역 입력', 'Enter translation', '翻訳を入力', '输入译文'],
 } satisfies Record<string, readonly [string, string, string, string]>;
 export type ReviewCopy = Record<keyof typeof words, string>;
 const columns: Record<Locale, number> = {ko: 0, en: 1, ja: 2, 'zh-CN': 3};

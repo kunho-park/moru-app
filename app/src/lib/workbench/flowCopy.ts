@@ -440,6 +440,7 @@ const words = {
   revAllCheckedSub: ['전체 표에서 모든 번역 줄 확인 가능', 'Browse all lines in the table', '一覧表ですべての行を確認できます', '可在全部表格中浏览所有译文'],
   revFocusHint: ['K 그대로 · E 고치기 · ←→ 이동 · Ctrl+Z 되돌리기', 'K keep · E edit · ←→ move · Ctrl+Z undo', 'K そのまま · E 直す · ←→ 移動 · Ctrl+Z 戻す', 'K 保持 · E 修改 · ←→ 切换 · Ctrl+Z 撤销'],
   revKeyboardHint: ['↑↓ 이동 · Enter 편집 · Ctrl+Z 되돌리기', '↑↓ move · Enter edit · Ctrl+Z undo', '↑↓ 移動 · Enter 編集 · Ctrl+Z 戻す', '↑↓ 移动 · Enter 编辑 · Ctrl+Z 撤销'],
+  revPicturesHint: ['Enter 적용 · 그림 누르고 있으면 원본 · Ctrl+Z 되돌리기', 'Enter apply · Hold picture for original · Ctrl+Z undo', 'Enter 適用 · 長押しで原本 · Ctrl+Z 戻す', 'Enter 应用 · 按住图片看原图 · Ctrl+Z 撤销'],
   revMatchedTerms: ['이 줄의 용어', 'Terms in this line', 'この行の用語', '此行术语'],
   revNoMatchedTerms: ['겹치는 용어 없음', 'No matching terms', '一致する用語なし', '无匹配术语'],
 

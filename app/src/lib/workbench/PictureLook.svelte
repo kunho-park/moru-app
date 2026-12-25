@@ -12,8 +12,11 @@
     picture = null,
     locale,
     label = '',
+    heading = '',
+    badge = '',
     maxHeight = 420,
     compact = false,
+    embedded = false,
     deskBusy = false,
     showLeftSummary = true,
     onRetry,
@@ -22,8 +25,11 @@
     picture?: MapPicture | null;
     locale: Locale;
     label?: string;
+    heading?: string;
+    badge?: string;
     maxHeight?: number;
     compact?: boolean;
+    embedded?: boolean;
     deskBusy?: boolean;
     showLeftSummary?: boolean;
     onRetry?: () => void;
@@ -63,7 +69,8 @@
 
   let display = $derived.by(() => {
     if (!data) return null;
-    const availW = trayWidth > 40 ? trayWidth - (compact ? 16 : 24) : (compact ? 320 : 520);
+    const pad = embedded ? 28 : 16;
+    const availW = trayWidth > 40 ? trayWidth - pad : (compact ? 320 : 520);
     return pixelDisplaySize(data.width, data.height, availW, maxHeight, compact ? 3 : 4);
   });
 
@@ -90,24 +97,28 @@
   }
 </script>
 
-<div class={['pic-stage', { 'is-compact': compact }]}>
+<div class={['pic-stage', { 'is-compact': compact, 'is-embedded': embedded }]}>
   {#if data && status !== 'gone'}
     <div class="pic-bar">
       <div class="pic-bar-meta">
+        {#if heading}
+          <span class="pic-heading">{heading}</span>
+        {/if}
+        {#if badge}
+          <span class="pill">{badge}</span>
+        {/if}
         {#if !hasTranslation}
           <span class="pill">{t.pictureUntranslated}</span>
-        {:else if showingOriginal}
-          <span class="pill pill-cream">{t.pictureOriginal}</span>
-        {:else}
-          <span class="pill pill-sage">{t.pictureTranslated}</span>
         {/if}
 
-        <span class="pic-dims mono">
-          {num.format(data.width)} × {num.format(data.height)}
-          {#if display && display.zoom >= 2 && Number.isInteger(display.zoom)}
-            · {display.zoom}×
-          {/if}
-        </span>
+        {#if !heading}
+          <span class="pic-dims mono">
+            {num.format(data.width)} × {num.format(data.height)}
+            {#if display && display.zoom >= 2 && Number.isInteger(display.zoom)}
+              · {display.zoom}×
+            {/if}
+          </span>
+        {/if}
 
         {#if refreshing}
           <span class="pic-busy" role="status">
@@ -121,7 +132,7 @@
         <div class="pic-toggle" role="group" aria-label={t.pictureHoldOriginal}>
           <button
             type="button"
-            class={['pic-toggle-btn', { 'is-active': !showingOriginal }]}
+            class={['pic-toggle-btn', { 'is-active is-translated': !showingOriginal }]}
             aria-pressed={!showingOriginal}
             onclick={() => { toggledOriginal = false; holdingOriginal = false; }}
           >
@@ -129,7 +140,7 @@
           </button>
           <button
             type="button"
-            class={['pic-toggle-btn', { 'is-active': showingOriginal }]}
+            class={['pic-toggle-btn', { 'is-active is-original': showingOriginal }]}
             aria-pressed={showingOriginal}
             onclick={() => { toggledOriginal = true; holdingOriginal = false; }}
           >
@@ -255,6 +266,10 @@
     overflow: hidden;
     min-width: 0;
   }
+  .pic-stage.is-embedded {
+    border: none;
+    border-radius: 0;
+  }
 
   .pic-bar {
     display: flex;
@@ -266,7 +281,8 @@
     border-bottom: 1px solid var(--line-soft);
     background: var(--surface);
   }
-  .is-compact .pic-bar { padding: 6px 10px; }
+  .is-compact .pic-bar { padding: 6px 12px; }
+  .is-embedded .pic-bar { background: var(--bg-deep); padding: 8px 16px; }
 
   .pic-bar-meta {
     display: flex;
@@ -274,6 +290,11 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+  .pic-heading {
+    font-size: var(--fs-xs);
+    font-weight: 650;
+    color: var(--fg-muted);
   }
   .pic-dims {
     font-size: var(--fs-xs);
@@ -297,8 +318,9 @@
     gap: 2px;
     flex: none;
   }
+  .is-embedded .pic-toggle { background: var(--surface); }
   .pic-toggle-btn {
-    min-height: 36px;
+    min-height: 34px;
     padding: 0 11px;
     border-radius: 4px;
     font-size: var(--fs-xs);
@@ -306,21 +328,25 @@
     color: var(--fg-muted);
     white-space: nowrap;
   }
-  .is-compact .pic-toggle-btn { min-height: 34px; padding: 0 10px; }
   .pic-toggle-btn:hover { color: var(--fg); }
-  .pic-toggle-btn.is-active {
-    background: var(--surface-2);
-    color: var(--fg);
+  .pic-toggle-btn.is-active.is-translated {
+    background: var(--sage-soft);
+    color: var(--ok);
+  }
+  .pic-toggle-btn.is-active.is-original {
+    background: var(--cream-soft);
+    color: var(--cream);
   }
 
   .pic-tray {
     display: grid;
     place-items: center;
-    padding: 12px;
+    padding: 8px;
     min-width: 0;
     overflow: hidden;
   }
-  .is-compact .pic-tray { padding: 8px; }
+  .is-compact .pic-tray { padding: 10px 8px; }
+  .is-embedded .pic-tray { padding: 12px 14px; background: var(--bg-deep); }
 
   /* Subtle token-only checkerboard so transparent regions stay legible in dark and light themes. */
   .pic-canvas {
@@ -384,6 +410,7 @@
   .pic-empty.is-danger { background: var(--danger-soft); }
   .pic-empty.is-info { background: var(--info-soft); }
   .pic-empty :global(.info-ic) { color: var(--info); }
+  .pic-empty :global(details) { max-width: 100%; text-align: start; }
   .pic-empty-title { font-size: var(--fs-sm); font-weight: 620; color: var(--fg); }
 
   .pic-state-row {
@@ -398,12 +425,12 @@
     position: absolute;
     inset: 14px;
     border-radius: var(--radius-control);
-    background: var(--surface);
-    opacity: 0.45;
+    background: var(--line-soft);
+    opacity: 0.55;
     animation: picPulse 1.4s ease-in-out infinite;
   }
   @keyframes picPulse {
-    0%, 100% { opacity: 0.3; }
-    50% { opacity: 0.55; }
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 0.65; }
   }
 </style>

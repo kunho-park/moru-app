@@ -303,6 +303,7 @@
                   <textarea
                     class="text-input pic-line-input"
                     aria-label={`${fmt(t.pictureTitle, { n: num.format(index + 1) })} · ${lineIdx + 1}`}
+                    placeholder={t.picturePlaceholder}
                     rows={fieldRows(row)}
                     value={currentValue(row)}
                     disabled={!!d.busy}
@@ -426,10 +427,17 @@
 
   .pic-card-body {
     display: grid;
-    grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr);
-    gap: 18px;
-    padding: 16px;
+    grid-template-columns: minmax(0, 1.42fr) minmax(260px, 0.9fr);
+    gap: 14px;
+    padding: 14px 16px;
     align-items: start;
+  }
+  @media (max-width: 1020px) {
+    .pic-card-body {
+      grid-template-columns: minmax(0, 1.55fr) minmax(242px, 0.82fr);
+      gap: 12px;
+      padding: 12px;
+    }
   }
 
   .pic-card-visual { min-width: 0; }

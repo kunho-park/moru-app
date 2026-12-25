@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { BookOpen, Check, CircleAlert, Clock, Globe, HardDriveDownload, Image as ImageIcon, Info, LoaderCircle, MonitorCheck, Pause, Play, SlidersHorizontal, Square, TriangleAlert, WifiOff } from '@lucide/svelte';
+  import { BookOpen, Check, CircleAlert, Clock, Globe, HardDriveDownload, Info, LoaderCircle, MonitorCheck, Pause, Play, SlidersHorizontal, Square, TriangleAlert, WifiOff } from '@lucide/svelte';
   import { createSubscriber } from 'svelte/reactivity';
   import { copy as baseCopy } from './copy';
   import type { Flow, LiveLine, StageView } from './flow';
@@ -460,19 +460,25 @@
 
               <!-- Pictures reading stage -->
               {:else if work.at === 'pictures'}
-                <div class="stage-sheet">
-                  <div class="eyebrow">
-                    <ImageIcon size={14} aria-hidden="true" />
-                    <span>{stageLabel('pictures', t)}</span>
-                  </div>
-                  <div class="stage-pulse">
-                    <LoaderCircle size={16} class="spin" aria-hidden="true" />
-                    <span>
-                      {picturesStage && picturesStage.total > 0
-                        ? fmt(t.picturesReadingLabel, { done: num.format(picturesStage.done), total: num.format(picturesStage.total) })
-                        : work.job.pack.name}
+                <div class="stage-sheet pictures-sheet">
+                  <div class="pictures-sheet-head">
+                    <span class="stage-pulse">
+                      <LoaderCircle size={16} class="spin" aria-hidden="true" />
+                      <span>
+                        {picturesStage && picturesStage.total > 0
+                          ? fmt(t.picturesReadingLabel, { done: num.format(picturesStage.done), total: num.format(picturesStage.total) })
+                          : work.job.pack.name}
+                      </span>
                     </span>
+                    {#if picturesStage && picturesStage.total > 0}
+                      <span class="fact-line">{Math.round((picturesStage.done / picturesStage.total) * 100)}%</span>
+                    {/if}
                   </div>
+                  {#if picturesStage && picturesStage.total > 0}
+                    <div class="progress-track pic-stage-track">
+                      <div class="progress-fill" style:width={`${Math.min(100, Math.round((picturesStage.done / picturesStage.total) * 100))}%`}></div>
+                    </div>
+                  {/if}
                 </div>
 
               <!-- Terms stage before first translated line -->
@@ -690,6 +696,10 @@
   .stage-sheet:last-child { border-bottom: none; }
   .stage-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .stage-pulse { display: inline-flex; align-items: center; gap: 10px; font-size: var(--fs-sm); color: var(--fg-2); padding: 8px 0; }
+  .pictures-sheet { padding: 20px 18px; gap: 12px; }
+  .pictures-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .pictures-sheet .stage-pulse { padding: 0; font-weight: 560; color: var(--fg); }
+  .pic-stage-track { height: 6px; }
 
   .brief-block { display: flex; flex-direction: column; gap: 12px; }
   .brief-about { margin: 0; font-size: var(--fs-base); color: var(--fg); line-height: var(--leading-body); }

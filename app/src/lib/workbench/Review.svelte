@@ -264,7 +264,7 @@
         <span class="fact-line">
           <span>{wb.languagePair(job)}</span>
           <span class="fact-dot" aria-hidden="true"></span>
-          <span>{deskTab === 'focus' ? f.revFocusHint : f.revKeyboardHint}</span>
+          <span>{deskTab === 'focus' ? f.revFocusHint : deskTab === 'pictures' ? f.revPicturesHint : f.revKeyboardHint}</span>
         </span>
       </div>
 

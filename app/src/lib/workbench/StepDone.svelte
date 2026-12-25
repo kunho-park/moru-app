@@ -248,22 +248,17 @@
 
         {#if done.picture}
           <section class="plate done-picture" aria-label={t.donePictureTitle}>
-            <div class="preview-head done-picture-head">
-              <span class="eyebrow-xs">{t.donePictureTitle}</span>
-              {#if donePictures > 0}
-                <span class="pill">{fmt(t.stageUnitPictures, { n: num.format(donePictures) })}</span>
-              {/if}
-            </div>
-            <div class="done-picture-body">
-              <PictureLook
-                picture={done.picture}
-                {locale}
-                label={t.donePictureTitle}
-                maxHeight={220}
-                compact
-                showLeftSummary={false}
-              />
-            </div>
+            <PictureLook
+              picture={done.picture}
+              {locale}
+              label={t.donePictureTitle}
+              heading={t.donePictureTitle}
+              badge={donePictures > 0 ? fmt(t.stageUnitPictures, { n: num.format(donePictures) }) : ''}
+              maxHeight={200}
+              compact
+              embedded
+              showLeftSummary={false}
+            />
           </section>
         {/if}
 
@@ -488,8 +483,6 @@
   .stat-grid.cols-odd > :first-child { grid-column: 1 / -1; }
 
   .done-picture { overflow: hidden; display: flex; flex-direction: column; }
-  .done-picture-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .done-picture-body { padding: 10px; }
 
   .result-preview { overflow: hidden; display: flex; flex-direction: column; }
   .preview-head { padding: 10px 16px; border-bottom: 1px solid var(--line-soft); background: var(--bg-deep); }

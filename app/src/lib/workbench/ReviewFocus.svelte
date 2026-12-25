@@ -11,7 +11,7 @@
   import ReviewLook from './ReviewLook.svelte';
   import { reviewCopy } from './reviewCopy';
   import { rowLook } from './reviewLook';
-  import { leftByKey, pictureLeftReason } from './mapPictures';
+  import { leftByKey, pictureIdOf, pictureLeftReason } from './mapPictures';
   import { blocked, changeMessages, issueLines, placeholderParts, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
 
@@ -80,9 +80,11 @@
     if (!row) return { prev: null as ReviewRow | null, next: null as ReviewRow | null };
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
-    const idx = list.findIndex((item) => rowKey(item.id) === rowIdKey);
+    const pic = pictureIdOf(row.id);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
+    const idx = scope.findIndex((item) => rowKey(item.id) === rowIdKey);
     if (idx < 0) return { prev: null, next: null };
-    return { prev: list[idx - 1] ?? null, next: list[idx + 1] ?? null };
+    return { prev: scope[idx - 1] ?? null, next: scope[idx + 1] ?? null };
   });
 
   let reasons = $derived(
@@ -206,7 +208,9 @@
         <span class={['pill', row.status === 'failed' ? 'pill-danger' : 'pill-warn']}>
           {fmt(f.revLeftCount, { n: num.format(rows.length) })}
         </span>
-        <span class="focus-file truncate" title={row.id.file}>{d.places.get(row.id.file)?.name ?? mapList(row.id.file, wb.locale) ?? laneName(row.id.file, wb.locale)}</span>
+        <span class="focus-file truncate" title={row.id.file}>
+          {look?.kind === 'picture' ? look.label : (d.places.get(row.id.file)?.name ?? mapList(row.id.file, wb.locale) ?? laneName(row.id.file, wb.locale))}
+        </span>
       </div>
       <div class="focus-nav">
         <button type="button" class="icon-control quiet" aria-label={base.previous} disabled={rows.length <= 1 || !!d.busy}

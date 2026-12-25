@@ -103,10 +103,12 @@
   function neighbours(row: ReviewRow): { prev: ReviewRow | null; next: ReviewRow | null } {
     const list = fileIndex.get(row.id.file);
     if (!list) return { prev: null, next: null };
+    const pic = pictureIdOf(row.id);
+    const scope = pic ? list.filter((item) => pictureIdOf(item.id) === pic) : list;
     const k = rowKey(row.id);
-    const idx = list.findIndex((item) => rowKey(item.id) === k);
+    const idx = scope.findIndex((item) => rowKey(item.id) === k);
     if (idx < 0) return { prev: null, next: null };
-    return { prev: list[idx - 1] ?? null, next: list[idx + 1] ?? null };
+    return { prev: scope[idx - 1] ?? null, next: scope[idx + 1] ?? null };
   }
 
   function select(row: ReviewRow, checked: boolean, range: boolean) {
@@ -179,7 +181,11 @@
           {#if shut(group)}<ChevronRight size={15} aria-hidden="true" />{:else}<ChevronDown size={15} aria-hidden="true" />{/if}
           {#if picId}<ImageIcon size={14} class="cream-ic" aria-hidden="true" />{:else if mapMode || mapScene}<MapPin size={14} class="cream-ic" aria-hidden="true" />{/if}
           <strong>{title}</strong>
-          <code class="group-path" title={file}>{file}</code>
+          {#if picId}
+            <span class="group-meta">{fmt(t.rows, { n: wb.number(items.length) })}</span>
+          {:else}
+            <code class="group-path" title={file}>{file}</code>
+          {/if}
         </span>
         <span class="group-stats">
           {#if info?.failed}<span class="danger-text">{wb.text.failed} {wb.number(info.failed)}</span>{/if}
@@ -378,6 +384,7 @@
   .group-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
   .group-left strong { color: var(--fg); font-size: var(--fs-sm); font-weight: 650; flex: none; }
   .group-path { font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .group-meta { font-size: var(--fs-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   .group-stats { display: inline-flex; gap: 8px; flex: none; font-variant-numeric: tabular-nums; }
   .group-left :global(.cream-ic) { color: var(--cream); flex: none; }
 
@@ -427,13 +434,15 @@
   }
   .edit-area { min-height: 82px; resize: vertical; background: var(--bg-deep); }
   .editor-body { display: flex; flex-direction: column; gap: 10px; }
-  .editor-body.has-look { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(240px, 1fr); gap: 14px; align-items: start; }
+  .editor-body.has-look { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(280px, 1.08fr); gap: 14px; align-items: start; }
   .editor-look, .editor-fields { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
   .editor-warn, .editor-err { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: var(--radius-control); font-size: var(--fs-xs); color: var(--fg-2); }
   .editor-warn { background: var(--warn-soft); }
   .editor-err { background: var(--danger-soft); color: var(--danger); }
   .editor-warn :global(svg), .editor-err :global(svg) { flex: none; margin-top: 2px; }
-  .editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .editor-actions :global(.btn-sm) { padding: 0 11px; }
+  .editor-actions :global(.btn-ghost.btn-sm) { padding: 0 8px; }
   .editor-actions .end { margin-inline-start: auto; }
 
   .neighbour-line {

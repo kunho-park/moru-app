@@ -535,7 +535,11 @@ paths:
         metadata. Mod packs registered individually via /api/translations
         earn the standalone mod-upload points. Individual failures do not
         roll back successful mods; a mod whose file is refused is one of
-        them, with the RefusedUpload wording as its `error`.
+        them, with the RefusedUpload wording as its `error`. Since app 2.2 a
+        mod's `resource_pack` has a `moru.lock` at its top, with the rows of
+        its own files: a digest of the source text beside each translation,
+        and neither the modpack nor the model. A server that doesn't read it
+        leaves it where it is, as the game does.
       security: [{ apiToken: [] }]
       requestBody:
         required: true

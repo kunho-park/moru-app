@@ -431,7 +431,8 @@ fn a_pack_beside_a_map_goes_into_the_maps_own() {
 
             let out = tempfile::tempdir().unwrap();
             let copy = copy_to(&source, out.path(), "copy", |_, text| Some(loud(text)));
-            assert_eq!((copy.changed, copy.translated), (2, 3));
+            let covered = usize::from(own.is_some());
+            assert_eq!((copy.changed, copy.translated), (2, 3 - covered));
             let pack = std::fs::read(copy.path.join("resources.zip")).unwrap();
             let pack = members(pack);
             let lines = &pack["assets/castle/lang/ko_kr.json"];
@@ -443,11 +444,48 @@ fn a_pack_beside_a_map_goes_into_the_maps_own() {
             assert_eq!(pack.contains_key("pack.mcmeta"), own.is_none());
             let files = outputs(&found, |_, text| Some(loud(text)));
             let small = crate::world::pack(&source, &files, ("en_us", "ko_kr")).unwrap();
-            assert_eq!(small.translated, 2);
+            assert_eq!(small.translated, 2 - covered);
             let small = members(small.bytes);
             let about: serde_json::Value = serde_json::from_slice(&small["pack.mcmeta"]).unwrap();
             assert_eq!(about["pack"]["pack_format"], 9);
             assert!(small.contains_key("assets/castle/lang/ko_kr.json"));
         }
     }
+}
+
+#[test]
+fn a_line_the_map_has_untranslated_in_the_language_needs_a_copy() {
+    let world = lined(
+        4189,
+        "1.21.4",
+        &[
+            (
+                "assets/castle/lang/en_us.json",
+                br#"{"castle.gate":"The gate is open","castle.bell":"The bell rings","castle.moat":"Mind the moat"}"#,
+            ),
+            (
+                "assets/castle/lang/ko_kr.json",
+                br#"{"castle.gate":"The gate is open","castle.bell":"DONG"}"#,
+            ),
+        ],
+    );
+    // As a job has them: what the map says in the language itself is done.
+    let mut files = outputs(&scan(&world.root), |key, text| {
+        (key != "castle.bell").then(|| loud(text))
+    });
+    for file in &mut files {
+        if file.source.contains_key("castle.bell") {
+            let own = ("castle.bell".to_owned(), "DONG".to_owned());
+            file.full.extend([own]);
+        }
+    }
+    let pack = crate::world::pack(&world.root, &files, ("en_us", "ko_kr")).unwrap();
+    let lines = members(pack.bytes).remove("assets/castle/lang/ko_kr.json");
+    assert_eq!(
+        String::from_utf8(lines.unwrap()).unwrap(),
+        "{\n    \"castle.moat\": \"MIND THE MOAT\"\n}"
+    );
+    // All but the gate, whose line in the map's own pack is above any other.
+    let found = scan(&world.root).map.unwrap();
+    assert_eq!((pack.translated, found.pack_rows), (2, 2));
 }

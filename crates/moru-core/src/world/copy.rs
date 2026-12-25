@@ -21,7 +21,6 @@ use super::scan::{self, Kind, Piece, Scanned, Touched, World, beside, external_f
 use super::text::{Answers, Unit};
 use super::visit::Found;
 use crate::archive::{self, NewMember};
-use crate::handlers::extract_language_text;
 use crate::parallel::*;
 use crate::progress::{CopyStep, Observer, Tally};
 use crate::structured::datapack::structure;
@@ -708,19 +707,11 @@ fn resource_pack(
     let Changes { files, locales, .. } = changes;
     let (source, target) = locales;
     let letters = letters(files.iter());
-    let translated = |file: &FileOutput| {
-        let source = |key: &str| file.source.get(key);
-        let new = file.fresh.iter();
-        new.filter(|(key, text)| source(key) != Some(text)).count()
-    };
-    let mut count = 0;
     let mut shown = Shown::default();
+    let mut added = Vec::new();
     for (path, mut pack) in save.beside() {
-        let added = shown.add(save, (&path, &mut pack), files, locales, &letters);
-        count += added.into_iter().map(translated).sum::<usize>();
+        added.extend(shown.add(save, (&path, &mut pack), files, locales, &letters));
     }
-    let Shown { mut lines, fonts } = shown;
-    lines.retain(|_, (_, lines)| !lines.is_empty());
 
     let own = scan::resources(save);
     let path = match own {
@@ -741,7 +732,7 @@ fn resource_pack(
             return Ok(None);
         }
         Some(index) => save.reader().read(index).map_err(unreadable)?,
-        None if lines.is_empty() && fonts.is_empty() => return Ok(None),
+        None if shown.is_empty() => return Ok(None),
         None => archive::write_zip(&[NewMember {
             name: "pack.mcmeta",
             data: &lines::about(save, target),
@@ -754,6 +745,14 @@ fn resource_pack(
     let Ok(mut pack) = scan::open_pack(bytes) else {
         return Ok(None);
     };
+    shown.go_below(&mut pack, lines::format_of(save));
+    let is_new = |file: &FileOutput, key: &str| file.source.get(key) != file.fresh.get(key);
+    let new = added.iter().flat_map(|(name, file)| {
+        let keys = file.fresh.keys();
+        keys.filter(|key| is_new(file, key) && shown.has(name, key))
+    });
+    let mut count = new.count();
+    let Shown { mut lines, fonts } = shown;
     let mut contents = texts;
     if let Some(behind) = letters_behind(save.version) {
         let fonts = fonts.into_iter();
@@ -778,21 +777,18 @@ fn resource_pack(
         let bytes = scan::read_member(&mut pack, index).ok()?;
         Some(crate::text::decode(&bytes))
     };
-    // Where both have a line, the map shows its own.
-    for (name, (_, lines)) in &mut lines {
-        let own = text(name).and_then(|own| extract_language_text(name, &own).ok());
-        let own = own.unwrap_or_default();
-        lines.retain(|key, _| !own.contains_key(key));
-    }
     for (file, member) in outputs {
         let name = replace_locale_in_path(member, source, target, true);
         let (original, lines) = lines.entry(name).or_default();
         *original = text(member).ok_or_else(|| format!("world-changed: {member}"))?;
         let new = file.full.iter();
         lines.extend(new.map(|(key, text)| (key.clone(), text.clone())));
-        count += translated(file);
+        count += file.fresh.keys().filter(|key| is_new(file, key)).count();
     }
     for (name, (original, lines)) in lines {
+        if lines.is_empty() {
+            continue;
+        }
         let written = lines::written(&name, &original, &lines, text(&name).as_deref())
             .ok_or_else(|| format!("{name}: not a language file"))?;
         contents.insert(name, written.into_bytes());

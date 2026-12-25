@@ -55,7 +55,7 @@ pub use save::disk::{Cover, cover, holds_save, release};
 pub use save::{Storage, Stream};
 pub use scan::Unreadable;
 #[cfg(feature = "native")]
-pub(crate) use scan::drop_games_lines;
+pub(crate) use scan::{drop_games_lines, is_of_own_pack};
 pub use text::Refusal;
 
 /// What a scan tells about a map besides its rows.
@@ -69,8 +69,9 @@ pub struct MapInfo {
     pub chunks: usize,
     /// Places with text, by what holds it.
     pub sources: BTreeMap<&'static str, usize>,
-    /// Rows that are lines of the map's own language files: a resource pack
-    /// alone shows their translation, and all others need a copy of the map.
+    /// Rows whose translation a resource pack alone shows: lines of the map's
+    /// language files. All others need a copy of the map, and so do lines the
+    /// map's own pack has untranslated in the language itself.
     pub pack_rows: usize,
     pub unreadable: Unreadable,
     /// Text that stays in the source language whatever is translated.

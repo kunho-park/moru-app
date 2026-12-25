@@ -1185,6 +1185,13 @@ pub(super) fn read_member<R: io::Read + Seek>(
     Ok(bytes)
 }
 
+/// Whether the file at `path` is in the world's own resource pack.
+#[cfg(feature = "native")]
+pub(crate) fn is_of_own_pack(path: &str) -> bool {
+    let pack = crate::archive::split_member(path).map(|(pack, _)| pack);
+    pack.is_some_and(|pack| RESOURCES.contains(&pack))
+}
+
 /// Where the world's own resource pack goes in a version.
 pub(super) fn resources_path(version: i32) -> &'static str {
     RESOURCES[usize::from(version >= MOVED_RESOURCES)]

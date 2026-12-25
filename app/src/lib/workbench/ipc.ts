@@ -355,20 +355,20 @@ export type Look =
     kind: 'display'; width: number; line_height: number; align: 'left' | 'center' | 'right';
     background: string | null; opacity: number; shadow: boolean; see_through: boolean; lines: LookLine[];
   }
-  | { kind: 'name'; of: 'entity' | 'container'; id: string | null; line: LookLine }
+  | { kind: 'name'; of: 'entity' | 'container' | 'map'; id: string | null; line: LookLine }
   | { kind: 'chat'; width: number; line_height: number; lines: LookLine[] }
   | { kind: 'title'; title: LookLine | null; subtitle: LookLine | null }
   | { kind: 'action_bar'; line: LookLine }
   | { kind: 'boss_bar'; line: LookLine; color: string; overlay: string }
-  | { kind: 'sidebar'; title: LookLine | null; entries: { name: LookLine; score: LookLine | null }[]; line_height: number }
+  | { kind: 'sidebar'; title: LookLine | null; entries: { name: LookLine; score: LookLine | null }[]; width: number | null; line_height: number }
   | {
     kind: 'dialog'; title: LookLine | null;
     body: { item?: string; width: number; lines: LookLine[] }[];
     inputs: { of: 'text' | 'boolean' | 'single_option' | 'number_range'; width: number; label: LookLine | null; options?: LookLine[] }[];
     buttons: LookDialogButton[]; columns: number; exit?: LookDialogButton;
   }
-  | { kind: 'advancement'; frame: 'task' | 'goal' | 'challenge'; icon: string | null; title: LookLine[]; description: LookLine[]; width: number }
-  | { kind: 'tooltip'; line_height: number; lines: LookLine[] }
+  | { kind: 'advancement'; frame: 'task' | 'goal' | 'challenge'; icon: string | null; title: LookLine[]; description: LookLine[]; width: number; description_width: number }
+  | { kind: 'tooltip'; width: number; line_height: number; lines: LookLine[] }
   | { kind: 'text'; lines: LookLine[] };
 export type PlaceLook = {
   dimension?: string; at?: [number, number, number]; file?: string; line?: number;

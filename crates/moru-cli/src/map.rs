@@ -38,6 +38,23 @@ pub enum MapCommand {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// How a row looks where it stands in the game: a sign with its lines, a
+    /// page of a book, a message.
+    Look {
+        /// A world folder, or the zip a map is shared as.
+        map: PathBuf,
+        /// The row's list, as `scenes` names it: `signs/overworld`. Without
+        /// one every row of the map.
+        file: Option<String>,
+        /// The row's key there. Without one every row of the list.
+        key: Option<String>,
+        /// Its translation.
+        #[arg(long, requires = "key")]
+        text: Option<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Write a job's translation without the map, for others who have it.
     Patch {
         /// ID reported by `translate`.
@@ -66,6 +83,13 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
     match command {
         MapCommand::Scenes { map, source, json } => scenes(&map, &source, json),
         MapCommand::Pictures { map, out } => write_pictures(&map, &out),
+        MapCommand::Look {
+            map,
+            file,
+            key,
+            text,
+            json,
+        } => crate::look::run(&map, file.as_deref(), key.as_deref(), text.as_deref(), json),
         MapCommand::Patch {
             job,
             data_dir: data,

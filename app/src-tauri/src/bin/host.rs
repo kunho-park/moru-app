@@ -7,8 +7,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
+use moru_desktop::{Draft, LauncherId};
 use moru_desktop::{Environment, FolderPurpose, Shell, Workbench, loopback_origin};
 use moru_desktop::{FinishStep, Order, SeenPrice};
 use moru_desktop::{PictureMode, PictureRegion};
@@ -244,6 +244,12 @@ enum Command {
     MapPicture {
         id: String,
         picture: String,
+    },
+    MapLook {
+        id: String,
+        file: String,
+        key: String,
+        texts: Vec<Draft>,
     },
     PatchSettings {
         patch: serde_json::Map<String, serde_json::Value>,
@@ -663,6 +669,12 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
         MapPicture { id, picture } => reply.finish(backend.map_picture(id, picture).await),
+        MapLook {
+            id,
+            file,
+            key,
+            texts,
+        } => reply.finish(backend.map_look(id, file, key, texts).await),
         PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)

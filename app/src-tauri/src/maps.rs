@@ -14,9 +14,11 @@ use serde::Serialize;
 use crate::locations::{DirectoryGrant, InstanceMetadata, NAME_UNITS, label, thumbnail};
 use crate::{FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
 
+mod looks;
 mod pictures;
 mod shared;
 
+pub(crate) use looks::Kept as KeptLooks;
 pub(crate) use pictures::Kept as KeptGallery;
 pub use pictures::MapPicture;
 pub use shared::SharedMap;

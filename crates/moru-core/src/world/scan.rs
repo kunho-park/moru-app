@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::document::{Edits, Text};
 use super::graph::{Graph, line};
+use super::look::sketch::Sketches;
 use super::nbt::Tag;
 use super::patch::mark;
 use super::pictures::Framings;
@@ -124,11 +125,22 @@ impl Unreadable {
     }
 }
 
+/// What is asked of a scan besides the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    Rows,
+    Scenes,
+    /// The first places of each row.
+    Places,
+}
+
 pub(super) struct Scanned {
     pub plan: Plan,
     pub resources: Resources,
     /// Empty unless they were asked for.
     pub scenes: Vec<Scene>,
+    /// The first places of each row, when they were asked for.
+    pub places: Vec<Vec<SiteId>>,
     /// Of its functions, commands and signs, which stay the same however long
     /// someone plays.
     pub marks: BTreeSet<u128>,
@@ -331,6 +343,8 @@ pub(super) struct Piece<'d> {
     pub version: i32,
     /// The document, and the chunk of it.
     pub id: SiteId,
+    /// Keep how its places look.
+    pub looks: bool,
 }
 
 impl Piece<'_> {
@@ -339,6 +353,7 @@ impl Piece<'_> {
         let new = |version, lane, role| {
             let mut visitor = Visitor::new(answers, version, lane, role);
             visitor.of_document(self.id);
+            visitor.found.sketches = self.looks.then(Sketches::default);
             visitor
         };
         match self.kind {
@@ -489,6 +504,7 @@ impl Piece<'_> {
         };
         let mut visitor = Visitor::new(answers, version, lane, role);
         visitor.of_document(self.id);
+        visitor.found.sketches = self.looks.then(Sketches::default);
         visitor.commands_of(self.version);
         match self.kind {
             Kind::Region { .. } => {}
@@ -722,10 +738,13 @@ fn turned_off(found: &[FoundIn]) -> Vec<Left> {
     rows.chain(left).collect()
 }
 
+/// As many places of a row as [`Asked::Places`] gets.
+const FIRST: usize = 4;
+
 pub(super) fn scan<O: Observer>(
     save: &Save,
     mut resources: Resources,
-    scened: bool,
+    asked: Asked,
     observer: &O,
 ) -> Result<Scanned, ControlledScanError> {
     let documents = documents(save);
@@ -770,14 +789,20 @@ pub(super) fn scan<O: Observer>(
     typed::settle(&mut all.found);
     typed::settle(&mut off.found);
     let blind = all.unreadable.chunks() > 0;
+    let scened = asked == Asked::Scenes;
     let (mut plan, scenes) = planned(&all.found, &resources.textures, blind, scened);
     if !off.found.is_empty() {
         plan.left.extend(turned_off(&off.found));
     }
+    let site = |(document, index): &SiteRef| all.found[*document].found.sites[*index].id;
+    let places = plan.places.iter().filter(|_| asked == Asked::Places);
+    let places = places.map(|places| places.iter().take(FIRST).map(site).collect());
+    let places = places.collect();
     Ok(Scanned {
         plan,
         resources,
         scenes,
+        places,
         marks: all.marks,
         touched: all.touched,
         unreadable: all.unreadable,
@@ -900,6 +925,7 @@ fn one(
         path: own.unwrap_or(path),
         version,
         id: document.id(),
+        looks: false,
     };
     if document.kind == Kind::Function {
         read.marks.insert(mark(b"func", bytes));
@@ -942,6 +968,7 @@ fn region_file<O: Observer>(
                 chunk,
                 ..document.id()
             },
+            looks: false,
         };
         Ok::<_, ControlledScanError>(nbt.and_then(|nbt| {
             if !observer.wants(nbt) {

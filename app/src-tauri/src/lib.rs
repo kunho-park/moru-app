@@ -65,6 +65,8 @@ pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
 };
+pub use moru_core::world::look::RowLook;
+pub use moru_runtime::looks::Draft;
 pub use opening::{DropEvent, FromZip};
 pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 pub use play::Play;
@@ -435,6 +437,7 @@ struct Inner {
     scanned: Mutex<Option<jobs::Scanned>>,
     map_patch: maps::KeptPatch,
     gallery: maps::KeptGallery,
+    looks: maps::KeptLooks,
     keeper: jobs::Keeper,
     finishing: jobs::Finishing,
     logs: logs::Logs,
@@ -532,6 +535,7 @@ impl Workbench {
             scanned: Mutex::new(None),
             map_patch: Mutex::default(),
             gallery: Mutex::default(),
+            looks: Mutex::default(),
             keeper: Default::default(),
             finishing: Default::default(),
             starting: Mutex::new(()),

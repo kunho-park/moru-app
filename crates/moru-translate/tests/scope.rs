@@ -552,3 +552,120 @@ async fn review_sees_only_the_scope_and_its_fixes_survive_a_later_run() {
         assert!(withheld.is_empty());
     }
 }
+
+#[test]
+fn a_map_goes_one_way_or_the_other() {
+    use moru_core::world::MapWay;
+    use moru_translate::LaneFile;
+    use moru_translate::scope::{usual_way, ways};
+    let lane = |path: &str, source: &[(&str, &str)], existing: &[(&str, &str)]| {
+        let entries = |rows: &[(&str, &str)]| {
+            let rows = rows.iter();
+            rows.map(|(key, text)| (key.to_string(), text.to_string()))
+                .collect()
+        };
+        LaneFile {
+            path: path.to_owned(),
+            handler: String::new(),
+            namespace: String::new(),
+            source: entries(source),
+            existing: entries(existing),
+        }
+    };
+    let function = lane(
+        "level.dat!/functions/p/p",
+        &[("f#1.say", "Welcome to the keep")],
+        &[],
+    );
+    // The map's own pack has one line in the language, and one as it was.
+    let lines = [
+        ("castle.gate", "The gate is open"),
+        ("castle.bell", "The bell rings"),
+        ("castle.moat", "Mind the moat"),
+    ];
+    let own = [
+        ("castle.bell", "The bell rings"),
+        ("castle.moat", "해자 조심"),
+    ];
+    let language = lane("resources.zip!/assets/castle/lang/en_us.json", &lines, &own);
+    let files = vec![function.clone(), language.clone()];
+    let all = |chosen, pictures: &[&str]| {
+        let [pack, copy] = ways(&files, pictures.iter().copied(), "ko_kr", chosen);
+        assert_eq!((copy.lines, copy.stays.len(), copy.blocked), (3, 0, None));
+        let stays: Vec<(String, usize)> = pack.stays.into_iter().collect();
+        (pack.lines, stays, pack.blocked)
+    };
+    let stays = |lists: &[(&str, usize)]| -> Vec<(String, usize)> {
+        let lists = lists.iter();
+        lists
+            .map(|(list, lines)| (list.to_string(), *lines))
+            .collect()
+    };
+    assert_eq!(
+        all(false, &["level.dat!/pictures", "level.dat!/pictures"]),
+        (
+            1,
+            stays(&[("functions", 1), ("languages", 1), ("pictures", 2)]),
+            None
+        )
+    );
+    // Above a pack a player chose there is room for another.
+    assert_eq!(all(true, &[]), (2, stays(&[("functions", 1)]), None));
+
+    let part = |way, map_pack: Option<&str>| {
+        let mut options = JobOptions {
+            scope: Some(Scope {
+                way,
+                ..Scope::default()
+            }),
+            map_pack: map_pack.map(str::to_owned),
+            ..JobOptions::default()
+        };
+        let parted = scope::part(&[], "ko_kr", &mut options, files.clone(), Vec::new());
+        (parted, options.left_out)
+    };
+    let (parted, left_out) = part(MapWay::Pack, None);
+    let taken = [
+        ("castle.gate", "The gate is open"),
+        ("castle.moat", "Mind the moat"),
+    ];
+    let taken = lane("resources.zip!/assets/castle/lang/en_us.json", &taken, &own);
+    assert_eq!(parted.files, [taken]);
+    assert_eq!(parted.left, [function.clone(), language.clone()]);
+    assert_eq!(
+        (left_out.files, left_out.entries, left_out.lines),
+        (2, 2, 2)
+    );
+    let (parted, left_out) = part(MapWay::Pack, Some("Castle.zip"));
+    assert_eq!(parted.files, [language]);
+    assert_eq!((left_out.files, left_out.lines), (1, 1));
+    let (parted, left_out) = part(MapWay::Copy, None);
+    assert_eq!((parted.files, left_out.is_empty()), (files.clone(), true));
+
+    // One is within the other, never the other way round.
+    let scope = |way| Scope {
+        way,
+        ..Scope::default()
+    };
+    assert!(scope(MapWay::Pack).within(&scope(MapWay::Copy)));
+    assert!(!scope(MapWay::Copy).within(&scope(MapWay::Pack)));
+    assert_eq!(serde_json::to_string(&scope(MapWay::Copy)).unwrap(), "{}");
+    assert_eq!(
+        serde_json::to_string(&scope(MapWay::Pack)).unwrap(),
+        r#"{"way":"pack"}"#
+    );
+
+    // A pack where that is all, and never where it is nothing.
+    let usual = |files: &[LaneFile]| {
+        let ways = ways(files, [], "ko_kr", false);
+        (usual_way(&ways), ways[0].blocked)
+    };
+    let gate = lane(
+        "resources.zip!/assets/castle/lang/en_us.json",
+        &lines[..1],
+        &[],
+    );
+    assert_eq!(usual(&[gate]), (MapWay::Pack, None));
+    assert_eq!(usual(&files), (MapWay::Copy, None));
+    assert_eq!(usual(&files[..1]), (MapWay::Copy, Some("pack-empty")));
+}

@@ -2,16 +2,16 @@
 //! come from there; which of them fit is read from the map itself, and the
 //! copy is written here.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use moru_core::glossary::LangPair;
+use moru_core::world::MapWay;
 use moru_core::world::patch::Patch;
 use moru_runtime::pictures::{SHARED_PATCH, shared_patch};
 use moru_translate::job::now_ms;
 use moru_translate::previous::Previous;
-use moru_translate::{JobDir, LaneFile};
+use moru_translate::{JobDir, LaneFile, Scope};
 use moru_web_client::{CancellationToken, MapCandidate, MapMatch, MapQuery, WebClient};
 use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout_at};
 use super::title;
 use crate::jobs::Scan;
 use crate::taken::{GONE, Taken};
-use crate::{Job, Workbench, blocking, detail};
+use crate::{Job, Selection, Workbench, blocking, detail};
 
 /// The person waits for this on the way to the start.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -43,6 +43,8 @@ pub struct SharedMap {
     /// Lines of this map it translates, of all there are to translate.
     pub lines: usize,
     pub of: usize,
+    /// [`MapWay::Pack`] when a resource pack alone shows all of it.
+    pub way: MapWay,
     pub author: Option<String>,
     pub downloads: u64,
 }
@@ -64,10 +66,9 @@ impl Workbench {
         {
             return Ok(None);
         }
-        let map = selection.path;
-        let (this, folder, own) = (self.clone(), map.clone(), pair.clone());
+        let (this, map, own) = (self.clone(), selection.clone(), pair.clone());
         let query = blocking(move || {
-            let fingerprint = this.with_scan(&folder, &own, |scan| {
+            let fingerprint = this.with_scan(map.source(), &own, |scan| {
                 let info = scan.map.as_ref();
                 info.map_or_else(String::new, |map| map.fingerprint.clone())
             })?;
@@ -75,7 +76,7 @@ impl Workbench {
                 target_lang: own.target,
                 source_lang: Some(own.source),
                 fingerprint: (!fingerprint.is_empty()).then_some(fingerprint),
-                name: title(&folder).map(|title| title.name),
+                name: title(&map.path).map(|title| title.name),
             })
         })
         .await?;
@@ -90,7 +91,7 @@ impl Workbench {
             .map_err(detail)?;
         let mut best: Option<SharedMap> = None;
         for candidate in found.into_iter().take(LOOKED_AT) {
-            let read = self.look_into(&web, candidate, &map, &pair);
+            let read = self.look_into(&web, candidate, &selection, &pair);
             let Ok(looked) = timeout_at(until, read).await else {
                 break;
             };
@@ -114,15 +115,15 @@ impl Workbench {
         &self,
         web: &WebClient,
         candidate: MapCandidate,
-        map: &Path,
+        map: &Selection,
         pair: &LangPair,
     ) -> Result<(SharedMap, Arc<Patch>), String> {
         let url = self.map_page(&candidate.url)?;
         let patch = read(web, &candidate.translation_id).await?;
-        let (this, map, pair) = (self.clone(), map.to_owned(), pair.clone());
+        let (this, map, pair) = (self.clone(), map.clone(), pair.clone());
         let theirs = patch.clone();
         let (lines, of) = blocking(move || {
-            this.with_scan(&map, &pair, |scan| {
+            this.with_scan(map.source(), &pair, |scan| {
                 let previous = kept_of(&theirs, scan, &pair);
                 (scan.kept_by(&previous, &pair.target), scan.counts().3)
             })
@@ -136,6 +137,7 @@ impl Workbench {
             exact: candidate.matched == MapMatch::Fingerprint,
             lines,
             of,
+            way: patch.way(),
             author: candidate.author,
             downloads: candidate.download_count,
         };
@@ -176,11 +178,16 @@ impl Workbench {
         let patch = self.map_patch(&id).await?;
         let this = self.clone();
         let job = blocking(move || {
+            // What a resource pack alone shows comes as one.
+            let scope = Scope {
+                way: patch.way(),
+                ..Scope::default()
+            };
             let scan = this
-                .scan_current(&selection.path, &pair, None, None, &|_| {})?
+                .scan_current(selection.source(), &pair, Some(&scope), None, &|_| {})?
                 .expect("uninterrupted scan");
             let rows = kept_of(&patch, &scan, &pair);
-            let id = this.keep_taken(&selection, pair, &scan, &rows, from)?;
+            let id = this.keep_taken(&selection, pair, &scan, scope, &rows, from)?;
             if !patch.pictures.is_empty() {
                 Self::start_from(&this.open_job(&id)?, &patch)?;
             }

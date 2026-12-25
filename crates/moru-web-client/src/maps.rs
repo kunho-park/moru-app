@@ -1,6 +1,7 @@
 //! Map translations (contract v11). What goes up is a patch: the translated
 //! rows and digests of their source text, never the text or the map.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -38,6 +39,10 @@ pub struct MapMetadata {
     pub fingerprint: String,
     /// Translated rows in the patch.
     pub rows: usize,
+    /// Pictures with translated words, when there are any. The patch has them
+    /// by map item, several to a picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<PublicModel>,
     /// What the run cost at API list prices.

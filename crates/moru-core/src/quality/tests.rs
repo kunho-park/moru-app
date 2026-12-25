@@ -680,3 +680,50 @@ fn a_word_that_only_looks_like_a_wrong_particle_is_left_alone() {
         "망치를 들고 열쇠는 두세요"
     );
 }
+
+#[test]
+fn values_in_the_wrong_place_are_seen() {
+    let turned = |source: &str, translated: &str| {
+        let found = found("ko_kr", source, translated, &[]);
+        found.iter().any(|(kind, _)| *kind == FlawKind::Value)
+    };
+    assert!(turned("Page %s of %s", "페이지 %s 중 %s"));
+    assert!(turned(
+        "Showing %d of %d recipes",
+        "제작법 %d개 중 %d개 표시"
+    ));
+    assert!(turned("%s out of %s players", "%s명 중 %s명"));
+    assert!(turned("Kicked %s from %s!", "%s에서 %s님을 추방했습니다!"));
+    assert!(turned(
+        "Removed enchantment %s from %s's item",
+        "%s의 아이템에서 마법 부여 %s을(를) 삭제했습니다"
+    ));
+    assert!(turned(
+        "%s was executed by %s using %s",
+        "%s이(가) %s을(를) 사용하여 %s에 의해 처형당했습니다"
+    ));
+    assert!(turned(
+        "The %s of %s is now %s.",
+        "%s의 %s이(가) 이제 %s입니다."
+    ));
+    assert!(!turned("Page %s of %s", "%2$s쪽 중 %1$s쪽"));
+    assert!(!turned("Moved from %s to %s", "%s에서 %s(으)로 옮겼습니다"));
+    assert!(!turned(
+        "%s was slain by %s",
+        "%s이(가) %s에게 살해당했습니다"
+    ));
+    assert!(!turned("%s's team of %s", "%s의 팀: %s"));
+    assert!(turned("%1$d of %2$d Channels", "%1$d의 %2$d 채널"));
+    assert!(!turned(
+        "%1$s was slain by %2$s's %3$s",
+        "%1$s은(는) %2$s의 %3$s에 의해 죽었습니다"
+    ));
+    assert!(!turned(
+        "%1$s was poisoned by %2$s using %3$s",
+        "%2$s이(가) %3$s을(를) 사용해 %1$s에게 독을 퍼뜨렸습니다"
+    ));
+    assert!(!turned("Page %s of %s", "%s / %s쪽"));
+    assert!(turned("%s, one of %s", "%s 중 하나인 %s"));
+    assert!(!turned("%s, one of %s", "%s: %s 중 하나"));
+    assert!(!turned("Sword of %s", "%s의 검"));
+}

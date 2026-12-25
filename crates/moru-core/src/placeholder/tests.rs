@@ -252,6 +252,102 @@ fn valueless_words_after_tag_name_read_as_prose() {
     );
 }
 
+// --- values as a model sees them ----------------------------------------------
+
+fn sent_and_back(source: &str, sent: &str, answer: &str, restored: &str) {
+    let shielded = shield(source);
+    assert_eq!(shielded.protected, sent);
+    assert_eq!(shielded.restore(answer).as_deref(), Ok(restored));
+    assert!(has_same_codes(source, restored, false), "{restored}");
+    // Read over later, it looks as the model wrote it.
+    assert_eq!(shielded.told(restored), answer);
+}
+
+#[test]
+fn values_in_another_order_say_which_they_are() {
+    sent_and_back(
+        "Page %s of %s",
+        "Page {{ARG1}} of {{ARG2}}",
+        "{{ARG2}}쪽 중 {{ARG1}}쪽",
+        "%2$s쪽 중 %1$s쪽",
+    );
+    sent_and_back(
+        "Page %s of %s",
+        "Page {{ARG1}} of {{ARG2}}",
+        "{{ARG1}} / {{ARG2}}쪽",
+        "%s / %s쪽",
+    );
+    sent_and_back(
+        "Last modified %d day ago by %s",
+        "Last modified {{ARG1}} day ago by {{ARG2}}",
+        "{{ARG2}}이(가) {{ARG1}}일 전에 고침",
+        "%2$s이(가) %1$d일 전에 고침",
+    );
+    sent_and_back(
+        "Heals %.1f of %,d (%s%%)",
+        "Heals {{ARG1}} of {{ARG2}} ({{ARG3}}%)",
+        "{{ARG2}} 중 {{ARG1}} 회복({{ARG3}}%)",
+        "%2$,d 중 %1$.1f 회복(%3$s%%)",
+    );
+    // One value alone, one the text numbers itself, and one it shows twice.
+    sent_and_back("Level %s", "Level {{ARG}}", "레벨 {{ARG}}", "레벨 %s");
+    sent_and_back(
+        "%1$s trusts %2$s, and %1$s knows",
+        "{{ARG1}} trusts {{ARG2}}, and {{ARG1}} knows",
+        "{{ARG2}}을(를) 믿는 {{ARG1}}, {{ARG1}}도 알아요",
+        "%2$s을(를) 믿는 %1$s, %1$s도 알아요",
+    );
+}
+
+#[test]
+fn each_line_counts_its_own_values() {
+    let lines = ["Took %s from %s", "Gave %s"];
+    let shielded = crate::lines::shield(&lines);
+    assert_eq!(
+        shielded.protected,
+        "Took {{ARG1}} from {{ARG2}}\nGave {{ARG3}}"
+    );
+    let answer = "{{ARG2}}에게서 {{ARG1}} 받음\n{{ARG3}} 줌";
+    let restored = shielded.restore(answer).unwrap();
+    assert_eq!(restored, "%2$s에게서 %1$s 받음\n%s 줌");
+    assert!(has_same_codes(&lines.join("\n"), &restored, true));
+    assert_eq!(shielded.told(&restored), answer);
+}
+
+#[test]
+fn values_turned_round_without_numbers_are_seen() {
+    let source = "Last modified %d day ago by %s";
+    let turned = "%s이(가) %d일 전에 고침";
+    assert!(!has_same_codes(source, turned, false));
+    assert_eq!(unreadable_format(source, turned), Some("%d"));
+    assert_eq!(
+        shield(source).told(turned),
+        "%s이(가) %d일 전에 고침",
+        "neither value is the one that stands there"
+    );
+    assert_eq!(unreadable_format(source, "%2$s이(가) %1$d일 전"), None);
+    // "10%,d" is prose, and a hundred percent of a word too.
+    assert_eq!(shield("+10%,decreases").protected, "+10%,decreases");
+}
+
+/// Codes as a model sees them in a translation that is there already.
+#[test]
+fn a_translation_is_told_in_the_tokens_of_its_source() {
+    let told = |source: &str, text: &str| shield(source).told(text);
+    assert_eq!(
+        told("Bring an §6Ember Core§r, %s!", "§6불씨 코어§r, %s!"),
+        "{{COLOR}}불씨 코어{{RESET}}, {{ARG}}!"
+    );
+    // In another order, and with a colour of its own.
+    assert_eq!(
+        told("§6Core§r of §cEmber", "§c불씨§r의 §6핵§l"),
+        "{{COLOR2}}불씨{{RESET}}의 {{COLOR1}}핵§l"
+    );
+    // An answer nobody could use has them already.
+    assert_eq!(told("%s logs", "{{ARG}} {{ARG}}"), "{{ARG}} {{ARG}}");
+    assert_eq!(told("plain", "그냥"), "그냥");
+}
+
 // --- collapsed positional arguments ------------------------------------------
 
 #[test]
@@ -686,26 +782,30 @@ fn a_title_coloured_letter_by_letter_goes_out_bare_and_comes_back_coloured() {
     for source in [
         "&cEmber &6Core &7of &fAsh",
         "§aYes§r / §cNo§r",
-        "&a%s&b/&c%s",
+        "&a%s&b/&cMax",
     ] {
-        assert_eq!(shield(source), protect(source), "{source}");
+        assert_eq!(
+            shield(source).protected,
+            protect(source).protected,
+            "{source}"
+        );
     }
 }
 
 #[test]
 fn a_model_reads_the_percent_sign_a_player_does() {
     let text = shield("Heals %s%% of %s, up to 50%%");
-    assert_eq!(text.protected, "Heals {{ARG}}% of {{ARG}}, up to 50%");
+    assert_eq!(text.protected, "Heals {{ARG1}}% of {{ARG2}}, up to 50%");
     assert_eq!(
         text.restore("최대 50%까지 {{ARG2}}의 {{ARG1}}%를 회복")
             .unwrap(),
         "최대 50%%까지 %2$s의 %1$s%%를 회복"
     );
     // One too few would leave the game with a broken format.
-    assert!(text.restore("{{ARG}}의 {{ARG}}%를 회복").is_err());
+    assert!(text.restore("{{ARG1}}의 {{ARG2}}%를 회복").is_err());
     // A lone sign could not be told from a doubled one.
     let mixed = "Heals %s%% (50% more)";
-    assert_eq!(shield(mixed), protect(mixed));
+    assert_eq!(shield(mixed).protected, protect(mixed).protected);
 }
 
 #[test]
@@ -725,11 +825,13 @@ fn a_percent_sign_that_is_no_value_breaks_a_line_with_values() {
     assert_eq!(unreadable_format("%s of %s", "%2$d의 %1$s"), Some("%2$d"));
     assert_eq!(unreadable_format("%s percent", "%s% 증가"), Some("%"));
     assert_eq!(unreadable_format("%s percent", "%s % pendant"), Some("%"));
+    assert_eq!(unreadable_format("%.1f of %d", "%d 중 %.1f"), Some("%d"));
     for (source, target) in [
         (points, "+%s퍼센트포인트"),
         (points, "%1$s, 50%% 더"),
         ("%s% faster", "%s% 더 빠르게"),
-        ("%.1f of %d", "%d 중 %.1f"),
+        ("%.1f of %d", "%2$d 중 %1$.1f"),
+        ("%.1f of %s", "%s 중 %s"),
         // As the source has it, and a text without values.
         ("%d of %s", "%2$s의 %1$s, %d"),
         ("%d of %d", "%2$d의 %1$d"),

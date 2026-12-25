@@ -104,6 +104,8 @@ pub(crate) enum Need {
     Model,
     /// The pack's folder is gone or was replaced.
     Folder,
+    /// The resource pack that was chosen for the map is.
+    MapPack,
     /// The pack is another version now.
     Version,
     /// Nothing in it is left to translate.
@@ -138,7 +140,8 @@ impl Need {
             "approval-needed" | "price-unseen" => Need::Approval,
             "version-changed" => Need::Version,
             "folder-gone" => Need::Folder,
-            "nothing-to-translate" => Need::Nothing,
+            "map-pack-gone" | "map-pack-invalid" | "map-pack-large" => Need::MapPack,
+            "nothing-to-translate" | "pack-empty" => Need::Nothing,
             "key-missing" => Need::SignIn,
             "model-unknown" | "signin-model" => Need::Model,
             // No known cause may be a busy computer: worth another try.

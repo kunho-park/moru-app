@@ -5,13 +5,15 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek};
-#[cfg(feature = "native")]
-use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zip::ZipArchive;
 
+use super::plan::{ROWS_ROOT, is_rows};
 use super::resources::{is_own_font, with_letters};
+#[cfg(feature = "native")]
+use super::save::disk::MapSource;
 use super::save::{Archive, Save};
 use super::scan;
 use crate::archive;
@@ -19,6 +21,46 @@ use crate::handlers::extract_language_text;
 use crate::mcmeta::{self, DEFAULT_PACK_FORMAT, pack_format_for_minecraft_version, pack_metadata};
 use crate::parsers::{Entries, json};
 use crate::translated::{FileOutput, language_file, replace_locale_in_path};
+
+/// How a map's translation gets to whoever plays it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapWay {
+    /// In a copy of the map, with everything it says.
+    #[default]
+    Copy,
+    /// As a resource pack with what that alone can show. The map stays as it
+    /// is.
+    Pack,
+}
+
+impl MapWay {
+    pub fn is_copy(&self) -> bool {
+        *self == MapWay::Copy
+    }
+}
+
+/// Whether only a copy of the map shows a translation of `text`, a row of the
+/// file at `path`: it stands in the map itself, or the map's own pack has it
+/// untranslated in the language, where it says `own`, and that pack is above
+/// any other. A pack that was `chosen` for the map is a player's, as others.
+pub fn needs_copy(path: &str, text: &str, own: Option<&str>, chosen: bool) -> bool {
+    let covered = || own.is_some_and(|own| own == text || own.trim().is_empty());
+    let of_own_pack = || {
+        let pack = archive::split_member(path).map(|(pack, _)| pack);
+        pack.is_some_and(|pack| scan::RESOURCES.contains(&pack))
+    };
+    is_rows(path) || (!chosen && covered() && of_own_pack())
+}
+
+/// The list that the rows at `path` are in, as people see them: `signs` for
+/// `level.dat!/signs/overworld`, and `languages` for a language file.
+pub fn list_of(path: &str) -> &str {
+    let list = path.strip_prefix(ROWS_ROOT);
+    list.map_or("languages", |list| {
+        list.split_once('/').map_or(list, |(list, _)| list)
+    })
+}
 
 /// The lines of a map's translation as a resource pack.
 #[cfg(feature = "native")]
@@ -32,37 +74,38 @@ pub struct LinePack {
 }
 
 /// A pack with what `files` translate of the language files that the map at
-/// `source` has, in it or beside it. The rest of them stands in the map and
-/// needs a copy of it.
+/// `source` has, in it, beside it or in the pack that was chosen for it. The
+/// rest of them stands in the map and needs a copy of it.
 #[cfg(feature = "native")]
-pub fn pack(
-    source: &Path,
+pub fn pack<'m>(
+    source: impl Into<MapSource<'m>>,
     files: &[FileOutput],
     locales: (&str, &str),
 ) -> Result<LinePack, String> {
-    use super::save::{Held, Storage};
+    use super::save::Storage;
     use crate::archive::NewMember;
 
-    let save = Save::open(source)?;
+    let save = Save::of(source.into())?;
     let mut packs = save.beside();
     let own = scan::resources(&save);
     if let Some(index) = own {
         let path = &save.files[index].path;
-        let bytes = save.reader().read(index).map(Held::from);
+        let bytes = save.reader().pack(index);
         let own = bytes.and_then(|bytes| (&bytes as &dyn Storage).archive());
         let own = own.map_err(|error| format!("{path}: {error}"))?;
         packs.push((path.clone(), own));
     }
-    let lines = files
-        .iter()
-        .filter(|file| !super::is_rows(&file.source_path));
+    let lines = files.iter().filter(|file| !is_rows(&file.source_path));
     let letters = super::copy::letters(lines);
     let mut shown = Shown::default();
     let mut added = Vec::new();
     for (path, pack) in &mut packs {
         added.extend(shown.add(&save, (path, pack), files, locales, &letters));
     }
-    if let Some((_, own)) = packs.last_mut().filter(|_| own.is_some()) {
+    // A pack that was chosen is among the player's others, and this one goes
+    // above them.
+    let covers = own.is_some() && save.chosen_pack().is_none();
+    if let Some((_, own)) = packs.last_mut().filter(|_| covers) {
         shown.go_below(own, format_of(&save));
     }
     // What is no line of this translation is one the map has.
@@ -238,32 +281,47 @@ fn below<'m>(member: &'m str, layer: &str) -> Option<&'m str> {
 /// The folders the files of a pack are in, each above the one before: its
 /// own, and those of its overlays for packs of `format`.
 fn layers<R: Read + Seek>(pack: &mut ZipArchive<R>, format: u32) -> Vec<String> {
-    let index = pack.index_for_name("pack.mcmeta");
-    let about = index.and_then(|index| scan::read_member(pack, index).ok());
-    let about = about.map(|about| json::load_json_content(&crate::text::decode(&about)));
-    let about = Value::Object(about.and_then(Result::ok).unwrap_or_default());
+    let about = said(pack);
     let overlays = about["overlays"]["entries"].as_array();
     let overlays = overlays.into_iter().flatten();
-    let overlays = overlays.filter(|overlay| suits(overlay, format));
+    let overlays = overlays.filter(|overlay| suits(overlay, &overlay["formats"], format));
     let folders = overlays.filter_map(|overlay| overlay["directory"].as_str());
     let own = std::iter::once(String::new());
     own.chain(folders.map(|folder| format!("{folder}/")))
         .collect()
 }
 
-/// Whether an overlay says it is for `format`: `[42, 45]`, `42`, or
-/// `{"min_inclusive": 42, "max_inclusive": 45}`, and since Java 1.21.9 two
-/// fields, where `[69, 1]` is a format with its minor version.
-fn suits(overlay: &Value, format: u32) -> bool {
-    let formats = &overlay["formats"];
+/// Whether `pack` says it is for the release that saved the map.
+pub(super) fn fits<R: Read + Seek>(pack: &mut ZipArchive<R>, save: &Save) -> bool {
+    let about = &said(pack)["pack"];
+    let formats = match &about["supported_formats"] {
+        Value::Null => &about["pack_format"],
+        formats => formats,
+    };
+    suits(about, formats, format_of(save))
+}
+
+/// What a pack's `pack.mcmeta` says.
+fn said<R: Read + Seek>(pack: &mut ZipArchive<R>) -> Value {
+    let index = pack.index_for_name("pack.mcmeta");
+    let about = index.and_then(|index| scan::read_member(pack, index).ok());
+    let about = about.map(|about| json::load_json_content(&crate::text::decode(&about)));
+    Value::Object(about.and_then(Result::ok).unwrap_or_default())
+}
+
+/// Whether an overlay or a pack says it is for `format`: `formats` is
+/// `[42, 45]`, `42` or `{"min_inclusive": 42, "max_inclusive": 45}`, and since
+/// Java 1.21.9 there are two fields instead, where `[69, 1]` is a format with
+/// its minor version.
+fn suits(about: &Value, formats: &Value, format: u32) -> bool {
     let major = |bound: &Value| bound.as_u64().or_else(|| bound[0].as_u64());
-    let (from, to) = match &overlay["min_format"] {
+    let (from, to) = match &about["min_format"] {
         Value::Null => match formats {
             Value::Array(range) => (range.first(), range.get(1)),
             Value::Object(range) => (range.get("min_inclusive"), range.get("max_inclusive")),
             one => (Some(one), Some(one)),
         },
-        from => (Some(from), Some(&overlay["max_format"])),
+        from => (Some(from), Some(&about["max_format"])),
     };
     let bounds = from.and_then(major).zip(to.and_then(major));
     bounds.is_some_and(|(from, to)| (from..=to).contains(&u64::from(format)))

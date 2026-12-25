@@ -535,7 +535,11 @@ paths:
         metadata. Mod packs registered individually via /api/translations
         earn the standalone mod-upload points. Individual failures do not
         roll back successful mods; a mod whose file is refused is one of
-        them, with the RefusedUpload wording as its `error`.
+        them, with the RefusedUpload wording as its `error`. Since app 2.2 a
+        mod's `resource_pack` has a `moru.lock` at its top, with the rows of
+        its own files: a digest of the source text beside each translation,
+        and neither the modpack nor the model. A server that doesn't read it
+        leaves it where it is, as the game does.
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -1282,6 +1286,13 @@ components:
           type: integer
           minimum: 1
           description: v11, required with a map_patch - translated rows in it, the words in pictures among them
+        pictures:
+          type: integer
+          minimum: 1
+          description: >-
+            since app 2.2, only when there are any - pictures with translated
+            words, as the app shows them; the patch has them by map item,
+            several to a picture
         model:
           type: string
           maxLength: 100
@@ -1322,6 +1333,14 @@ components:
         target_lang: { type: string }
         model: { type: [string, "null"], description: maker/model }
         rows: { type: integer, description: translated rows in the patch }
+        way:
+          type: string
+          enum: [pack, copy]
+          description: >-
+            Since app 2.2, and read from the patch by the server: `pack` when a
+            resource pack alone shows all of it (no row of the map's own lists,
+            `level.dat!/...`, and no picture), `copy` when it needs a copy of
+            the map. More may follow; one a reader doesn't know is a `copy`.
         author: { type: [string, "null"], description: uploader's name; null without an account }
         download_count: { type: integer }
         updated_at: { type: string, format: date-time, description: when the patch last changed }

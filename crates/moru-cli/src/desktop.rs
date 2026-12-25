@@ -317,7 +317,7 @@ fn path_kind(id: &str, name: &str) -> ToolKind {
     match (id, name) {
         (_, "data_dir") | ("golden check", "dir") | ("scan", "cache_dir") => ToolKind::Folder,
         // A map can be the zip it was shared as.
-        (_, "modpack_root") | ("scan", "modpack_path") => ToolKind::FileOrFolder,
+        (_, "modpack_root" | "resource_pack") | ("scan", "modpack_path") => ToolKind::FileOrFolder,
         ("bench make-pack" | "bench make-map", "dir") | ("export" | "review export", "out") => {
             ToolKind::OutputFolder
         }

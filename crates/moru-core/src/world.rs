@@ -50,13 +50,15 @@ use {copy::Changes, pictures::MapTile, resources::Resources, save::Save, scan::A
 pub use copy::Copied;
 #[cfg(feature = "native")]
 pub use lines::{LinePack, pack};
+pub use lines::{MapWay, list_of, needs_copy};
 pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
+pub use resources::MapPack;
 #[cfg(feature = "native")]
-pub use save::disk::{Cover, cover, holds_save, release};
+pub use save::disk::{Cover, MapSource, check_pack, cover, holds_save, release};
 pub use save::{Storage, Stream};
 pub use scan::Unreadable;
 #[cfg(feature = "native")]
-pub(crate) use scan::{drop_games_lines, is_of_own_pack};
+pub(crate) use scan::drop_games_lines;
 pub use text::Refusal;
 
 /// What a scan tells about a map besides its rows.
@@ -71,9 +73,14 @@ pub struct MapInfo {
     /// Places with text, by what holds it.
     pub sources: BTreeMap<&'static str, usize>,
     /// Rows whose translation a resource pack alone shows: lines of the map's
-    /// language files. All others need a copy of the map, and so do lines the
-    /// map's own pack has untranslated in the language itself.
+    /// language files.
     pub pack_rows: usize,
+    /// All others, which need a copy of the map ([`needs_copy`]), by the list
+    /// they are in ([`list_of`]).
+    pub map_rows: BTreeMap<String, usize>,
+    /// The resource pack it is read with, when it has one or somebody chose
+    /// one for it.
+    pub pack: Option<MapPack>,
     pub unreadable: Unreadable,
     /// Text that stays in the source language whatever is translated.
     pub left: Vec<Left>,
@@ -93,8 +100,11 @@ pub(crate) struct MapScan {
 }
 
 #[cfg(feature = "native")]
-pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, ControlledScanError> {
-    let save = Save::open(path).map_err(ScanError)?;
+pub(crate) fn scan<O: Observer>(
+    source: MapSource<'_>,
+    observer: &O,
+) -> Result<MapScan, ControlledScanError> {
+    let save = Save::of(source).map_err(ScanError)?;
     let scanned = scan::scan(&save, Resources::of(&save)?, Asked::Scenes, observer)?;
     Ok(MapScan {
         info: MapInfo {
@@ -105,6 +115,8 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             sources: scanned.plan.counts.clone(),
             // Which of the lines are the game's own is up to the scanner.
             pack_rows: 0,
+            map_rows: BTreeMap::new(),
+            pack: scanned.resources.pack.clone(),
             fingerprint: scanned.fingerprint(),
             unreadable: scanned.unreadable,
             left: scanned.plan.left,
@@ -121,6 +133,16 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
     })
 }
 
+/// The resource pack that the map at `source` is read with: the one chosen for
+/// it, or its own.
+#[cfg(feature = "native")]
+pub fn map_pack(source: MapSource<'_>) -> Result<Option<MapPack>, String> {
+    let resources = Resources::of(&Save::of(source)?);
+    resources
+        .map(|resources| resources.pack)
+        .map_err(|error| error.0)
+}
+
 /// Write the map at `source` with `files`' translations and `tiles` on its
 /// map items to `destination`: a zip when its name ends in `.zip`, a world
 /// folder otherwise. It must not exist yet, and the source is read again, so
@@ -128,8 +150,8 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
 /// tiles for one map item the later is in the copy. `wrote` is told each file
 /// that has its translation.
 #[cfg(feature = "native")]
-pub fn translate(
-    source: &Path,
+pub fn translate<'m>(
+    source: impl Into<MapSource<'m>>,
     files: &[FileOutput],
     tiles: &[MapTile],
     destination: &Path,
@@ -137,7 +159,7 @@ pub fn translate(
     target_locale: &str,
     wrote: &(dyn Fn(&str) + Sync),
 ) -> Result<Copied, String> {
-    let save = Save::open(source)?;
+    let save = Save::of(source.into())?;
     let destination = copy::disk::place(&save, destination)?;
     let resources = Resources::of(&save).map_err(|error| error.0)?;
     let scanned =

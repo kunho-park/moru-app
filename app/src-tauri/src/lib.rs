@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use moru_core::world::MapSource;
 use moru_llm::Effort;
 use moru_translate::{
     JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Preset, Quality, ReviewDepth, Scope,
@@ -112,6 +113,8 @@ pub enum FolderPurpose {
     MapCopy,
     /// Where the resource pack of its lines goes.
     MapPack,
+    /// The resource pack a map is played with.
+    ResourcePack,
     LauncherRoot(LauncherId),
 }
 
@@ -344,9 +347,20 @@ impl Default for Settings {
 #[derive(Clone)]
 struct Selection {
     path: PathBuf,
+    /// The resource pack the person chose for the map.
+    map_pack: Option<PathBuf>,
     is_example: bool,
     grant: locations::DirectoryGrant,
     metadata: InstanceMetadata,
+}
+
+impl Selection {
+    fn source(&self) -> MapSource<'_> {
+        MapSource {
+            save: &self.path,
+            pack: self.map_pack.as_deref(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -813,6 +827,7 @@ impl Workbench {
         };
         *lock(&self.0.selected) = Some(Selection {
             path,
+            map_pack: None,
             is_example,
             grant,
             metadata,
@@ -1277,6 +1292,12 @@ impl Workbench {
                 "Choose where to save the resource pack",
                 "リソースパックの保存先を選択",
                 "选择资源包的保存位置",
+            ],
+            FolderPurpose::ResourcePack => [
+                "맵의 리소스팩 폴더 선택",
+                "Choose the folder of the map's resource pack",
+                "マップのリソースパックのフォルダーを選択",
+                "选择地图资源包的文件夹",
             ],
             FolderPurpose::LauncherRoot(_) => [
                 "런처의 인스턴스 폴더 선택",

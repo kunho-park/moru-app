@@ -36,7 +36,7 @@ use crate::scene::Scene;
 use crate::structured::RowRule;
 use crate::text;
 use crate::textures::{self, Texture};
-use crate::world::{self, MapInfo};
+use crate::world::{self, MapInfo, MapSource};
 use cache::{ArchiveRecord, CodeRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
 
@@ -912,6 +912,7 @@ pub struct Scanner {
     source_locale: String,
     target_locale: String,
     mod_blacklist: BTreeSet<String>,
+    map_pack: Option<PathBuf>,
     pictures: bool,
 }
 
@@ -925,8 +926,16 @@ impl Scanner {
                 .filter(|entry| !entry.trim().is_empty())
                 .map(|entry| normalize_mod_id(entry))
                 .collect(),
+            map_pack: None,
             pictures: false,
         }
+    }
+
+    /// Read a map with the resource pack at `pack`, a zip or a folder, instead
+    /// of the one it has.
+    pub fn with_map_pack(mut self, pack: Option<&Path>) -> Self {
+        self.map_pack = pack.map(Path::to_owned);
+        self
     }
 
     /// Also look for pictures that may have words in them
@@ -1149,7 +1158,11 @@ impl Scanner {
         observer: &O,
     ) -> Result<(ScanResult, ScanTimings), ControlledScanError> {
         let started = Instant::now();
-        let scan = world::scan(root, observer)?;
+        let source = MapSource {
+            save: root,
+            pack: self.map_pack.as_deref(),
+        };
+        let scan = world::scan(source, observer)?;
         let mut timings = ScanTimings {
             read: started.elapsed(),
             loose_files: scan.documents,
@@ -1197,22 +1210,22 @@ impl Scanner {
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
         self.build_file_pairs(&mut result, &overrides::EnabledPacks::new(), observer)?;
-        let files = result.all_translation_pairs();
-        let files = files.filter(|pair| !world::is_rows(&pair.source_path));
-        let pack_rows = files.map(|pair| {
+        let mut info = scan.info;
+        let chosen = info.pack.as_ref().is_some_and(|pack| pack.chosen);
+        for pair in result.all_translation_pairs() {
+            let path = pair.source_path.as_str();
             let own = result.paired_target(pair);
-            let own = own.filter(|_| world::is_of_own_pack(&pair.source_path));
-            let own = |key: &String| own.and_then(|own| own.get(key));
-            let lines = result.source_file(pair).entries.iter().flatten();
-            let stays = |own: &String, text: &String| own == text || own.is_empty();
-            lines
-                .filter(|(key, text)| !own(key).is_some_and(|own| stays(own, text)))
-                .count()
-        });
-        result.map = Some(world::MapInfo {
-            pack_rows: pack_rows.sum(),
-            ..scan.info
-        });
+            for (key, text) in result.source_file(pair).entries.iter().flatten() {
+                let own = own.and_then(|own| own.get(key)).map(String::as_str);
+                if world::needs_copy(path, text, own, chosen) {
+                    let list = world::list_of(path).to_owned();
+                    *info.map_rows.entry(list).or_default() += 1;
+                } else {
+                    info.pack_rows += 1;
+                }
+            }
+        }
+        result.map = Some(info);
         timings.pairing = mark.elapsed();
         timings.total = started.elapsed();
         Ok((result, timings))

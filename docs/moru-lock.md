@@ -7,8 +7,12 @@ project uses.
 
 moru keeps `moru.lock` with each translation job and writes it beside the packs it exports. A
 published translation sends it to moru.gg as a file of its own, served at `/api/packs/{id}/lock`.
-It never goes inside a resource pack or overrides archive, where it would only add size, and moru
-never writes it into the modpack folder.
+It never goes inside a resource pack or overrides archive of a modpack, where it would only add size,
+and moru never writes it into the modpack folder.
+
+When a translation is shared, each mod's own resource pack does have one inside, with the lines of
+that mod only. Whoever has the mod in another version can tell from it which lines still fit. It
+names neither the modpack nor the model.
 
 ## What it is for
 

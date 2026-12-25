@@ -11,7 +11,7 @@ use moru_core::scanner::{
     minecraft_version,
 };
 use moru_core::scene::Scene;
-use moru_core::world::MapInfo;
+use moru_core::world::{MapInfo, MapSource, MapWay};
 use moru_translate::job::now_ms;
 use moru_translate::model::fallback::ModelSwitch;
 use moru_translate::pictures::Drawn;
@@ -19,7 +19,7 @@ use moru_translate::review::{
     ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
     RowId, Withheld,
 };
-use moru_translate::scope::{TextKind, Unit};
+use moru_translate::scope::{TextKind, Unit, WayWork};
 use moru_translate::{
     Budget, JobControl, JobDir, JobOptions, JobRecord, JobState, LaneEvent, LaneFile, LeftOut,
     Preset, Scope, Stats, TermMessage, TranslationModel, TransportPolicy,
@@ -88,6 +88,8 @@ pub struct ScanSummary {
     left_out: LeftView,
     /// What a map holds, when one was scanned.
     map: Option<MapInfo>,
+    /// The ways to translate it, and what each comes to; none for a modpack.
+    ways: Vec<WayWork>,
     /// Pictures on its walls; which of them have words shows once a model
     /// looked at them.
     pictures: usize,
@@ -179,7 +181,8 @@ pub(crate) struct Scan {
     pub(crate) map: Option<MapInfo>,
     /// Where rows show, as far as a map or a mod's code says.
     scenes: Vec<Scene>,
-    /// What may have words in it, on a map's walls or in a pack's menus.
+    /// What may have words in it, on a map's walls or in a pack's menus, and
+    /// what of it the job leaves out.
     pictures: Vec<Drawn>,
     left_pictures: Vec<Drawn>,
     lines: Lines,
@@ -281,9 +284,9 @@ impl Workbench {
                 });
             };
             let scan = this
-                .scan_current(&selection.path, &pair, None, Some(&control), &progress)?
+                .scan_current(selection.source(), &pair, None, Some(&control), &progress)?
                 .ok_or("scan-cancelled: The check was stopped.")?;
-            let scanned = this.keep_scanned(selection.path.clone(), pair.clone(), scan);
+            let scanned = this.keep_scanned(selection.source(), pair.clone(), scan);
             let scan = &scanned.scan;
             let (files, entries, existing, pending) = scan.counts();
             let summary = ScanSummary {
@@ -302,6 +305,7 @@ impl Workbench {
                 left_out: (&scan.left_out).into(),
                 scope: scanned.scope.clone(),
                 map: scan.map.clone(),
+                ways: scan.ways(Some(&scanned.scope)),
                 pictures: scan.pictures.len() + scan.left_pictures.len(),
             };
             *lock(&this.0.scanned) = Some(scanned);
@@ -316,9 +320,9 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn scan_current(
+    pub(crate) fn scan_current<'s>(
         &self,
-        folder: &Path,
+        source: impl Into<MapSource<'s>>,
         pair: &LangPair,
         scope: Option<&Scope>,
         control: Option<&JobControl>,
@@ -340,6 +344,7 @@ impl Workbench {
             self.0.scanner.blocking_lock()
         };
         let stop = || control.is_some_and(JobControl::is_stopping);
+        let MapSource { save: folder, pack } = source.into();
         check_source(folder)?;
         let options = ScanOptions {
             cache_dir: Some(self.0.data.join("scan-cache")),
@@ -348,7 +353,9 @@ impl Workbench {
         // read as it was before, so its own text never becomes a new job's
         // source; a translation from another language reads it as it is.
         let originals = self.originals_of(folder, &pair.source)?;
-        let scanner = Scanner::new(&pair.source, &pair.target, &[]).with_pictures(true);
+        let scanner = Scanner::new(&pair.source, &pair.target, &[])
+            .with_pictures(true)
+            .with_map_pack(pack);
         let scan = match scanner.scan_controlled_over(
             folder,
             &options,
@@ -706,7 +713,12 @@ pub(crate) fn pair(source: String, target: String) -> Result<LangPair, String> {
     Ok(LangPair::new(&source, &target))
 }
 
-fn require_files(scan: &Scan) -> Result<(), String> {
+/// Refuses a job of `scan` without anything to translate.
+fn require_files(scan: &Scan, scope: Option<&Scope>) -> Result<(), String> {
+    let pack = scope.is_some_and(|scope| scope.way == MapWay::Pack);
+    if pack && scan.ways(scope).iter().any(|way| way.blocked.is_some()) {
+        return Err(moru_translate::scope::NOTHING_IN_A_PACK.into());
+    }
     if !scan.files.iter().any(|file| !file.source.is_empty()) && scan.pictures.is_empty() {
         return Err(if scan.left.is_empty() {
             "nothing-to-translate: Nothing in this pack is in the source language."

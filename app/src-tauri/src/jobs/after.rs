@@ -18,7 +18,7 @@ use super::*;
 use crate::apply::{ApplyOutcome, Before, UndoOutcome};
 use crate::locations::REVOKED;
 use crate::web::Unshared;
-use crate::{MapCopy, read_json, write_json};
+use crate::{read_json, write_json};
 
 const AFTER_FILE: &str = "after.json";
 /// The mods and texts one report names at most.
@@ -31,7 +31,7 @@ const REPORTED_TEXTS: usize = 10;
 pub enum FinishStep {
     /// The files a person can open.
     Files,
-    /// Into the game, or for a map its translated copy.
+    /// Into the game, or for a map its translated copy or resource pack.
     Place,
     /// To moru.gg.
     Share,
@@ -107,7 +107,7 @@ struct After {
     share: Step,
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<Found>,
-    /// A map's copy that was written beside it.
+    /// What was written beside a map: its copy, or its resource pack.
     #[serde(skip_serializing_if = "Option::is_none")]
     copy: Option<Copied>,
     /// The person was told that it is done.
@@ -116,6 +116,9 @@ struct After {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Copied {
+    /// Which of the two it is.
+    #[serde(default)]
+    way: MapWay,
     /// The folder that opens: the copy itself, or the one its zip is in.
     directory: String,
     path: String,
@@ -130,6 +133,7 @@ pub(crate) struct Copied {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct CopyView {
+    way: MapWay,
     directory: String,
     path: String,
     zip: bool,
@@ -455,6 +459,7 @@ impl Workbench {
             place: view(&after.place, FinishStep::Place),
             share: view(&after.share, FinishStep::Share),
             copy: after.copy.as_ref().map(|copy| CopyView {
+                way: copy.way,
                 directory: copy.directory.clone(),
                 path: copy.path.clone(),
                 zip: copy.zip,
@@ -696,21 +701,24 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             let job = this.open_job(&id)?;
-            if job.record.options.map {
-                let MapCopy {
-                    directory,
-                    path,
-                    zip,
-                    pictures,
-                    ..
-                } = this.copy_map_beside(&job)?;
-                return Ok(Taken::Copied(Copied {
+            let way = job.record.options.map_way();
+            let copied = |directory, path, zip, pictures| -> Result<Taken, String> {
+                Ok(Taken::Copied(Copied {
+                    way,
                     directory,
                     path,
                     zip,
                     pictures,
                     stamp: stamp(&job)?,
-                }));
+                }))
+            };
+            if job.record.options.map && way == MapWay::Pack {
+                let pack = this.pack_map_beside(&job)?;
+                return copied(pack.directory, pack.path, true, 0);
+            }
+            if job.record.options.map {
+                let copy = this.copy_map_beside(&job)?;
+                return copied(copy.directory, copy.path, copy.zip, copy.pictures);
             }
             this.put_into_game(&job, game_closed)
         })

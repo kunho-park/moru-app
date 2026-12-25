@@ -1322,6 +1322,14 @@ components:
         target_lang: { type: string }
         model: { type: [string, "null"], description: maker/model }
         rows: { type: integer, description: translated rows in the patch }
+        way:
+          type: string
+          enum: [pack, copy]
+          description: >-
+            Since app 2.2, and read from the patch by the server: `pack` when a
+            resource pack alone shows all of it (no row of the map's own lists,
+            `level.dat!/...`, and no picture), `copy` when it needs a copy of
+            the map. More may follow; one a reader doesn't know is a `copy`.
         author: { type: [string, "null"], description: uploader's name; null without an account }
         download_count: { type: integer }
         updated_at: { type: string, format: date-time, description: when the patch last changed }

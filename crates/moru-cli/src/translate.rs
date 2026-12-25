@@ -8,11 +8,12 @@ use std::process::ExitCode;
 
 use clap::Args;
 use moru_core::glossary::store::is_locale;
-use moru_core::scanner::{Scanner, minecraft_version};
-use moru_core::world;
+use moru_core::scanner::minecraft_version;
+use moru_core::world::{self, MapWay};
 use moru_runtime::pictures::{self, FontShelf};
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
+use moru_translate::scope;
 use moru_translate::{
     JobDir, JobOptions, JobRecord, JobState, PackFacts, Pictures, Quality, ReviewDepth, Stop,
 };
@@ -53,8 +54,9 @@ pub struct TranslateArgs {
     /// data directory).
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    /// Export directory (default: the job's `export/`). A map's copy goes
-    /// into it; a new path is the copy itself, a zip when it ends in `.zip`.
+    /// Export directory (default: the job's `export/`). A map's copy or pack
+    /// goes into it; a new path is the copy itself, a zip when it ends in
+    /// `.zip`, or the pack.
     #[arg(long)]
     out: Option<PathBuf>,
     /// Neither read nor fill the translation memory.
@@ -63,6 +65,16 @@ pub struct TranslateArgs {
     /// Game release for pack output and vanilla terms; otherwise use the launcher's version.
     #[arg(long)]
     minecraft_version: Option<String>,
+    /// How a map's translation gets to its players: `copy`, a copy of the map
+    /// with everything in it, or `pack`, a resource pack with the lines that
+    /// alone can show, the map as it was (default: `pack` for a map that says
+    /// nothing else). On `--resume` it changes the job's.
+    #[arg(long, value_parser = map_way)]
+    map_way: Option<MapWay>,
+    /// The resource pack a map is played with, a zip or a folder, instead of
+    /// the one it has itself. On `--resume` it takes the place of the job's.
+    #[arg(long)]
+    resource_pack: Option<PathBuf>,
     /// Speech level for Korean: auto, polite, banmal, hage.
     #[arg(long, default_value = "auto")]
     speech_level: String,
@@ -74,6 +86,21 @@ pub struct TranslateArgs {
     max_concurrent: usize,
     #[command(flatten)]
     run: RunArgs,
+}
+
+fn map_way(way: &str) -> Result<MapWay, String> {
+    match way {
+        "copy" => Ok(MapWay::Copy),
+        "pack" => Ok(MapWay::Pack),
+        _ => Err("choose copy or pack".to_owned()),
+    }
+}
+
+/// The pack at `path` as a job keeps it.
+fn map_pack(path: &Path) -> Result<String, String> {
+    world::check_pack(path)?;
+    let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
@@ -110,6 +137,10 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
     };
     let modpack =
         std::fs::canonicalize(modpack).map_err(|e| format!("{}: {e}", modpack.display()))?;
+    let map = world::holds_save(&modpack)?;
+    if !map && (args.resource_pack.is_some() || args.map_way.is_some()) {
+        return Err("--resource-pack and --map-way are for a map".to_owned());
+    }
     let options = JobOptions {
         speech_level: SpeechLevel::parse(&args.speech_level)
             .ok_or_else(|| format!("unknown speech level `{}`", args.speech_level))?,
@@ -121,7 +152,8 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
             .clone()
             .or_else(|| minecraft_version::detect(&modpack)),
         no_tm: args.no_tm,
-        map: world::holds_save(&modpack)?,
+        map,
+        map_pack: args.resource_pack.as_deref().map(map_pack).transpose()?,
         curate_terms: true,
         term_questions: true,
         terms_model,
@@ -203,14 +235,37 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         let model = model_id(model, "--review-model")?;
         job.record.options.review_model = Some(model).filter(|id| *id != job.record.model);
     }
+    if args.resume.is_some()
+        && let Some(pack) = &args.resource_pack
+    {
+        job.record.options.map_pack = Some(map_pack(pack)?);
+    }
     let record = &mut job.record;
-    let scan = Scanner::new(&record.source, &record.target, &[])
+    let scan = record
+        .scanner()
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
     let (files, unsupported) =
         moru_translate::lane_files(&scan, record.options.minecraft_version.as_deref());
+    let mut drawn = match &scan.map {
+        Some(map) => pictures::drawn(Path::new(&record.modpack), &map.name)?,
+        None => Vec::new(),
+    };
+    if record.options.map {
+        let pictures = drawn.iter().map(|drawn| drawn.file.as_str());
+        let chosen = record.options.map_pack.is_some();
+        let ways = scope::ways(&files, pictures, &record.target, chosen);
+        let new = args.resume.is_none();
+        let way = args.map_way.or(new.then(|| scope::usual_way(&ways)));
+        if let Some(way) = way {
+            record.options.scope.get_or_insert_default().way = way;
+        }
+        if record.options.map_way() == MapWay::Pack && ways[0].blocked.is_some() {
+            return Err(scope::NOTHING_IN_A_PACK.to_owned());
+        }
+    }
     // A resumed job may leave parts of the pack out.
-    let parted = moru_translate::scope::part(
+    let parted = scope::part(
         &scan.mods,
         &record.target,
         &mut record.options,
@@ -218,10 +273,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         unsupported,
     );
     let (files, unsupported) = (parted.files, parted.unsupported);
-    let drawn = match &scan.map {
-        Some(map) => pictures::drawn(Path::new(&job.record.modpack), &map.name)?,
-        None => Vec::new(),
-    };
+    drawn.retain(|drawn| !record.options.leaves_out(&drawn.file));
     let inputs = Inputs {
         data: &data,
         files: &files,
@@ -241,20 +293,25 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
 
     let map = job.record.options.map;
     // Half a map is no copy to play, and it would take the finished one's place.
-    let copied = (map && outcome.stop == Stop::Completed)
-        .then(|| {
-            let own = job.dir.join("export");
-            if args.out.is_none() {
-                std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+    let whole = map && outcome.stop == Stop::Completed;
+    let (mut copied, mut packed) = (None, None);
+    if whole {
+        let own = job.dir.join("export");
+        if args.out.is_none() {
+            std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+        }
+        let out = args.out.as_ref().unwrap_or(&own);
+        match job.record.options.map_way() {
+            MapWay::Pack => packed = Some(moru_runtime::export_map_pack(&job, out)?),
+            MapWay::Copy => {
+                let fonts = FontShelf {
+                    data: &data,
+                    offline: args.run.fetches_nothing(),
+                };
+                copied = Some(moru_runtime::export_map(&job, fonts, out, &|_| ())?);
             }
-            let out = args.out.as_ref().unwrap_or(&own);
-            let fonts = FontShelf {
-                data: &data,
-                offline: args.run.fetches_nothing(),
-            };
-            moru_runtime::export_map(&job, fonts, out, &|_| ())
-        })
-        .transpose()?;
+        }
+    }
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
     let generated = (!map && outcome.has_result())
         .then(|| moru_translate::export(&job, &out.to_string_lossy(), &files))
@@ -278,6 +335,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
             "refused": generated.refused,
         })),
         "map": copied,
+        "map_pack": packed,
     });
     println!(
         "{}",
@@ -285,6 +343,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     );
     let short = outcome.stats.failed_entries > 0
         || copied.is_some_and(|map| !map.withheld.is_empty())
+        || packed.is_some_and(|pack| !pack.withheld.is_empty())
         || generated.is_some_and(|made| !made.left_out.is_empty() || !made.refused.is_empty());
     Ok(if short {
         ExitCode::FAILURE

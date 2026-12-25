@@ -698,8 +698,8 @@ impl Read {
 /// A member name of an opened zip, by index.
 pub(super) type Packed = zip::ZipArchive<Cursor<Held>>;
 
-pub(super) fn open_pack(bytes: Vec<u8>) -> io::Result<Packed> {
-    Ok(zip::ZipArchive::new(Cursor::new(Held::from(bytes)))?)
+pub(super) fn open_pack(bytes: impl Into<Held>) -> io::Result<Packed> {
+    Ok(zip::ZipArchive::new(Cursor::new(bytes.into()))?)
 }
 
 /// A file to read.
@@ -1185,23 +1185,20 @@ pub(super) fn read_member<R: io::Read + Seek>(
     Ok(bytes)
 }
 
-/// Whether the file at `path` is in the world's own resource pack.
-#[cfg(feature = "native")]
-pub(crate) fn is_of_own_pack(path: &str) -> bool {
-    let pack = crate::archive::split_member(path).map(|(pack, _)| pack);
-    pack.is_some_and(|pack| RESOURCES.contains(&pack))
-}
-
 /// Where the world's own resource pack goes in a version.
 pub(super) fn resources_path(version: i32) -> &'static str {
     RESOURCES[usize::from(version >= MOVED_RESOURCES)]
 }
 
-/// The world's own resource pack, when it has one.
+/// The world's own resource pack, when it has one: where its version looks for
+/// it, or else where others do.
 pub(super) fn resources(save: &Save) -> Option<usize> {
-    RESOURCES
-        .iter()
-        .find_map(|path| save.files.iter().position(|file| file.path == *path))
+    let at = |path: &str| save.files.iter().position(|file| file.path == path);
+    let [old, new] = RESOURCES.map(at);
+    match save.version >= MOVED_RESOURCES {
+        true => new.or(old),
+        false => old.or(new),
+    }
 }
 
 /// Names the pack gives a look of their own, with OptiFine's or CIT

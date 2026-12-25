@@ -8,7 +8,7 @@ use std::mem;
 use moru_core::scanner::normalize_mod_id;
 use moru_translate::budget::Work;
 use moru_translate::previous::{self, Previous, Source};
-use moru_translate::scope::Unit;
+use moru_translate::scope::{self, FileWork, Unit, WayWork};
 use moru_translate::{LeftOut, Scope};
 
 use super::*;
@@ -20,6 +20,8 @@ const NEEDS_RUN: &str = "scope-needs-run: This would translate more. Start it wi
 /// scan. A job scans the pack again before it sends anything.
 pub(crate) struct Scanned {
     folder: PathBuf,
+    /// The resource pack chosen for a map.
+    pack: Option<PathBuf>,
     pair: LangPair,
     pub(super) scan: Scan,
     pub(super) scope: Scope,
@@ -67,17 +69,22 @@ pub struct JobScope {
     left_out: LeftView,
     /// Lines a resumed run would send with this choice.
     pending: usize,
+    /// The ways to translate a map, over all of it.
+    ways: Vec<WayWork>,
 }
 
 impl Scan {
     /// Leave out what `scope` says and nothing else.
     pub(crate) fn rescope(&mut self, scope: Option<&Scope>) {
+        // A file the job takes only some lines of is whole among the others.
         let mut files = mem::take(&mut self.files);
+        files.retain(|file| !self.left.iter().any(|left| left.path == file.path));
         files.append(&mut self.left);
         let mut unsupported = mem::take(&mut self.unsupported);
         unsupported.append(&mut self.left_unsupported);
         let mut options = JobOptions {
             scope: scope.cloned(),
+            map_pack: self.chosen_pack(),
             ..JobOptions::default()
         };
         let parted =
@@ -95,7 +102,18 @@ impl Scan {
                 }
             }
         }
+        let some_lines = |file: &&LaneFile| left.contains(file.path.as_str());
+        for file in parted.files.iter().filter(some_lines) {
+            let work = FileWork::of(file, &self.target);
+            lines.existing += work.existing;
+            lines.pending += work.lines;
+        }
         self.lines = lines;
+        let mut pictures = mem::take(&mut self.pictures);
+        pictures.append(&mut self.left_pictures);
+        (self.left_pictures, self.pictures) = pictures
+            .into_iter()
+            .partition(|drawn| options.leaves_out(&drawn.file));
         self.files = parted.files;
         self.unsupported = parted.unsupported;
         self.left = parted.left;
@@ -105,17 +123,43 @@ impl Scan {
 
     /// Every scanned file, whatever the job leaves out.
     pub(super) fn everything(&self) -> impl Iterator<Item = &LaneFile> {
-        self.files.iter().chain(&self.left)
+        let whole = |file: &&LaneFile| self.left.iter().all(|left| left.path != file.path);
+        self.files.iter().filter(whole).chain(&self.left)
+    }
+
+    /// The ways to translate a map, and what each comes to, whatever the job
+    /// leaves out; none for a modpack.
+    pub(super) fn ways(&self) -> Vec<WayWork> {
+        if self.map.is_none() {
+            return Vec::new();
+        }
+        let pictures = self.pictures.iter().chain(&self.left_pictures);
+        let pictures = pictures.map(|drawn| drawn.file.as_str());
+        let chosen = self.chosen_pack().is_some();
+        scope::ways(self.everything(), pictures, &self.target, chosen).into()
+    }
+
+    /// The resource pack a person chose for the map.
+    fn chosen_pack(&self) -> Option<String> {
+        let pack = self.map.as_ref()?.pack.as_ref()?;
+        pack.chosen.then(|| pack.name.clone())
     }
 }
 
 impl Workbench {
     /// `scan` as the start page keeps it, with the scope it starts from.
-    pub(super) fn keep_scanned(&self, folder: PathBuf, pair: LangPair, mut scan: Scan) -> Scanned {
+    pub(super) fn keep_scanned(
+        &self,
+        source: MapSource<'_>,
+        pair: LangPair,
+        mut scan: Scan,
+    ) -> Scanned {
+        let folder = source.save.to_owned();
         let scope = self.first_scope(&folder, &pair, &scan);
         scan.rescope(Some(&scope));
         Scanned {
             folder,
+            pack: source.pack.map(Path::to_owned),
             pair,
             scan,
             scope,
@@ -125,7 +169,8 @@ impl Workbench {
 
     /// What a new job of the pack leaves out unless the person says
     /// otherwise: what its latest job did, else the mods the settings leave
-    /// out of every pack.
+    /// out of every pack. A map goes the way its latest job went while it can,
+    /// else the usual one.
     pub(super) fn first_scope(&self, folder: &Path, pair: &LangPair, scan: &Scan) -> Scope {
         let latest = self
             .jobs_of_pack(folder, &pack_identity(folder), |job| {
@@ -136,6 +181,18 @@ impl Workbench {
             .into_iter()
             .max_by_key(|(job, _)| job.record.created_ms)
             .and_then(|(job, _)| job.record.options.scope);
+        let ways: Option<[WayWork; 2]> = scan.ways().try_into().ok();
+        if let Some(ways) = ways {
+            let blocked = ways[0].blocked.is_some();
+            let mut scope = latest.unwrap_or_else(|| Scope {
+                way: scope::usual_way(&ways),
+                ..Scope::default()
+            });
+            if blocked {
+                scope.way = MapWay::Copy;
+            }
+            return scope;
+        }
         latest.unwrap_or_else(|| {
             let skip: HashSet<String> = self
                 .settings()
@@ -175,8 +232,12 @@ impl Workbench {
         let this = self.clone();
         blocking(move || {
             let mut kept = lock(&this.0.scanned);
-            let scanned = this.scanned(&mut kept, &selection.path, &pair)?;
-            scanned.scope = scope.normalized();
+            let scanned = this.scanned(&mut kept, selection.source(), &pair)?;
+            let scope = scope.normalized();
+            if scope.way == MapWay::Pack {
+                require_files(&scanned.scan, Some(&scope))?;
+            }
+            scanned.scope = scope;
             scanned.scan.rescope(Some(&scanned.scope));
             if selection.metadata.map {
                 scanned.previous =
@@ -187,15 +248,15 @@ impl Workbench {
         .await
     }
 
-    /// What `read` makes of the kept scan of `folder`.
+    /// What `read` makes of the kept scan of `source`.
     pub(crate) fn with_scan<T>(
         &self,
-        folder: &Path,
+        source: MapSource<'_>,
         pair: &LangPair,
         read: impl FnOnce(&Scan) -> T,
     ) -> Result<T, String> {
         let mut kept = lock(&self.0.scanned);
-        Ok(read(&self.scanned(&mut kept, folder, pair)?.scan))
+        Ok(read(&self.scanned(&mut kept, source, pair)?.scan))
     }
 
     fn preview(&self, scanned: &Scanned) -> ScopePreview {
@@ -221,22 +282,24 @@ impl Workbench {
         }
     }
 
-    /// The kept scan of `folder`, made now when the last one was of another
+    /// The kept scan of `source`, made now when the last one was of another
     /// pack or pair, or a run took its place.
     fn scanned<'a>(
         &self,
         kept: &'a mut Option<Scanned>,
-        folder: &Path,
+        source: MapSource<'_>,
         pair: &LangPair,
     ) -> Result<&'a mut Scanned, String> {
-        let fits = kept
-            .as_ref()
-            .is_some_and(|scanned| scanned.folder == folder && scanned.pair == *pair);
+        let fits = kept.as_ref().is_some_and(|scanned| {
+            scanned.folder == source.save
+                && scanned.pack.as_deref() == source.pack
+                && scanned.pair == *pair
+        });
         if !fits {
             let scan = self
-                .scan_current(folder, pair, None, None, &|_| {})?
+                .scan_current(source, pair, None, None, &|_| {})?
                 .expect("uninterrupted scan");
-            *kept = Some(self.keep_scanned(folder.to_owned(), pair.clone(), scan));
+            *kept = Some(self.keep_scanned(source, pair.clone(), scan));
         }
         Ok(kept.as_mut().expect("kept above"))
     }
@@ -249,7 +312,7 @@ impl Workbench {
         sources: &[Source],
     ) -> Result<Option<ScopePreview>, String> {
         let mut kept = lock(&self.0.scanned);
-        let scanned = self.scanned(&mut kept, folder, pair)?;
+        let scanned = self.scanned(&mut kept, folder.into(), pair)?;
         let naming = previous::naming(&path_text(folder), pair, scanned.scan.version.as_deref());
         // Over the whole pack, so what is put back later finds its rows too.
         scanned.previous = Previous::decide(sources, scanned.scan.everything(), &naming, || false);
@@ -267,6 +330,7 @@ impl Workbench {
                 pending: lines_left(&job, &scan)?,
                 scope: job.record.options.scope.unwrap_or_default(),
                 left_out: (&scan.left_out).into(),
+                ways: scan.ways(),
                 units: scan.units,
             })
         })
@@ -291,7 +355,7 @@ impl Workbench {
                 return this.view(&job, true);
             }
             let scan = this.scan_job(&job, Some(&scope))?;
-            require_files(&scan)?;
+            require_files(&scan, Some(&scope))?;
             if job.record.state == JobState::Completed && lines_left(&job, &scan)? > 0 {
                 return Err(NEEDS_RUN.into());
             }
@@ -307,9 +371,9 @@ impl Workbench {
     pub(super) fn scan_job(&self, job: &JobDir, scope: Option<&Scope>) -> Result<Scan, String> {
         self.check_bound_instance(job)?;
         let pair = LangPair::new(&job.record.source, &job.record.target);
-        let folder = Path::new(&job.record.modpack);
+        let source = job.record.map_source();
         Ok(self
-            .scan_current(folder, &pair, scope, None, &|_| {})?
+            .scan_current(source, &pair, scope, None, &|_| {})?
             .expect("uninterrupted scan"))
     }
 }

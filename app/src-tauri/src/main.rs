@@ -195,6 +195,8 @@ commands! {
     picture_preview(id:Uuid,regions:Vec<PictureRegion>,mode:PictureMode,model:String,target:String,overlay:Option<String>) -> PicturePreview;
     picture_save(id:Uuid,token:Uuid) -> Option<String>;
     choose_map(zip:bool) -> Option<String>;
+    choose_map_pack(zip:bool) -> Option<moru_core::world::MapPack>;
+    clear_map_pack() -> ();
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
     export_map_pack(id:String) -> Option<MapPack>;
@@ -645,6 +647,8 @@ fn main() -> std::process::ExitCode {
             picture_preview,
             picture_save,
             choose_map,
+            choose_map_pack,
+            clear_map_pack,
             open_dropped,
             export_map,
             export_map_pack,

@@ -2,12 +2,16 @@
 //! has in files of their own, and the fonts a translation needs letters of.
 
 use std::collections::HashSet;
+use std::io::{Read, Seek};
 use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+use zip::ZipArchive;
 
 use super::document::{Edits, Text};
+use super::lines;
 use super::save::Save;
 use super::scan::{self, Kind};
 use super::text::worded;
@@ -26,10 +30,28 @@ pub(super) struct Member {
     pub bytes: Vec<u8>,
 }
 
+/// Java 1.13, whose language files are JSON; the ones before are `.lang`.
+const JSON_LANGUAGES: i32 = 1519;
+
+/// The resource pack a map is read with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MapPack {
+    /// Its file or folder.
+    pub name: String,
+    /// A person chose it, instead of what the map has itself.
+    pub chosen: bool,
+    /// Whether it says it is for the map's game version.
+    pub fits: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Resources {
+    /// The first of those all this is from.
+    pub pack: Option<MapPack>,
     /// By their whole path, as a scan lists them.
     pub languages: Vec<(String, Vec<u8>)>,
+    /// The map's own, where another pack was chosen instead of that.
+    pub replaced: Option<Vec<(String, Vec<u8>)>>,
     /// Those of the packs that were shared with the map, for a player to put
     /// into the game.
     pub beside: Vec<(String, Vec<u8>)>,
@@ -46,12 +68,15 @@ impl Resources {
     pub fn of(save: &Save) -> Result<Self, ScanError> {
         let mut found = Self::own(save)?;
         for (path, mut pack) in save.beside() {
-            for (index, path) in scan::languages(&path, &pack) {
-                match scan::read_member(&mut pack, index) {
-                    Ok(bytes) => found.beside.push((path, bytes)),
-                    Err(_) => found.unreadable.push(path),
-                }
+            if found.pack.is_none() && is_resource_pack(&pack) {
+                found.pack = Some(MapPack {
+                    name: path.clone(),
+                    chosen: false,
+                    fits: lines::fits(&mut pack, save),
+                });
             }
+            let languages = languages(&path, &mut pack, save.version, &mut found.unreadable);
+            found.beside.extend(languages);
             found.textures.extend(scan::textured_names(&mut pack));
         }
         Ok(found)
@@ -68,10 +93,9 @@ impl Resources {
             return Ok(Resources::default());
         };
         let path = &save.files[index].path;
-        let bytes = save
-            .reader()
-            .read(index)
-            .map_err(|error| ScanError(format!("world-changed: {path}: {error}")))?;
+        let mut reader = save.reader();
+        let changed = |error| ScanError(format!("world-changed: {path}: {error}"));
+        let bytes = reader.pack(index).map_err(changed)?;
         // The game goes on without a pack it can't open, and so does the map.
         let Ok(mut pack) = scan::open_pack(bytes) else {
             return Ok(Resources {
@@ -79,12 +103,21 @@ impl Resources {
                 ..Resources::default()
             });
         };
-        let mut found = Resources::default();
-        for (index, path) in scan::languages(path, &pack) {
-            match scan::read_member(&mut pack, index) {
-                Ok(bytes) => found.languages.push((path, bytes)),
-                Err(_) => found.unreadable.push(path),
-            }
+        let chosen = save.chosen_pack();
+        let mut found = Resources {
+            pack: Some(MapPack {
+                name: chosen.unwrap_or(path).to_owned(),
+                chosen: chosen.is_some(),
+                fits: lines::fits(&mut pack, save),
+            }),
+            ..Resources::default()
+        };
+        found.languages = languages(path, &mut pack, save.version, &mut found.unreadable);
+        if chosen.is_some() {
+            let own = reader.own_pack().transpose().map_err(changed)?;
+            let own = own.and_then(|own| scan::open_pack(own).ok());
+            let own = own.map(|mut own| languages(path, &mut own, save.version, &mut Vec::new()));
+            found.replaced = Some(own.unwrap_or_default());
         }
         let texts: Vec<(usize, String, Kind)> = (0..pack.len())
             .filter_map(|index| {
@@ -128,6 +161,34 @@ impl Resources {
             lines.flat_map(|lines| lines.into_keys()).collect()
         })
     }
+}
+
+/// The language files in the pack at `path` that a game of `version` reads,
+/// and in `unreadable` those nobody can.
+fn languages<R: Read + Seek>(
+    path: &str,
+    pack: &mut ZipArchive<R>,
+    version: i32,
+    unreadable: &mut Vec<String>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    for (index, path) in scan::languages(path, pack) {
+        // One that doesn't say its version has whatever it has.
+        if version > 0 && path.ends_with(".json") != (version >= JSON_LANGUAGES) {
+            continue;
+        }
+        match scan::read_member(pack, index) {
+            Ok(bytes) => found.push((path, bytes)),
+            Err(_) => unreadable.push(path),
+        }
+    }
+    found
+}
+
+/// Whether a zip is a resource pack, not a data pack or anything else.
+pub(super) fn is_resource_pack<R: Read + Seek>(pack: &ZipArchive<R>) -> bool {
+    let mut names = pack.file_names().filter_map(Result::ok);
+    pack.index_for_name("pack.mcmeta").is_some() && names.any(|name| name.starts_with("assets/"))
 }
 
 /// A member's path below `assets/`, there or in an overlay's folder.

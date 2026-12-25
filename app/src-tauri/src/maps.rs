@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use moru_cli::desktop_inputs::directory;
-use moru_core::world::{self, Left};
+use moru_core::world::{self, Left, MapSource};
 use moru_runtime::pictures::FontShelf;
 use moru_runtime::{MapExport, MapPackExport, PackName};
 use moru_translate::JobDir;
@@ -12,7 +12,7 @@ use moru_translate::review::Withheld;
 use serde::Serialize;
 
 use crate::locations::{DirectoryGrant, InstanceMetadata, NAME_UNITS, label, thumbnail};
-use crate::{FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
+use crate::{Environment, FolderPurpose, ToolPickKind, Workbench, blocking, path_text};
 
 mod pictures;
 mod shared;
@@ -44,8 +44,8 @@ pub struct MapCopy {
 #[derive(Debug, Serialize)]
 pub struct MapPack {
     /// The folder it is in, which opens.
-    directory: String,
-    path: String,
+    pub(crate) directory: String,
+    pub(crate) path: String,
     /// How many of those lines are translated with it.
     translated: usize,
     /// How many there are.
@@ -149,6 +149,62 @@ impl Workbench {
         blocking(move || this.open_path(&path).map(Some)).await
     }
 
+    /// Pick the resource pack the open map is played with, for one that came
+    /// apart from the map: its zip or its folder. It is used instead of what
+    /// the map has itself.
+    pub async fn choose_map_pack(&self, zip: bool) -> Result<Option<world::MapPack>, String> {
+        let selection = self.selection()?;
+        if !selection.metadata.map {
+            return Err("Only a map is translated with a resource pack.".into());
+        }
+        let picked = match zip {
+            true => {
+                let title = self.title([
+                    "맵의 리소스팩 ZIP 선택",
+                    "Choose the ZIP of the map's resource pack",
+                    "マップのリソースパックの ZIP を選択",
+                    "选择地图资源包的 ZIP",
+                ]);
+                self.pick_tool(ToolPickKind::Zip, title.into()).await?
+            }
+            false => self.pick(FolderPurpose::ResourcePack).await?,
+        };
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let this = self.clone();
+        blocking(move || {
+            let path = path.canonicalize().map_err(crate::detail)?;
+            if let Environment::Portable { fixture, .. } = &this.0.environment
+                && !path.starts_with(fixture)
+            {
+                return Err("The QA host can only open its configured fixture.".into());
+            }
+            let source = MapSource {
+                save: &selection.path,
+                pack: Some(&path),
+            };
+            let pack = world::map_pack(source)?;
+            this.use_map_pack(&selection.path, Some(path.clone()))?;
+            Ok(pack)
+        })
+        .await
+    }
+
+    /// Go back to the resource pack the open map has itself.
+    pub async fn clear_map_pack(&self) -> Result<(), String> {
+        let map = self.selection()?.path;
+        self.use_map_pack(&map, None)
+    }
+
+    fn use_map_pack(&self, map: &Path, pack: Option<PathBuf>) -> Result<(), String> {
+        let mut selected = crate::lock(&self.0.selected);
+        let selected = selected.as_mut().filter(|open| open.path == map);
+        selected.ok_or("The selected map changed.")?.map_pack = pack;
+        *crate::lock(&self.0.scanned) = None;
+        Ok(())
+    }
+
     /// Save a translated copy of the job's map into a folder the person
     /// picks: a world folder of its own, or a zip to share.
     pub async fn export_map(&self, id: String, zip: bool) -> Result<Option<MapCopy>, String> {
@@ -182,29 +238,42 @@ impl Workbench {
         blocking(move || {
             let _lease = lease;
             let picked = DirectoryGrant::capture(&this.export_folder(&out)?)?;
-            this.check_job_source(&job)?;
-            let name = this.export_name(&job);
-            let folder = picked.checked()?;
-            let path = moru_runtime::map_pack_path(&job.record.target, &name, folder);
-            let MapPackExport {
-                path,
-                translated,
-                of,
-                withheld,
-            } = moru_runtime::export_map_pack(&job, &path)?;
-            let opened = picked
+            let mut pack = this.pack_map(&job, &picked)?;
+            pack.open_error = picked
                 .checked()
-                .and_then(|folder| this.0.shell.open_directory(folder));
-            Ok(Some(MapPack {
-                directory: path_text(dunce::simplified(&out)),
-                path: path_text(dunce::simplified(&path)),
-                translated,
-                of,
-                withheld,
-                open_error: opened.err(),
-            }))
+                .and_then(|folder| this.0.shell.open_directory(folder))
+                .err();
+            Ok(Some(pack))
         })
         .await
+    }
+
+    /// Write the resource pack of the job's map beside the map.
+    pub(crate) fn pack_map_beside(&self, job: &JobDir) -> Result<MapPack, String> {
+        let map = Path::new(&job.record.modpack);
+        let out = map.parent().ok_or("The map is in no folder.")?;
+        self.pack_map(job, &DirectoryGrant::capture(out)?)
+    }
+
+    fn pack_map(&self, job: &JobDir, folder: &DirectoryGrant) -> Result<MapPack, String> {
+        self.check_job_source(job)?;
+        let name = self.export_name(job);
+        let folder = folder.checked()?;
+        let path = moru_runtime::map_pack_path(&job.record.target, &name, folder);
+        let MapPackExport {
+            path,
+            translated,
+            of,
+            withheld,
+        } = moru_runtime::export_map_pack(job, &path)?;
+        Ok(MapPack {
+            directory: path_text(dunce::simplified(folder)),
+            path: path_text(dunce::simplified(&path)),
+            translated,
+            of,
+            withheld,
+            open_error: None,
+        })
     }
 
     async fn map_job(&self, id: String) -> Result<JobDir, String> {

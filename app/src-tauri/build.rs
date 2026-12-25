@@ -17,6 +17,8 @@ fn main() {
             "picture_preview",
             "picture_save",
             "choose_map",
+            "choose_map_pack",
+            "clear_map_pack",
             "open_dropped",
             "export_map",
             "export_map_pack",

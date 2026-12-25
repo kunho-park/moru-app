@@ -1,6 +1,8 @@
 //! What a world's own resource pack says, and draws.
 
 use super::*;
+use crate::scanner::Scanner;
+use crate::world::{MapSource, MapWay};
 
 const TEXTS: &str = "assets/minecraft/texts";
 
@@ -488,4 +490,236 @@ fn a_line_the_map_has_untranslated_in_the_language_needs_a_copy() {
     // All but the gate, whose line in the map's own pack is above any other.
     let found = scan(&world.root).map.unwrap();
     assert_eq!((pack.translated, found.pack_rows), (2, 2));
+    let needs_copy = [("functions".to_owned(), 1), ("languages".to_owned(), 1)];
+    assert_eq!(found.map_rows, BTreeMap::from(needs_copy));
+}
+
+/// The scan of a map with the pack at `pack` chosen for it.
+fn scan_with(world: &World, pack: &Path) -> Result<ScanResult, String> {
+    let scanner = Scanner::new("en_us", "ko_kr", &[]).with_map_pack(Some(pack));
+    let scan = scanner.scan(&world.root);
+    scan.map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_chosen_pack_is_read_and_written_instead_of_the_maps_own() {
+    let say = |line: &str| format!(r#"{{"castle.gate":"{line}"}}"#);
+    let named = |line: &str, format: u32| {
+        let about = format!(r#"{{"pack":{{"pack_format":{format},"description":""}}}}"#);
+        zipped(&[
+            ("pack.mcmeta", about.as_bytes()),
+            ("assets/castle/lang/en_us.json", say(line).as_bytes()),
+            ("assets/castle/textures/key.png", b"\x89PNG"),
+        ])
+    };
+    for (version, release, place, format) in [
+        (4189, "1.21.4", "resources.zip", 46),
+        (5023, "26.3", "resourcepacks/resources.zip", 97),
+    ] {
+        for own in [None, Some(named("The old gate", format))] {
+            let world = small(version, release, "", "say Welcome\n");
+            if let Some(own) = &own {
+                world.file(place, own);
+            }
+            let alone = crate::world::patch::fingerprint(&world.root).unwrap();
+            // A download, or the folder it was unpacked to.
+            let zip = world.out.join("Castle Pack.zip");
+            std::fs::write(&zip, named("The gate is open", format)).unwrap();
+            let folder = world.out.join("Castle Pack");
+            for (name, bytes) in members(std::fs::read(&zip).unwrap()) {
+                let file = folder.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, bytes).unwrap();
+            }
+            std::fs::create_dir(folder.join(".git")).unwrap();
+            std::fs::write(folder.join(".git/config"), "[core]").unwrap();
+
+            for pack in [&zip, &folder] {
+                let found = scan_with(&world, pack).unwrap();
+                let line = format!("{place}!/assets/castle/lang/en_us.json#castle.gate");
+                assert_eq!(
+                    listed(&rows(&found)),
+                    [
+                        ("functions/p/p#f#1.say", "Welcome"),
+                        (line.as_str(), "The gate is open")
+                    ]
+                );
+                let map = found.map.as_ref().unwrap();
+                let told = map.pack.as_ref().unwrap();
+                let name = pack.file_name().unwrap().to_str().unwrap();
+                assert_eq!(
+                    (told.name.as_str(), told.chosen, told.fits),
+                    (name, true, true)
+                );
+                assert_eq!(map.pack_rows, 1);
+                // The map is the same one, whatever pack somebody chose.
+                assert_eq!(map.fingerprint, alone);
+
+                let files = outputs(&found, |_, text| Some(loud(text)));
+                let source = MapSource {
+                    save: &world.root,
+                    pack: Some(pack),
+                };
+                let out = tempfile::tempdir().unwrap();
+                let locales = ("en_us", "ko_kr");
+                let copy = out.path().join("copy");
+                let copy =
+                    translate(source, &files, &[], &copy, "en_us", "ko_kr", &|_| ()).unwrap();
+                assert_eq!((copy.changed, copy.translated), (2, 2));
+                let written = members(std::fs::read(copy.path.join(place)).unwrap());
+                let names: Vec<&str> = written.keys().map(String::as_str).collect();
+                assert_eq!(
+                    names,
+                    [
+                        "assets/castle/lang/en_us.json",
+                        "assets/castle/lang/ko_kr.json",
+                        "assets/castle/textures/key.png",
+                        "pack.mcmeta"
+                    ]
+                );
+                let line = String::from_utf8_lossy(&written["assets/castle/lang/ko_kr.json"]);
+                assert!(line.contains("THE GATE IS OPEN"), "{line}");
+                let small = crate::world::pack(source, &files, locales).unwrap();
+                assert_eq!(small.translated, 1);
+
+                // It is in the copy whatever of it is translated.
+                let nothing = out.path().join("same.zip");
+                let same =
+                    translate(source, &[], &[], &nothing, "en_us", "ko_kr", &|_| ()).unwrap();
+                let same = members(std::fs::read(same.path).unwrap());
+                let own = same.keys().filter(|name| name.ends_with(place));
+                assert_eq!(own.count(), 1);
+                let within = members(same[&format!("same/{place}")].clone());
+                assert!(within.contains_key("assets/castle/textures/key.png"));
+                let line = String::from_utf8_lossy(&within["assets/castle/lang/en_us.json"]);
+                assert!(line.contains("The gate is open"), "{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_line_a_chosen_pack_has_untranslated_needs_no_copy() {
+    let world = small(4189, "1.21.4", "", "say Welcome\n");
+    let pack = world.out.join("Castle.zip");
+    let line = br#"{"castle.gate":"The gate is open"}"#;
+    let pack_with = |format: &[u8]| {
+        zipped(&[
+            ("pack.mcmeta", format),
+            ("assets/castle/lang/en_us.json", line),
+            ("assets/castle/lang/ko_kr.json", line),
+        ])
+    };
+    std::fs::write(&pack, pack_with(br#"{"pack":{"pack_format":46}}"#)).unwrap();
+    let found = scan_with(&world, &pack).unwrap();
+    assert_eq!(found.map.as_ref().unwrap().pack_rows, 1);
+    let files = outputs(&found, |_, text| Some(loud(text)));
+    let source = MapSource {
+        save: &world.root,
+        pack: Some(&pack),
+    };
+    let small = crate::world::pack(source, &files, ("en_us", "ko_kr")).unwrap();
+    assert_eq!(small.translated, 1);
+}
+
+#[test]
+fn a_pack_for_another_game_version_is_told_and_read_as_the_map_does() {
+    let world = small(4189, "1.21.4", "", "say Welcome\n");
+    let pack = world.out.join("Castle.zip");
+    let lines: &[u8] = br#"{"castle.gate":"The gate is open"}"#;
+    for (about, language, fits, of) in [
+        (r#"{"pack_format":15}"#, "en_us.json", false, 1),
+        (
+            r#"{"pack_format":15,"supported_formats":[15,46]}"#,
+            "en_us.json",
+            true,
+            1,
+        ),
+        (
+            r#"{"pack_format":42,"supported_formats":{"min_inclusive":42,"max_inclusive":60}}"#,
+            "en_us.json",
+            true,
+            1,
+        ),
+        (
+            r#"{"min_format":[69,0],"max_format":84}"#,
+            "en_us.json",
+            false,
+            1,
+        ),
+        // Before Java 1.13 a pack has other files, which no later game reads.
+        (r#"{"pack_format":3}"#, "en_us.lang", false, 0),
+    ] {
+        let about = format!(r#"{{"pack":{about}}}"#);
+        let language = format!("assets/castle/lang/{language}");
+        let lines = if language.ends_with(".lang") {
+            b"castle.gate=The gate is open".as_slice()
+        } else {
+            lines
+        };
+        let zip = zipped(&[("pack.mcmeta", about.as_bytes()), (&language, lines)]);
+        std::fs::write(&pack, zip).unwrap();
+        let map = scan_with(&world, &pack).unwrap().map.unwrap();
+        assert_eq!(
+            (map.pack.unwrap().fits, map.pack_rows),
+            (fits, of),
+            "{about}"
+        );
+    }
+}
+
+#[test]
+fn what_is_no_resource_pack_is_refused_with_its_reason() {
+    let world = small(4189, "1.21.4", "", "say Welcome\n");
+    let about: &[u8] = br#"{"pack":{"pack_format":61}}"#;
+    let refused = |path: &Path| scan_with(&world, path).err().unwrap();
+    let gone = world.out.join("gone.zip");
+    assert!(refused(&gone).starts_with("map-pack-gone: "));
+    let data = world.out.join("data.zip");
+    let function = ("data/p/function/f.mcfunction", b"say hi".as_slice());
+    std::fs::write(&data, zipped(&[("pack.mcmeta", about), function])).unwrap();
+    let text = world.out.join("pack.txt");
+    std::fs::write(&text, "no zip").unwrap();
+    let folder = world.out.join("folder");
+    std::fs::create_dir_all(folder.join("assets/castle/lang")).unwrap();
+    for path in [&data, &text, &folder, &world.root] {
+        let error = refused(path);
+        assert!(error.starts_with("map-pack-invalid: "), "{error}");
+        assert_eq!(crate::world::check_pack(path), Err(error));
+    }
+}
+
+#[test]
+fn a_shared_line_finds_its_place_in_whatever_pack_it_is() {
+    use crate::world::patch::{Patch, apply};
+    let lines: &[u8] = br#"{"castle.gate":"The gate is open"}"#;
+    let pack = zipped(&[
+        ("pack.mcmeta", br#"{"pack":{"pack_format":46}}"#),
+        ("assets/castle/lang/en_us.json", lines),
+    ]);
+    let made = small(4189, "1.21.4", "", "say Welcome\n");
+    let chosen = made.out.join("Castle.zip");
+    std::fs::write(&chosen, &pack).unwrap();
+    let found = scan_with(&made, &chosen).unwrap();
+    let print = &found.map.as_ref().unwrap().fingerprint;
+    let patch = |all: bool| {
+        let mut files = outputs(&found, |_, text| Some(loud(text)));
+        files.retain(|file| all || !crate::world::is_rows(&file.source_path));
+        Patch::new("Castle", None, print, ("en_us", "ko_kr"), None, &files).unwrap()
+    };
+    assert_eq!(
+        (patch(true).way(), patch(false).way()),
+        (MapWay::Copy, MapWay::Pack)
+    );
+
+    // Beside the world, and in it.
+    for place in ["Castle Pack.zip", "resources.zip"] {
+        let theirs = small(4189, "1.21.4", "", "say Welcome\n");
+        theirs.file(place, &pack);
+        let copy = theirs.out.join("copy");
+        let applied = apply(&theirs.root, &patch(true), &copy).unwrap();
+        assert_eq!((applied.unmatched, applied.missing), (0, 0), "{place}");
+        let written = members(std::fs::read(copy.join("resources.zip")).unwrap());
+        assert!(written.contains_key("assets/castle/lang/ko_kr.json"));
+    }
 }

@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use moru_core::scanner::Scanner;
 use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
 use moru_translate::review::{ManualEdit, Review, ReviewFilter, ReviewPreview, RowId};
@@ -117,9 +116,8 @@ fn read_over(
         record.options.review_model = Some(model).filter(|id| *id != record.model);
     }
     // What a map's lines belong to is only in the map.
-    let scan = record.options.map.then(|| {
-        Scanner::new(&record.source, &record.target, &[]).scan(Path::new(&record.modpack))
-    });
+    let scan = record.options.map;
+    let scan = scan.then(|| record.scanner().scan(Path::new(&record.modpack)));
     let scenes = match scan {
         Some(Ok(scan)) => scan.scenes,
         _ => Vec::new(),

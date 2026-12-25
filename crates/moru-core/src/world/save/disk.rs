@@ -12,9 +12,10 @@ use std::{
 use flate2::read::MultiGzDecoder;
 
 use super::{
-    LEVEL, MAX_BYTES, MAX_ENTRIES, NOT_A_SAVE, Origin, Result, Save, SaveFile, Storage, Stream,
-    TOO_LARGE, Zipped, is_zip, locate_zipped, saved_by, several, titled,
+    Held, LEVEL, MAX_BYTES, MAX_ENTRIES, MAX_FILE, NOT_A_SAVE, Origin, Result, Save, SaveFile,
+    Storage, Stream, TOO_LARGE, Zipped, is_zip, locate_zipped, saved_by, several, titled,
 };
+use crate::archive::{NewMember, write_zip};
 use crate::cause::at;
 use crate::golden::is_link;
 use crate::world::{nbt::Tag, region};
@@ -250,7 +251,87 @@ fn locate(path: &Path) -> Result<Option<Place>> {
     Ok(locate_zipped(ZipFile::at(path.to_owned(), None))?.map(Place::Zip))
 }
 
+/// A map on the disk.
+#[derive(Clone, Copy, Debug)]
+pub struct MapSource<'a> {
+    /// A world folder, or the zip a map is shared as.
+    pub save: &'a Path,
+    /// The resource pack a person chose for it, a zip or a folder, instead of
+    /// what it has itself.
+    pub pack: Option<&'a Path>,
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for MapSource<'a> {
+    fn from(save: &'a P) -> Self {
+        MapSource {
+            save: save.as_ref(),
+            pack: None,
+        }
+    }
+}
+
+/// Whether `path` is a resource pack a map can have; an error says why it is
+/// none.
+pub fn check_pack(path: &Path) -> Result<()> {
+    read_pack(path).map(drop)
+}
+
+/// The resource pack at `path`, as a zip.
+fn read_pack(path: &Path) -> Result<Held> {
+    const NONE: &str =
+        "map-pack-invalid: This is no resource pack: it has no pack.mcmeta with its assets.";
+    const LARGE: &str = "map-pack-large: A resource pack for a map can have at most 2 GiB.";
+    let gone = |error: io::Error| format!("map-pack-gone: {}", at(path.display(), error));
+    let meta = fs::metadata(path).map_err(gone)?;
+    let zip = if meta.is_dir() {
+        let files = inventory(path).map_err(|_| NONE)?;
+        let hidden = |entry: &Entry| {
+            let mut parts = entry.path.iter();
+            parts.any(|part| part.as_encoded_bytes().starts_with(b"."))
+        };
+        let files = files
+            .into_iter()
+            .filter(|entry| !entry.stamp.directory && !hidden(entry));
+        let files: Vec<Entry> = files.collect();
+        if files.iter().map(|entry| entry.stamp.len).sum::<u64>() > MAX_FILE {
+            return Err(LARGE.into());
+        }
+        let read = files.iter().map(|entry| {
+            let bytes = fs::read(path.join(&entry.path))?;
+            Ok((slashed(&entry.path), bytes))
+        });
+        let read: Vec<(String, Vec<u8>)> = read.collect::<io::Result<_>>().map_err(gone)?;
+        let packed = |name: &str| name.ends_with(".png") || name.ends_with(".ogg");
+        let members = read.iter().map(|(name, data)| NewMember {
+            name,
+            data,
+            deflate: !packed(name),
+        });
+        write_zip(&members.collect::<Vec<_>>()).map_err(gone)?
+    } else if meta.len() > MAX_FILE {
+        return Err(LARGE.into());
+    } else {
+        fs::read(path).map_err(gone)?
+    };
+    let zip = Held::from(zip);
+    let whole = (&zip as &dyn Storage).archive().is_ok_and(|pack| {
+        let mut names = pack.file_names().filter_map(std::result::Result::ok);
+        pack.index_for_name("pack.mcmeta").is_some()
+            && names.any(|name| name.starts_with("assets/"))
+    });
+    whole.then_some(zip).ok_or_else(|| NONE.into())
+}
+
 impl Save {
+    /// The map at `source`, with the pack that was chosen for it.
+    pub fn of(source: MapSource<'_>) -> Result<Self> {
+        let mut save = Self::open(source.save)?;
+        if let Some(pack) = source.pack {
+            save.choose(folder_name(pack), read_pack(pack)?);
+        }
+        Ok(save)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         match locate(path)? {
             Some(Place::Folder(root)) => Self::open_folder(&root),

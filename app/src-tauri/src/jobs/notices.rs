@@ -204,6 +204,12 @@ fn need(what: Need) -> [&'static str; 4] {
             "Modpack フォルダーなし",
             "找不到整合包文件夹",
         ],
+        Need::MapPack => [
+            "맵의 리소스팩을 찾지 못했어요",
+            "The map's resource pack was not found",
+            "マップのリソースパックなし",
+            "找不到地图的资源包",
+        ],
         Need::Version => [
             "모드팩 버전이 바뀌었어요",
             "The pack's version changed",

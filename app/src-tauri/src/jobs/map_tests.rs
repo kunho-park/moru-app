@@ -52,6 +52,7 @@ fn write_world(map: &Path, level: &[u8], text: &str) {
 
 struct MapShell {
     map: PathBuf,
+    pack: PathBuf,
     exports: PathBuf,
     opened: Mutex<Vec<PathBuf>>,
 }
@@ -60,6 +61,7 @@ impl Shell for MapShell {
     fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         Ok(Some(match purpose {
             FolderPurpose::Map | FolderPurpose::Modpack => self.map.clone(),
+            FolderPurpose::ResourcePack => self.pack.clone(),
             FolderPurpose::MapCopy | FolderPurpose::MapPack => self.exports.clone(),
             _ => panic!("no other folder is asked for"),
         }))
@@ -107,6 +109,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
     fs::create_dir_all(&exports).unwrap();
     let shell = Arc::new(MapShell {
         map: map.clone(),
+        pack: map.join("story-pack"),
         exports: exports.clone(),
         opened: Mutex::default(),
     });
@@ -357,6 +360,7 @@ async fn a_maps_own_lines_are_saved_as_a_resource_pack() {
     fs::create_dir_all(&exports).unwrap();
     let shell = Arc::new(MapShell {
         map: map.clone(),
+        pack: map.join("story-pack"),
         exports: exports.clone(),
         opened: Mutex::default(),
     });
@@ -410,6 +414,154 @@ async fn a_maps_own_lines_are_saved_as_a_resource_pack() {
     tokio::select! {
         () = serve(model, "200 OK", "application/x-ndjson", reply) => unreachable!(),
         result = tokio::time::timeout(Duration::from_secs(60), scenario) => result.unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_map_goes_the_way_a_person_chose_and_the_other_one_later() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let map = root.join("Old Castle");
+    write_map(
+        &map,
+        "tellraw @a {\"text\":\"Open the map\"}\ntellraw @a {\"translate\":\"story.compass\"}\n",
+    );
+    // What a person downloads apart from the map.
+    let pack = root.join("story-pack");
+    let lines = pack.join("assets/story/lang/en_us.json");
+    fs::create_dir_all(lines.parent().unwrap()).unwrap();
+    fs::write(&lines, r#"{"story.compass":"Trail Compass"}"#).unwrap();
+    let about = r#"{"pack":{"pack_format":15,"description":""}}"#;
+    fs::write(pack.join("pack.mcmeta"), about).unwrap();
+    let shell = Arc::new(MapShell {
+        map: map.clone(),
+        pack: pack.clone(),
+        exports: root.join("data/exports"),
+        opened: Mutex::default(),
+    });
+    let (model, model_origin) = listener().await;
+    let environment = Environment::Portable {
+        fixture: root.clone(),
+        model_origin: Some(model_origin),
+        web_origin: None,
+    };
+    let wb = Workbench::new(root.join("data"), environment, shell).unwrap();
+    let asked = Mutex::new(String::new());
+    let answer = |path: &str, body: &[u8]| {
+        lock(&asked).push_str(&String::from_utf8_lossy(body));
+        reply(path, body)
+    };
+    let scan = async || {
+        let scan = wb.scan_selected("en_us".into(), "ko_kr".into(), |_| {});
+        json!(scan.await.unwrap())
+    };
+    let way = |way| Scope {
+        way,
+        ..Scope::default()
+    };
+    let scenario = async {
+        wb.choose_map(false).await.unwrap();
+        let alone = scan().await;
+        let nothing =
+            json!({"way": "pack", "lines": 0, "stays": {"functions": 1}, "blocked": "pack-empty"});
+        assert_eq!(
+            (&alone["map"]["pack"], &alone["ways"][0]),
+            (&Value::Null, &nothing)
+        );
+        let locales = || ("en_us".to_owned(), "ko_kr".to_owned());
+        let preview = async |scope| {
+            let (source, target) = locales();
+            wb.scope_preview(source, target, scope, None).await
+        };
+        let refused = preview(way(MapWay::Pack)).await.err().unwrap();
+        assert!(refused.starts_with("pack-empty: "), "{refused}");
+        let order = |scope| Order {
+            share: Some(false),
+            apply: Some(true),
+            scope: Some(scope),
+            ..Order::default()
+        };
+        let (source, target) = locales();
+        let refused = wb.start_job(source, target, order(way(MapWay::Pack))).await;
+        assert!(refused.err().unwrap().starts_with("pack-empty: "));
+
+        let chosen = json!(wb.choose_map_pack(false).await.unwrap());
+        let told = json!({"name": "story-pack", "chosen": true, "fits": true});
+        assert_eq!(chosen, told);
+        let found = scan().await;
+        assert_eq!(found["map"]["pack"], chosen);
+        assert_eq!(found["scope"], json!({}));
+        assert_eq!(
+            found["ways"],
+            json!([
+                {"way": "pack", "lines": 1, "stays": {"functions": 1}, "blocked": null},
+                {"way": "copy", "lines": 2, "stays": {}, "blocked": null}
+            ])
+        );
+        let less = json!(preview(way(MapWay::Pack)).await.unwrap());
+        assert_eq!(less["pending"], 1);
+        assert_eq!(less["left_out"], json!({"files": 1, "lines": 1}));
+        assert_eq!(
+            json!(preview(way(MapWay::Copy)).await.unwrap())["pending"],
+            2
+        );
+
+        wb.save_settings(Settings {
+            translate_model: "ollama/fixture".into(),
+            review: Some(moru_translate::ReviewDepth::Off),
+            ..Settings::default()
+        })
+        .await
+        .unwrap();
+        let id = run(&wb, order(way(MapWay::Pack))).await.id;
+        assert!(
+            !lock(&asked).contains("Open the map"),
+            "a line that stays was sent"
+        );
+        wb.finish_due(now_ms()).await;
+        let after = json!(now(&wb, &id).after);
+        let small = root.join("Old Castle 한글패치 리소스팩.zip");
+        assert_eq!(after["place"]["state"], "done", "{after}");
+        assert_eq!(after["copy"]["way"], "pack");
+        assert_eq!(after["copy"]["path"], path_text(dunce::simplified(&small)));
+        let files = Archive::open(&small).unwrap().files().unwrap();
+        assert!(String::from_utf8_lossy(&files[0].2).contains("탐험 나침반"));
+        assert!(!root.join("Old Castle 한글패치").exists());
+
+        // Only what is left is sent when the map may change after all.
+        lock(&asked).clear();
+        let more = Order {
+            apply: Some(true),
+            ..order(way(MapWay::Copy))
+        };
+        go_on(&wb, &id, more).await;
+        assert!(lock(&asked).contains("Open the map"));
+        wb.finish_due(now_ms()).await;
+        let after = json!(now(&wb, &id).after);
+        assert_eq!(after["copy"]["way"], "copy", "{after}");
+        let copy = root.join("Old Castle 한글패치");
+        let function = fs::read_to_string(copy.join(FUNCTION)).unwrap();
+        assert!(function.contains("지도 열기"), "{function}");
+        let own = Archive::open(&copy.join("resources.zip")).unwrap().files();
+        let line = |(name, _, text): &(String, _, Vec<u8>)| {
+            name.ends_with("ko_kr.json") && String::from_utf8_lossy(text).contains("탐험 나침반")
+        };
+        assert!(own.unwrap().iter().any(line));
+
+        // The job goes on with the pack it was made with, or says it is gone.
+        wb.clear_map_pack().await.unwrap();
+        assert_eq!(scan().await["map"]["pack"], Value::Null);
+        fs::create_dir_all(root.join("data/exports")).unwrap();
+        wb.export_map_pack(id.clone()).await.unwrap().unwrap();
+        fs::rename(&pack, root.join("elsewhere")).unwrap();
+        let gone = wb.export_map_pack(id.clone()).await.err().unwrap();
+        assert!(gone.starts_with("map-pack-gone: "), "{gone}");
+        let gone = wb.choose_map_pack(false).await.err().unwrap();
+        assert!(!gone.is_empty());
+    };
+    tokio::select! {
+        () = serve(model, "200 OK", "application/x-ndjson", answer) => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(120), scenario) => result.unwrap(),
     }
 }
 

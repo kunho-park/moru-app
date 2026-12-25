@@ -838,10 +838,12 @@ fn harvest_keeps_name_readings_but_skips_untranslated_filler() {
             ("item.a.missing", "Void Orb"),
             ("item.a.placeholder", "%s Press"),
             ("item.a.tooltip", "Right-click to cast a spell."),
+            ("item.a.initial", "i"),
         ]),
         &map(&[
             ("item.a.placeholder", "%s 프레스"),
             ("item.a.tooltip", "우클릭으로 주문을 시전합니다."),
+            ("item.a.initial", "철"),
         ]),
     );
     assert!(skipped.is_empty());

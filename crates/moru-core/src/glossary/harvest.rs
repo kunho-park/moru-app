@@ -24,6 +24,9 @@ static PLACEHOLDER_RE: LazyLock<Regex> =
 
 /// Translations may expand; a generous cap for target-side names.
 const MAX_TARGET_CHARS: usize = 64;
+/// What is shorter is an initial, the `i` on an iron coin, and would be looked
+/// for in every sentence.
+const MIN_LATIN_CHARS: usize = 3;
 
 /// One name pair found in a mod's own lang files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +80,7 @@ pub fn translated_term(
         return None;
     }
     let source = clean_text(raw_source);
-    if !is_name_value(&source) {
+    if !is_name_value(&source) || source.is_ascii() && source.len() < MIN_LATIN_CHARS {
         return None;
     }
     let target = clean_text(target);

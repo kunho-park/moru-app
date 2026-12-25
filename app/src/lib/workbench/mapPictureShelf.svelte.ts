@@ -10,7 +10,7 @@ export type PictureState = {
   error: string | null;
 };
 
-/** Per-job cache of map wall pictures. Asks `map_picture` once per picture and asks again when any of its lines changes. */
+/** Per-job cache of pictures (map walls and modpack menus/guides). Asks `picture` once per picture and asks again when any of its lines changes. */
 export class MapPictureShelf {
   entries = new SvelteMap<string, PictureState>();
   #seq = new Map<string, number>();
@@ -42,7 +42,7 @@ export class MapPictureShelf {
       error: null,
     });
     try {
-      const data = await this.client.call('map_picture', { id: this.id, picture });
+      const data = await this.client.call('picture', { id: this.id, picture });
       if (this.#seq.get(picture) !== seq) return;
       this.entries.set(picture, { status: 'ready', revision, data, refreshing: false, error: null });
     } catch (err) {

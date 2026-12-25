@@ -67,11 +67,13 @@
     return () => observer.disconnect();
   }
 
+  let coarse = $derived(data?.coarse !== false);
+
   let display = $derived.by(() => {
     if (!data) return null;
     const pad = embedded ? 28 : 16;
     const availW = trayWidth > 40 ? trayWidth - pad : (compact ? 320 : 520);
-    return pixelDisplaySize(data.width, data.height, availW, maxHeight, compact ? 3 : 4);
+    return pixelDisplaySize(data.width, data.height, availW, maxHeight, compact ? 3 : 4, coarse);
   });
 
   let leftSummary = $derived.by(() => {
@@ -114,7 +116,7 @@
         {#if !heading}
           <span class="pic-dims mono">
             {num.format(data.width)} × {num.format(data.height)}
-            {#if display && display.zoom >= 2 && Number.isInteger(display.zoom)}
+            {#if coarse && display && display.zoom >= 2 && Number.isInteger(display.zoom)}
               · {display.zoom}×
             {/if}
           </span>
@@ -153,7 +155,7 @@
     <div class="pic-tray" {@attach measure}>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class={['pic-canvas', { 'is-interactive': hasTranslation, 'is-refreshing': refreshing }]}
+        class={['pic-canvas', { 'is-interactive': hasTranslation, 'is-refreshing': refreshing, 'is-smooth': !coarse }]}
         style:width={display ? `${display.width}px` : `${data.width}px`}
         style:height={display ? `${display.height}px` : `${data.height}px`}
         title={hasTranslation ? t.pictureHoldOriginal : undefined}
@@ -372,6 +374,9 @@
     image-rendering: pixelated;
     user-select: none;
     -webkit-user-drag: none;
+  }
+  .pic-canvas.is-smooth .pic-img {
+    image-rendering: auto;
   }
   .pic-img.is-hidden {
     visibility: hidden;

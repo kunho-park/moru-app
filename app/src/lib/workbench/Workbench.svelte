@@ -10,7 +10,6 @@
   import HistoryDrawer from './HistoryDrawer.svelte';
   import ManualExportModal from './ManualExportModal.svelte';
   import Notice from './Notice.svelte';
-  import PictureReview from './PictureReview.svelte';
   import Review from './Review.svelte';
   import SettingsSurface from './SettingsSurface.svelte';
   import type { WorkbenchState } from './state.svelte';
@@ -32,7 +31,6 @@
   let historyOpen = $state(false);
   let exportOpen = $state(false);
   let deleteTarget = $state<JobCard | null>(null);
-  let showPictures = $state(false);
   let showToolbox = $state(false);
   /** What 2.1 can do with the jobs of 2.0, told once. */
   const olderJobsKey = 'moru:older-jobs-seen';
@@ -54,9 +52,6 @@
       wb.close();
     } else if (wb.dialog?.kind === 'export') {
       openExport();
-      wb.close();
-    } else if (wb.dialog?.kind === 'pictures') {
-      showPictures = true;
       wb.close();
     } else if (wb.dialog?.kind === 'toolbox') {
       showToolbox = true;
@@ -127,13 +122,12 @@
           {wb}
           {theme}
           onOpenExport={openExport}
-          onOpenPictures={() => (showPictures = true)}
           onOpenToolbox={() => (showToolbox = true)}
           onOpenSetup={() => { overlay = 'none'; flow.go('connect'); }}
         />
       {:else if active === 'review'}
         {#if reviewJob}
-          <Review {wb} job={reviewJob} onOpenPictures={reviewJob.is_map ? undefined : () => (showPictures = true)} />
+          <Review {wb} job={reviewJob} />
         {:else}
           <div class="plate plate-pad"><p class="fact-line">{wb.text.noJob}</p></div>
         {/if}
@@ -157,9 +151,6 @@
       {/if}
       {#if exportOpen && exportJob}
         <ManualExportModal {wb} job={exportJob} locale={wb.locale} onClose={() => (exportOpen = false)} />
-      {/if}
-      {#if showPictures}
-        <PictureReview {wb} close={() => (showPictures = false)} />
       {/if}
       {#if showToolbox}
         <Toolbox {wb} close={() => (showToolbox = false)} />

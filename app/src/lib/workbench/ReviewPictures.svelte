@@ -4,7 +4,7 @@
   import { copy as baseCopy } from './copy';
   import { fmt } from './flowCopy';
   import { rowKey, type Job, type ReviewRow } from './ipc';
-  import { leftByKey, pictureLeftReason, type PictureGroup } from './mapPictures';
+  import { leftByKey, pictureLeftReason, pictureOrigin, type PictureGroup } from './mapPictures';
   import type { ReviewDesk } from './ReviewDesk.svelte';
   import { reviewCopy } from './reviewCopy';
   import ReviewIssues from './ReviewIssues.svelte';
@@ -224,7 +224,8 @@
   {:else}
     <div class="pics-list">
       {#each shownGroups as { group, index } (group.picture)}
-        {@const look = pictureGroupLook(group.picture, group.revision, index, d, wb.locale)}
+        {@const origin = pictureOrigin(group, index, d.places, wb.locale, n => fmt(t.pictureTitle, { n: num.format(n) }))}
+        {@const look = pictureGroupLook(group.picture, group.file, group.revision, index, d, wb.locale)}
         {@const entry = d.pictures.get(group.picture) ?? null}
         {@const leftMap = leftByKey(entry?.data)}
         {@const pending = dirtyRows(group)}
@@ -232,7 +233,10 @@
         <article class="plate pic-card" {@attach (node) => observePicture(node, group.picture)}>
           <header class="pic-card-head">
             <div class="pic-card-title">
-              <strong>{fmt(t.pictureTitle, { n: num.format(index + 1) })}</strong>
+              <strong>{origin.title}</strong>
+              {#if origin.file}
+                <code class="pic-origin-file mono" title={group.file}>{origin.file}</code>
+              {/if}
               <span class="pill">{fmt(t.rows, { n: num.format(group.rows.length) })}</span>
               {#if group.issues > 0}
                 <span class="pill pill-warn">
@@ -423,6 +427,7 @@
   }
   .pic-card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .pic-card-title strong { font-size: var(--fs-base); font-weight: 650; color: var(--fg); }
+  .pic-origin-file { font-size: var(--fs-xs); color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 28ch; }
   .pic-card-actions { display: flex; align-items: center; gap: 6px; }
 
   .pic-card-body {

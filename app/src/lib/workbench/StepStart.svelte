@@ -51,8 +51,14 @@
   });
   let shownUnits = $derived(filteredUnits.slice(modPage * modPageSize, (modPage + 1) * modPageSize));
   let kinds = $derived(start ? kindRows(start.units, start.scope) : []);
-  let mapPictures = $derived(start?.map ? (start.pictures ?? 0) : 0);
+  let pictureCount = $derived(start?.pictures ?? 0);
   let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
+  let picturesLabel = $derived(start?.map ? t.switchPicturesLabel : t.switchPackPicturesLabel);
+  let picturesMeta = $derived(
+    start?.map
+      ? fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(pictureCount) })
+      : fmt(picturesOn ? t.switchPackPicturesMeta : t.switchPackPicturesOffMeta, { n: num.format(pictureCount) }),
+  );
 
   function langLabel(code: string): string {
     return Object.hasOwn(gameLocales, code) ? langNames.of(gameLocales[code]!) ?? code : code;
@@ -241,15 +247,13 @@
         {/if}
 
         <div class="plate-list">
-          {#if mapPictures > 0}
+          {#if pictureCount > 0}
             <div class="switch-row">
               <div class="switch-info">
-                <span class="switch-label">{t.switchPicturesLabel}</span>
-                <span class="switch-meta">
-                  {fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(mapPictures) })}
-                </span>
+                <span class="switch-label">{picturesLabel}</span>
+                <span class="switch-meta">{picturesMeta}</span>
               </div>
-              <button type="button" class="switch-btn" role="switch" aria-label={t.switchPicturesLabel}
+              <button type="button" class="switch-btn" role="switch" aria-label={picturesLabel}
                 aria-checked={picturesOn} disabled={start.blocked === 'counting' || start.blocked === 'starting'}
                 onclick={() => void flow.setScope(pickPictures(start.scope, picturesOn))}></button>
             </div>

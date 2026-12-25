@@ -3,9 +3,10 @@
 
 use crate::art::{Colours, Drawn};
 use crate::colour::Lab;
-use crate::find::{find, line_height};
+use crate::find::{enough, find, line_height, reach};
 use crate::frame::Frame;
 use crate::near::{Ground, Near};
+use crate::view::View;
 use crate::{Image, Piece, Reading};
 
 /// Draw each box round the letters it means, and leave out the pieces whose
@@ -30,6 +31,7 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
     for round in 0..6 {
         let frame = |told: &Told| Frame::of(&told.piece, image.width, image.height);
         let frames: Vec<Frame> = told.iter().map(frame).collect();
+        let mut left = enough(image);
         let mut at = 0;
         told.retain_mut(|Told { piece, grows, .. }| {
             let own = at;
@@ -38,14 +40,16 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
             if round > 1 && !*grows {
                 return true;
             }
-            let frame = &frames[own];
-            let near = |(at, other): &(usize, &Frame)| {
-                *at != own && frame.is_near(other, frame.height * 3.0)
-            };
-            let others = frames.iter().enumerate().filter(near);
-            let others: Vec<Frame> = others.map(|(_, other)| *other).collect();
-            let found = letters(image, piece, frame, &others);
             *grows = false;
+            let frame = &frames[own];
+            let Some(rest) = left.checked_sub(frame.area(reach(line_height(piece, frame)), image))
+            else {
+                return true;
+            };
+            left = rest;
+            let others = Frame::beside(&frames, own, frame.height * 3.0);
+            let others: Vec<Frame> = others.map(|other| frames[other]).collect();
+            let found = letters(image, piece, frame, &others);
             match found {
                 Letters::Here(ends) if is_likely(ends, frame) => {
                     right += usize::from(round == 0);
@@ -134,6 +138,18 @@ struct Part {
 }
 
 fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letters {
+    let line = line_height(piece, frame);
+    let bounds = frame.bounds(reach(line), image.width, image.height);
+    let Some(view) = View::of(image, bounds, line) else {
+        return look(image, piece, frame, others);
+    };
+    match look(&view.image, piece, &view.frame(frame), &view.frames(others)) {
+        Letters::Here(ends) => Letters::Here(ends.map(|end| end * view.by as f32)),
+        other => other,
+    }
+}
+
+fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letters {
     let line = line_height(piece, frame);
     // To the sides as far as the widest letter and the gap before it.
     let (aside, above) = ((line * 1.3).max(3.0), (line * 0.9).max(3.0));

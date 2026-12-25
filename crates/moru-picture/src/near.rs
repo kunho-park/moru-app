@@ -48,10 +48,18 @@ impl Near {
         let part = Mask::of(bounds, |_, _| false);
         let places = (0..part.on.len()).map(|at| part.place(at));
         let pixels: Vec<[u8; 4]> = places.clone().map(|(x, y)| image.at(x, y)).collect();
-        let rgb = pixels.iter().map(|[r, g, b, _]| [*r, *g, *b]);
+        // Many pixels are like the one before them.
+        let mut last = ([0; 3], Lab::of([0; 3]));
+        let labs = pixels.iter().map(|[r, g, b, _]| {
+            let rgb = [*r, *g, *b];
+            if rgb != last.0 {
+                last = (rgb, Lab::of(rgb));
+            }
+            last.1
+        });
         Near {
             beyond: places.map(|(x, y)| frame.beyond(x, y)).collect(),
-            labs: rgb.map(Lab::of).collect(),
+            labs: labs.collect(),
             pixels,
             part,
         }
@@ -169,6 +177,11 @@ impl Near {
         let ends = self.those(|at| self.beyond[at] <= 2.0 && mine(at) && letter(at));
         let ends = ends.grown(1, |_| true);
         let around: Vec<usize> = around.into_iter().filter(|at| !ends.on[*at]).collect();
+        // What the letters stand on, past the half pixels at their edge.
+        let letters = self.those(|at| self.beyond[at] <= 0.0 && mine(at) && letter(at));
+        let edge = letters.grown(1, |_| true);
+        let beside = edge.grown(2, |at| mine(at) && !letter(at)).less(&edge);
+        let beside: Vec<usize> = beside.indices().collect();
         let (within, outside) = (self.most(&between), self.most(&around));
         if let Some((ground, count)) = within {
             let is = self.is(ground);
@@ -196,13 +209,8 @@ impl Near {
                     return ground;
                 }
             } else {
-                // A badge may end close to its words. Past the half pixels
-                // at their edge there still is nothing else beside them.
-                let letters = self.those(|at| self.beyond[at] <= 0.0 && mine(at) && letter(at));
-                let edge = letters.grown(1, |_| true);
-                let beside = edge.grown(2, |at| mine(at) && !letter(at));
-                let beside = beside.indices().filter(|at| !edge.on[*at]);
-                if beside.clone().filter(|at| is(*at)).count() * 10 >= beside.count() * 9 {
+                // A badge may end close to its words.
+                if beside.iter().filter(|at| is(**at)).count() * 10 >= beside.len() * 9 {
                     return ground;
                 }
             }
@@ -215,8 +223,8 @@ impl Near {
         let Some((ground, count)) = main else {
             return Ground::Picture;
         };
-        // What else is on a side or two is a drawing beside the letters; on
-        // more of them it is what they stand on.
+        // What else is on a side or two is a drawing beside the letters. On
+        // more of them, or between the letters too, it is what they stand on.
         let is = self.is(ground);
         let mut sides = [(0, 0); 4];
         for at in &around {
@@ -225,10 +233,14 @@ impl Near {
             *other += usize::from(!is(*at));
             *all += 1;
         }
-        let other = sides.iter().filter(|(other, all)| other * 10 > *all);
-        match count * 10 >= around.len() * 9
-            || count * 20 >= around.len() * 11 && other.count() <= 2
-        {
+        let sides = sides.iter().filter(|(other, all)| other * 10 > *all);
+        let others = around.iter().filter(|at| !is(**at));
+        let others = Shades::of(others.map(|at| self.labs[*at]));
+        let close = beside.iter().filter(|at| self.beyond[**at] <= 0.0);
+        let on = |at: &&usize| !is(**at) && others.have(self.labs[**at]);
+        let are_beside =
+            sides.count() <= 2 && close.clone().filter(on).count() * 10 <= close.count();
+        match count * 10 >= around.len() * 9 || count * 20 >= around.len() * 11 && are_beside {
             true => ground,
             false => Ground::Picture,
         }

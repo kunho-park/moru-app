@@ -48,6 +48,47 @@ fn nothing_stays_on_one_colour_or_none() {
     assert_eq!(left, 0, "pixels unlike the glass");
 }
 
+/// The line around letters reaches as far as their label, and no further.
+#[test]
+fn what_is_beside_a_tight_label_stays() {
+    let one = Lettering {
+        outline: Some((BLACK, 1.0)),
+        ..words("HOTEL", 40.0, 22.0, 2.0, WHITE)
+    };
+    for room in [0.0, 1.0] {
+        let plate = label(Image::flat(SIZE.0, SIZE.1, BLUE), &one, room);
+        let out = cleaned(&plate, &[&one]);
+        let left: Vec<(u32, u32)> = out.unlike(&plate).collect();
+        assert_eq!(left, [], "unlike a label {room} pixels wider");
+    }
+}
+
+/// A board only the last letter stands on is no drawing beside the word.
+#[test]
+fn a_second_board_behind_a_word_comes_back() {
+    let one = Lettering {
+        soft: true,
+        ..words("HOTEL", 40.0, 22.0, 2.0, WHITE)
+    };
+    let plate = Image::painted(SIZE.0, SIZE.1, |x, y| {
+        let board = match x >= 87 && y < 30 {
+            true => [95, 75, 47],
+            false => [134, 99, 58],
+        };
+        let [r, g, b] = board.map(|c| c + ((x / 6 * 7 + y / 6 * 5) % 8) as u8);
+        [r, g, b, 255]
+    });
+    let drawn = plate.clone().with(&[&one]);
+    let out = cleaned(&plate, &[&one]);
+    let far = |(x, y): &(u32, u32)| {
+        let [r, g, b, _] = plate.at(*x, *y);
+        apart(out.at(*x, *y), [r, g, b]) > 40
+    };
+    let gone: Vec<(u32, u32)> = drawn.unlike(&plate).collect();
+    let wrong = gone.iter().copied().filter(far).count();
+    assert!(wrong * 20 < gone.len(), "{wrong} of {}", gone.len());
+}
+
 #[test]
 fn a_texture_goes_on_where_letters_were() {
     let plate = Image::textured(SIZE.0, SIZE.1);

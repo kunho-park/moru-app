@@ -116,13 +116,15 @@ impl Shades {
 pub(crate) fn main_colour(
     colours: impl Iterator<Item = [u8; 3]> + Clone,
 ) -> Option<([u8; 3], f32)> {
-    let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
-    for colour in colours.clone() {
-        *counts.entry(colour.map(|c| c >> 4)).or_default() += 1;
-    }
-    let (&bin, _) = counts.iter().max_by_key(|(bin, count)| (**count, **bin))?;
-    let of_bin = colours.clone().filter(|c| c.map(|c| c >> 4) == bin);
-    let middle = median(of_bin.collect())?;
+    let bin = |colour: [u8; 3]| {
+        let steps = colour.map(|c| usize::from(c >> 4));
+        steps.into_iter().fold(0, |bin, step| bin * 16 + step)
+    };
+    let mut counts = [0_usize; 1 << 12];
+    colours.clone().for_each(|colour| counts[bin(colour)] += 1);
+    let counts = counts.iter().enumerate();
+    let (most, _) = counts.max_by_key(|(bin, count)| (**count, *bin))?;
+    let middle = median(colours.clone().filter(|c| bin(*c) == most).collect())?;
     let lab = Lab::of(middle);
     let (mut close, mut all) = (Vec::new(), 0);
     for colour in colours {

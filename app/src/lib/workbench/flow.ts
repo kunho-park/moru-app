@@ -154,6 +154,8 @@ export type Offer = {
   models: { translate: string; terms: string; review: string; merge: string };
   /** In the provider's batches: about half the price, hours instead of minutes. Null where there are none. */
   slow: { minutes: Range | null; cost: Cost } | null;
+  /** None of its models sees: pictures stay as they are. */
+  blind?: boolean;
 };
 export type StartView = {
   pack: PackFacts;
@@ -208,6 +210,8 @@ export type StageView = {
   /** Lines, or scenes for the review; `total` 0 before it is known. */
   done: number;
   total: number;
+  /** Pictures in this stage that could not be read. */
+  unread?: number;
 };
 export type LiveLine =
   | { kind: 'line'; id: number; file: string; key: string; source: string; text: string }
@@ -310,6 +314,9 @@ export type DoneView = {
   pictures?: number;
   /** One translated picture shown on the done screen. */
   picture?: import('./ipc').MapPicture | null;
+  /** Pictures that stay as they are because no model could read them, and what reading them now costs. `sees` false: the
+   * AI in use can't see, another one has to. */
+  picturesUnread?: { count: number; sees: boolean; cost: Cost | null; problem: Problem | null } | null;
   /** Resource-pack-only coverage for a map whose text lives behind language keys. */
   packOnly?: { covered: number; total: number; full: boolean } | null;
   /** After a pack-only map job, switching to a modified map copy translates only the remaining lines. */
@@ -464,6 +471,8 @@ export interface Flow {
   savePack?(): Promise<boolean>;
   /** Switch a finished pack-only map job to a full map copy, keeping translated lines and translating only the rest. */
   expandToCopy?(): Promise<void>;
+  /** Have the pictures read that no model could, and what is in them translated. */
+  readPictures?(): Promise<void>;
   /** Say where the pack of a job went. */
   findFolder(): Promise<void>;
   /** Put the corrected lines where the translation is used: the game or a map's copy, and moru.gg. */

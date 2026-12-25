@@ -27,6 +27,8 @@ export class JobProgress {
   progress = $state<number | null>(null);
   at = $state<StageId | null>(null);
   counts = $state.raw<Partial<Record<StageId, { done: number; total: number }>>>({});
+  /** Pictures in the pictures stage that failed to be read in this run. */
+  picturesUnread = $state(0);
   /** Requests out now, by number. */
   open = new SvelteMap<number, { part: StageId; file: string }>();
   files = new SvelteMap<string, { done: number; total: number }>();
@@ -70,7 +72,13 @@ export class JobProgress {
     return stages.map(id => {
       const { done, total } = this.counts[id] ?? { done: 0, total: 0 };
       const place = parts.indexOf(id);
-      return { id, state: over || place < at ? 'done' : place === at ? 'doing' : 'todo', done, total };
+      return {
+        id,
+        state: over || place < at ? 'done' : place === at ? 'doing' : 'todo',
+        done,
+        total,
+        ...(id === 'pictures' && this.picturesUnread > 0 ? { unread: this.picturesUnread } : {}),
+      };
     });
   }
 
@@ -82,6 +90,7 @@ export class JobProgress {
         this.reading = [];
         this.phase = null;
         this.starting = true;
+        this.picturesUnread = 0;
         this.usd = 0;
         this.slowed = null;
         this.atOnce = message.job.max_concurrent;
@@ -113,7 +122,12 @@ export class JobProgress {
         this.#from ??= { time: now, progress: this.progress ?? 0 };
         break;
       }
-      case 'batch_finished': this.open.delete(message.request_id); break;
+      case 'batch_finished': {
+        const active = this.open.get(message.request_id);
+        this.open.delete(message.request_id);
+        if (active?.part === 'pictures' && message.status === 'error') this.picturesUnread++;
+        break;
+      }
       case 'progress': this.files.set(message.file, { done: message.done, total: message.total }); break;
       case 'entry_done':
         this.#show({ kind: 'line', id: ++this.#lines, file: message.file, key: message.key, source: message.source, text: message.translated });

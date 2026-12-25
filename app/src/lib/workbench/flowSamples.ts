@@ -225,7 +225,7 @@ function sample(step: Step, views: Views): Flow {
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
     setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, chooseMapPack: wait, clearMapPack: wait, setTone: wait, begin: wait,
     pause: wait, resume: wait, cancel: wait, setGoesOn: wait, setAtOnce: wait, fix: wait, resumeWith: wait,
-    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: async () => true, savePack: async () => true, expandToCopy: wait, retryLeft: wait, reviewAll: wait,
+    place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: async () => true, savePack: async () => true, expandToCopy: wait, readPictures: wait, retryLeft: wait, reviewAll: wait,
   };
 }
 const choosing = (found: ConnectView['found'], signIn: SignInView | null = null, over: Partial<ConnectView> = {}) =>
@@ -321,6 +321,23 @@ export const flowSamples = {
       pack: { name: 'resources.zip', chosen: false, fits: true },
     },
   }),
+  '3-start-map-blind': started({
+    pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 19, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
+    chosen: 'quick',
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)])
+      .map(offer => offer.preset === 'quick' ? { ...offer, blind: true } : offer),
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
   '3-start-map-all-covered': started({
     pack: permafrost, lines: 871, existing: 0, pictures: 0, kinds: [{ kind: 'language', files: 1, lines: 871 }], units: [], scope: { way: 'pack' }, leftOut: { mods: 0, files: 0, lines: 0 },
     ways: [
@@ -411,6 +428,12 @@ export const flowSamples = {
     at: 'pictures', crew: { pictures: 3, terms: 0, translate: 0, review: 0, redo: 0 }, live: [], fixes: 0, brief: null, terms: [], reading: [],
     job: card({ id: 'job-ruins', pack: ruins, progress: 0.015, lines: null, minutesLeft: [2, 4] }),
   }),
+  '4-pictures-unread': working({
+    ...idle, files: [], starting: false,
+    stages: [{ id: 'pictures', state: 'doing', done: 8, total: 11, unread: 2 }, ...stages(0).map(s => ({ ...s, state: 'todo' as const, done: 0 }))],
+    at: 'pictures', crew: { pictures: 2, terms: 0, translate: 0, review: 0, redo: 0 }, live: [], fixes: 0, brief: null, terms: [], reading: [],
+    job: card({ id: 'job-ruins', pack: ruins, progress: 0.03, lines: null, minutesLeft: [1, 3] }),
+  }),
   '4-terms': working({
     ...idle, files: [], starting: false,
     stages: stages(1).map((s) => s.id === 'terms' ? { ...s, done: 214, total: 428 } : s),
@@ -469,6 +492,30 @@ export const flowSamples = {
     job: { ...finished, pack: ruins, way: 'copy', applied: false }, applied: null, play: null,
     copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, way: 'copy' },
     pictures: 8,
+    share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
+    quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
+    samples: [
+      { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', kind: 'world', source: 'North Gate — Enter at your own risk', text: '북쪽 성문 — 위험을 감수하고 들어가세요', corrected: false },
+      { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', kind: 'world', source: 'The ancient seal trembles as the gate opens.', text: '성문이 열리자 고대의 봉인이 떨리기 시작해요.', corrected: false },
+    ],
+  }),
+  '5-done-pictures-unread': ended({
+    job: { ...finished, pack: ruins, way: 'copy', applied: false }, applied: null, play: null,
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, way: 'copy' },
+    pictures: 8,
+    picturesUnread: { count: 3, sees: true, cost: paid(0.08, 0.12), problem: null },
+    share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
+    quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
+    samples: [
+      { file: 'level.dat!/signs/overworld', key: 'sign.gate.0', kind: 'world', source: 'North Gate — Enter at your own risk', text: '북쪽 성문 — 위험을 감수하고 들어가세요', corrected: false },
+      { file: 'level.dat!/functions/eldoria', key: 'story.gate.say.2', kind: 'world', source: 'The ancient seal trembles as the gate opens.', text: '성문이 열리자 고대의 봉인이 떨리기 시작해요.', corrected: false },
+    ],
+  }),
+  '5-done-pictures-blind': ended({
+    job: { ...finished, pack: ruins, way: 'copy', applied: false }, applied: null, play: null,
+    copy: { directory: `${ruins.name} (한국어)`, path: `${ruins.path} (한국어)`, zip: false, way: 'copy' },
+    pictures: 0,
+    picturesUnread: { count: 11, sees: false, cost: null, problem: null },
     share: { ...followed(), url: 'https://moru.gg/ko/map/the-lost-ruins', anonymous: true },
     quality: { lines: 664, reviewed: 664, corrected: 29, terms: 64, left: 0 },
     samples: [

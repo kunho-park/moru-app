@@ -11,7 +11,7 @@
   import ManualExportModal from './ManualExportModal.svelte';
   import Notice from './Notice.svelte';
   import Review from './Review.svelte';
-  import SettingsSurface from './SettingsSurface.svelte';
+  import SettingsSurface, { type SettingsTab } from './SettingsSurface.svelte';
   import type { WorkbenchState } from './state.svelte';
   import { ThemePreference } from './theme.svelte';
   import Toolbox from './Toolbox.svelte';
@@ -27,6 +27,7 @@
   const theme = new ThemePreference();
   let shell = $state<AppShell>();
   let overlay = $state<PageOverlay>('none');
+  let settingsTab = $state<SettingsTab>('general');
   let chatOpen = $state(false);
   let historyOpen = $state(false);
   let exportOpen = $state(false);
@@ -70,6 +71,9 @@
     wb.pane = 'lanes';
   });
 
+  $effect(() => {
+    if (overlay !== 'settings') settingsTab = 'general';
+  });
   let exportJob = $derived(wb.job?.state === 'completed' ? wb.job : null);
   function openExport() {
     if (wb.job?.state === 'completed') exportOpen = true;
@@ -111,6 +115,7 @@
         onInspect={() => (overlay = 'detail')}
         onOpenReview={() => (overlay = 'review')}
         onOpenExport={openExport}
+        onOpenAiSettings={() => { settingsTab = 'ai'; overlay = 'settings'; }}
         onToast={(msg) => shell?.showToast(msg)}
       />
     {/snippet}
@@ -120,6 +125,7 @@
         <SettingsSurface
           {wb}
           {theme}
+          initialTab={settingsTab}
           onOpenExport={openExport}
           onOpenToolbox={() => (showToolbox = true)}
           onOpenSetup={() => { overlay = 'none'; flow.go('connect'); }}

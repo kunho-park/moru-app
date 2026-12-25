@@ -16,6 +16,7 @@
     onInspect,
     onOpenReview,
     onOpenExport,
+    onOpenAiSettings,
     onRequestCancel,
     onToast,
   }: {
@@ -26,6 +27,7 @@
     onInspect: () => void;
     onOpenReview: () => void;
     onOpenExport: () => void;
+    onOpenAiSettings?: () => void;
     onRequestCancel?: () => void;
     onToast?: (msg: string) => void;
   } = $props();
@@ -42,5 +44,5 @@
 {:else if flow.step === 'work'}
   <StepWork {flow} {locale} {onInspect} {onRequestCancel} />
 {:else if flow.step === 'done'}
-  <StepDone {flow} {locale} {onOpenReview} {onOpenExport} {onToast} />
+  <StepDone {flow} {locale} {onOpenReview} {onOpenExport} {onOpenAiSettings} {onToast} />
 {/if}

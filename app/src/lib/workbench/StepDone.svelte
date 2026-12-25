@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Map as MapIcon, Package, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
+  import { Cable, Check, CircleAlert, Copy, ExternalLink, FileArchive, FolderOpen, Globe, Info, LoaderCircle, Map as MapIcon, Package, Play, RefreshCw, SearchCheck, TriangleAlert, Undo2 } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
   import type { Cost, DoneView, Flow, Problem } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
@@ -19,12 +19,14 @@
     locale,
     onOpenReview,
     onOpenExport,
+    onOpenAiSettings,
     onToast,
   }: {
     flow: Flow;
     locale: Locale;
     onOpenReview: () => void;
     onOpenExport: () => void;
+    onOpenAiSettings?: () => void;
     onToast?: (msg: string) => void;
   } = $props();
 
@@ -66,7 +68,7 @@
     done ? (done.share.state === 'waiting' && done.share.hold === 'name') || done.share.state === 'failed' : false
   );
   let hasExtraRightCard = $derived(
-    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.expandMap || done.left.length > 0 || done.picture))
+    Boolean(done && (priorityShare || (done.review && !shown.includes('review')) || done.expandMap || (done.picturesUnread && done.picturesUnread.count > 0) || done.left.length > 0 || done.picture))
   );
   let donePackWay = $derived(Boolean(done && done.job.pack.map && (done.copy?.way === 'pack' || done.job.way === 'pack')));
   let expandTitle = $derived.by(() => {
@@ -299,6 +301,38 @@
               showLeftSummary={false}
             />
           </section>
+        {/if}
+
+        <!-- Pictures that stayed original: retry reading them, or switch AI if the current one cannot see -->
+        {#if done.picturesUnread && done.picturesUnread.count > 0}
+          {@const unreadPics = done.picturesUnread}
+          <div class="plate plate-pad unread-pic-card">
+            <h2 class="section-title">{fmt(t.picturesUnreadTitle, { n: num.format(unreadPics.count) })}</h2>
+            {#if !unreadPics.sees}
+              <p class="fact-line">{t.picturesUnreadBlind}</p>
+              <div class="action-bar">
+                <button type="button" class="btn btn-secondary" onclick={() => onOpenAiSettings?.()}>
+                  <Cable size={16} aria-hidden="true" />{t.ctaChangeAi}
+                </button>
+              </div>
+              {#if unreadPics.problem}{@render problem(unreadPics.problem)}{/if}
+            {:else}
+              <div class="action-bar">
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  disabled={busy || (!unreadPics.cost && !unreadPics.problem)}
+                  onclick={() => void flow.readPictures?.()}
+                >
+                  <RefreshCw size={16} aria-hidden="true" />{t.ctaReadPictures}
+                </button>
+                {#if !unreadPics.problem}
+                  <span class="action-note">{unreadPics.cost ? priceNote(unreadPics.cost, locale, t) : t.pricing}</span>
+                {/if}
+              </div>
+              {#if unreadPics.problem}{@render problem(unreadPics.problem)}{/if}
+            {/if}
+          </div>
         {/if}
 
         <!-- What nobody read over, by the button that has it read -->
@@ -544,6 +578,8 @@
   }
   .utility-links.is-quad :global(.btn-ghost) { justify-content: flex-start; }
   .review-card { display: flex; flex-direction: column; gap: 10px; }
+  .unread-pic-card { display: flex; flex-direction: column; gap: 10px; }
+  .unread-pic-card :global(.action-note) { margin: 0; }
   .expand-card { display: flex; flex-direction: column; gap: 8px; }
   .expand-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
   .expand-stays { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 2px; font-size: var(--fs-sm); color: var(--fg-2); font-variant-numeric: tabular-nums; }

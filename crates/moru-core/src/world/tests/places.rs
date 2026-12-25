@@ -669,3 +669,184 @@ fn whatever_holds_a_thing_with_a_name_is_looked_through() {
         assert_eq!(missing, None, "{path}");
     }
 }
+
+#[test]
+fn a_component_is_read_in_every_form_it_has() {
+    // Each with the texts a player reads of it.
+    let forms: [(&str, &[&str]); 18] = [
+        (r#""Plain words""#, &["Plain words"]),
+        (r#"{"text":"In an object"}"#, &["In an object"]),
+        (r#"["",{"text":"In a "},{"text":"list"}]"#, &["In a list"]),
+        (
+            r#"{"type":"text","text":"With a type","extra":[" and more"]}"#,
+            &["With a type and more"],
+        ),
+        (
+            r#"{"translate":"castle.none","fallback":"Instead of a key"}"#,
+            &["Instead of a key"],
+        ),
+        (
+            r#"{"translate":"castle.gate","with":[{"text":"A guest"},"3"]}"#,
+            &["A guest"],
+        ),
+        (r#"{"translate":"castle.gate"}"#, &[]),
+        (
+            r#"{"text":"Point here","hoverEvent":{"action":"show_text","contents":"Under it"}}"#,
+            &["Point here", "Under it"],
+        ),
+        (
+            r#"{"text":"Point","hoverEvent":{"action":"show_item","contents":{"id":"stone","count":1,"tag":"{display:{Name:'\"Shown stone\"'}}"}}}"#,
+            &["Shown stone", "Point"],
+        ),
+        (
+            r#"{"text":"Who","hoverEvent":{"action":"show_entity","contents":{"type":"cow","id":"0-0-0-0-0","name":"The cow"}}}"#,
+            &["Who", "The cow"],
+        ),
+        (
+            r#"{"text":"Press","clickEvent":{"action":"run_command","value":"/say It runs"}}"#,
+            &["It runs", "Press"],
+        ),
+        // What a click types, copies or opens is for no one to read.
+        (
+            r#"{"text":"Type","insertion":"Not this","clickEvent":{"action":"suggest_command","value":"/say Nor this"}}"#,
+            &["Type"],
+        ),
+        (
+            r#"{"text":"Open","clickEvent":{"action":"open_url","value":"https://example.com/no text"}}"#,
+            &["Open"],
+        ),
+        (
+            r#"{"text":"Turn","clickEvent":{"action":"change_page","value":"2"}}"#,
+            &["Turn"],
+        ),
+        // What the game fills in is a value in the text.
+        (
+            r#"["Points: ",{"score":{"name":"@s","objective":"points"}}]"#,
+            &["Points: %1$s"],
+        ),
+        (
+            r#"{"selector":"@a","separator":{"text":" and then "}}"#,
+            &[" and then "],
+        ),
+        (r#"["Press ",{"keybind":"key.jump"}]"#, &["Press %1$s"]),
+        (
+            r#"{"nbt":"lines[]","storage":"p:x","interpret":true,"separator":"next line"}"#,
+            &["next line"],
+        ),
+    ];
+    for (component, wanted) in forms {
+        let function = format!("tellraw @a {component}\n");
+        let world = small(3465, "1.20.1", "", &function);
+        let (rows, _, written) = spoken(&world, 3465);
+        // Where its pieces meet there are marks.
+        let marks = regex::Regex::new(r"<\d>").unwrap();
+        let texts = rows.iter().map(|(_, text)| marks.replace_all(text, ""));
+        let texts: Vec<String> = texts.map(|text| text.trim().to_owned()).collect();
+        let wanted: Vec<&str> = wanted.iter().map(|text| text.trim()).collect();
+        assert_eq!(texts, wanted, "{component}");
+        for text in [
+            "Not this",
+            "Nor this",
+            "castle.gate",
+            "key.jump",
+            "example.com",
+        ] {
+            assert_eq!(
+                function.contains(text),
+                written.contains(text),
+                "{component}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_command_that_shows_or_makes_something_is_read() {
+    let sign = |line: &str| format!(r#"{{Text1:'{{"text":"{line}"}}'}}"#);
+    let named = |name: &str| format!(r#"{{display:{{Name:'{{"text":"{name}"}}'}}}}"#);
+    // Java 1.16.5 has the last `replaceitem`.
+    let old = [
+        format!("fill 0 1 0 1 1 0 oak_sign{} replace air", sign("Of fill")),
+        format!(
+            "replaceitem entity @p weapon stone{}",
+            named("Of replaceitem")
+        ),
+        format!(
+            "loot give @p loot {{\"pools\":[{{\"rolls\":1,\"entries\":[{{\"type\":\"item\",\"name\":\"stone\",\"functions\":[{{\"function\":\"set_name\",\"name\":\"Of loot\"}}]}}]}}]}}"
+        ),
+        "teammsg Of teammsg".to_owned(),
+        "me Of me".to_owned(),
+        "msg @a Of msg".to_owned(),
+        "w @a Of w".to_owned(),
+        "schedule function p:g 1t".to_owned(),
+        "clone 0 0 0 1 1 1 2 2 2".to_owned(),
+    ];
+    let new = [
+        "item replace block 1 2 3 container.0 with stone[item_name='Of item']",
+        "item modify entity @p weapon {function:'set_lore',lore:['Of modify']}",
+        "scoreboard objectives modify kills numberformat fixed 'Of a format'",
+        "scoreboard players display name Mira kills 'Of display'",
+        "scoreboard players display numberformat Mira kills fixed 'Of a number'",
+        "team modify red suffix ' Of suffix'",
+        "team modify red displayName 'Of a team'",
+        "bossbar add p:b 'Of a bossbar'",
+        "title @a actionbar 'Of the actionbar'",
+        "execute if entity @p run return run tellraw @a 'Of return'",
+        "$data modify storage p:x line set value '{\"text\":\"Of $(storage)\"}'",
+        "setblock 1 2 3 command_block{Command:'say Of a block'}",
+        "place template p:inn",
+    ];
+    for (version, release, lines) in [
+        (2586, "1.16.5", old.to_vec()),
+        (4189, "1.21.4", new.map(str::to_owned).to_vec()),
+    ] {
+        let function = lines.join("\n") + "\n";
+        let world = small(version, release, "", &function);
+        let found = scan(&world.root);
+        assert_eq!(left(&world), [], "{release}");
+        for (row, text) in rows(&found) {
+            assert!(text.contains("Of "), "{row}: {text}");
+        }
+        let texts: String = rows(&found)
+            .into_iter()
+            .map(|(_, text)| text + "\n")
+            .collect();
+        let shown = lines.iter().filter(|line| line.contains("Of "));
+        for line in shown {
+            let from = line.rfind("Of ").unwrap();
+            let words = line[from..].split(['"', '\'']).next().unwrap();
+            assert!(texts.contains(words), "{line} in\n{texts}");
+        }
+    }
+}
+
+#[test]
+fn a_picture_among_letters_stays_and_a_space_needs_not() {
+    let function = "say [\u{e001}] The hunt has begun\n";
+    let world = small(3465, "1.20.1", "", function);
+    let said = |text: &str| {
+        let out = tempfile::tempdir().unwrap();
+        let copy = copy_to(&world.root, out.path(), "copy", |_, _| {
+            Some(text.to_owned())
+        });
+        let written = std::fs::read_to_string(copy.path.join(function_path(3465))).unwrap();
+        let refused = refused(&copy).into_iter().map(|(_, why)| why).next();
+        (written, refused)
+    };
+    let kept = said("[\u{e001}] 사냥이 시작됐다");
+    assert_eq!(kept, ("say [\u{e001}] 사냥이 시작됐다\n".to_owned(), None));
+    for lost in ["사냥이 시작됐다", "[\u{e002}] 사냥이 시작됐다"] {
+        let why = crate::world::Refusal::Picture('\u{e001}').to_string();
+        assert_eq!(said(lost), (function.to_owned(), Some(why)));
+    }
+    // Some maps have letters that only move the next one closer.
+    assert_eq!(
+        crate::world::refusal(
+            "level.dat!/displays/overworld",
+            "1_2_3.text",
+            "W\u{f801}hen",
+            "언제"
+        ),
+        None
+    );
+}

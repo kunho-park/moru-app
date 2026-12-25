@@ -110,7 +110,13 @@ pub fn route_for(source_path: &str) -> Route {
     if in_archive && norm.contains("/data/") {
         return Route::SkipJarData;
     }
-    if OVERRIDE_MARKERS.iter().any(|marker| norm.contains(marker)) {
+    // A mod in an archive may be called what such a folder is, like
+    // `assets/kubejs/lang` or `assets/fzzy_config/lang`.
+    let place = match crate::scanner::overrides::asset_language(&norm) {
+        Some((mount, ..)) if in_archive => mount,
+        _ => &norm,
+    };
+    if OVERRIDE_MARKERS.iter().any(|marker| place.contains(marker)) {
         if !in_archive {
             return Route::Override;
         }

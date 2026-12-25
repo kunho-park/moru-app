@@ -71,6 +71,18 @@ fn routes_by_where_the_file_lives() {
         ("patchouli_books/book/en_us/entries/a.json", Route::Override),
         ("mods/m.jar!/assets/m/lang/en_us.json", Route::ResourcePack),
         (
+            "mods/kubejs.jar!/assets/kubejs/lang/en_us.json",
+            Route::ResourcePack,
+        ),
+        (
+            "mods/a.jar!/META-INF/jarjar/b.jar!/assets/fzzy_config/lang/en_us.lang",
+            Route::ResourcePack,
+        ),
+        (
+            "config/m.zip!/assets/m/lang/en_us.json",
+            Route::SkipExtracted,
+        ),
+        (
             "resourcepacks/pack/assets/m/lang/en_us.json",
             Route::ResourcePack,
         ),

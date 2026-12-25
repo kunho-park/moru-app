@@ -218,7 +218,7 @@ pub(super) fn on_top(
 
 /// Exact language resource location and its mount. Other handlers and
 /// config language tables cannot draw from this stack.
-pub(super) fn asset_language(path: &str) -> Option<(&str, &str, &str, &'static str)> {
+pub(crate) fn asset_language(path: &str) -> Option<(&str, &str, &str, &'static str)> {
     let (dir, file) = path.rsplit_once('/')?;
     let (assets, namespace) = dir.strip_suffix("/lang")?.rsplit_once('/')?;
     let (mount, part) = assets.rsplit_once('/').unwrap_or(("", assets));

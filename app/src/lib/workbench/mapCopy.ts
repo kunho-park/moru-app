@@ -15,6 +15,9 @@ const words = {
   saveZip: ['ZIP으로 저장', 'Save as a ZIP', 'ZIP として保存', '保存为 ZIP'],
   saving: ['번역한 맵 저장 중', 'Saving the translated map', '翻訳したマップを保存中', '正在保存译后地图'],
   saved: ['번역한 맵을 저장했어요', 'Translated map saved', '翻訳したマップを保存しました', '译后地图已保存'],
+  translatedLines: ['번역한 줄', 'Translated lines', '翻訳した行', '已译行数'],
+  translatedPictures: ['번역한 그림', 'Translated pictures', '翻訳した画像', '已译图片'],
+  pictureCount: ['{n}장', '{n} {n|picture|pictures}', '{n} 枚', '{n} 张'],
 } satisfies Record<string, Words>;
 
 /** What holds a text, by the names a scan counts under. */
@@ -35,6 +38,8 @@ const sources: Record<string, Words> = {
   level: ['맵 이름·점수판·보스바', 'Map name, scoreboard, boss bars', 'マップ名・スコアボード・ボスバー', '地图名称、记分板、Boss 栏'],
   storage: ['명령어 저장소', 'Command storage', 'コマンドストレージ', '命令存储'],
   resources: ['리소스팩의 글', 'Texts of the resource pack', 'リソースパックの文言', '资源包中的文本'],
+  picture: ['그림', 'Picture', '画像', '图片'],
+  pictures: ['그림', 'Pictures', '画像', '图片'],
 };
 
 /** Why a text is never translated. */
@@ -79,6 +84,7 @@ const lists: Record<string, Words> = {
   advancements: sources.advancements!,
   dialogs: sources.dialogs!,
   descriptions: sources.descriptions!,
+  pictures: sources.pictures!,
 };
 
 const dimensions: Record<string, Words> = {

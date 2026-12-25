@@ -18,4 +18,29 @@ describe('how far a job is', () => {
     expect(at(120, 100)).toBe(at(100, 100));
     expect(progressOf([])).toBe(0);
   });
+
+  test('reading pictures takes 4 of 100 from translate only in runs that have it', () => {
+    const rest = [
+      stage('brief', 'todo'), stage('terms', 'todo'), stage('translate', 'todo'),
+      stage('review', 'todo'), stage('redo', 'todo'), stage('place', 'todo'), stage('share', 'todo'),
+    ];
+    const withoutPictures = progressOf([
+      stage('brief', 'done'), stage('terms', 'done'), stage('translate', 'done'),
+      stage('review', 'todo'), stage('redo', 'todo'), stage('place', 'todo'), stage('share', 'todo'),
+    ]);
+    const withPicturesDone = progressOf([
+      stage('pictures', 'done', 11, 11), ...rest,
+    ]);
+    const withPicturesHalf = progressOf([
+      stage('pictures', 'doing', 5, 10), ...rest,
+    ]);
+    const withPicturesTranslated = progressOf([
+      stage('pictures', 'done', 11, 11), stage('brief', 'done'), stage('terms', 'done'), stage('translate', 'done'),
+      stage('review', 'todo'), stage('redo', 'todo'), stage('place', 'todo'), stage('share', 'todo'),
+    ]);
+    // Pictures alone is 4 of 100; pictures + translate stays equal to translate without pictures (62 of 100 with brief+terms).
+    expect(withPicturesDone).toBeCloseTo(0.04, 6);
+    expect(withPicturesHalf).toBeCloseTo(0.02, 6);
+    expect(withPicturesTranslated).toBeCloseTo(withoutPictures, 6);
+  });
 });

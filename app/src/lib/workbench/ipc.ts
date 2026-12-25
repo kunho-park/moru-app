@@ -209,7 +209,7 @@ export type StepView = {
   at_ms: number | null; error: string | null;
 };
 /** `behind`: lines changed since the copy was made. */
-export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean; behind?: boolean } | null };
+export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean; pictures?: number; behind?: boolean } | null };
 /** What a button that starts a run says about it. `cap_usd` holds for everything the job spends, `spent_usd` of it is
  * spent. `asks_first`: more than a chat message may start unseen. */
 export type Quote = {
@@ -273,6 +273,8 @@ export type Scan = LanguagePair & {
   left_out?: LeftOut;
   /** What a map holds; absent for a modpack. */
   map?: MapInfo | null;
+  /** Pictures on the walls of a map; 0 for a modpack. */
+  pictures?: number;
 };
 /** Why a text of a map is never translated. */
 export type MapReason = 'command' | 'unread_command' | 'stored' | 'texture' | 'unread_chunks' | 'game' | 'argument' | 'disabled' | 'score' | 'drawn';
@@ -290,7 +292,11 @@ export type MapInfo = {
 /** A translated copy of a map. `directory`: the folder that opens — the copy, or the one its zip is in.
  * `withheld`: rows to fix in review; `left`: texts the map keeps whatever is translated. */
 export type MapCopy = {
-  directory: string; path: string; zip: boolean; translated: number; withheld: Withheld; left: MapLeft[]; open_error: string | null;
+  directory: string; path: string; zip: boolean; translated: number; pictures?: number; withheld: Withheld; left: MapLeft[]; open_error: string | null;
+};
+/** One picture on a map's walls, before and after drawing its translated lines. `about` is English and for models. */
+export type MapPicture = {
+  width: number; height: number; about: string; before: string; after: string | null; left: [string, string][];
 };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[]; recommended?:readonly ModelUse[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
@@ -405,10 +411,10 @@ export type JobEvent =
   | { event: 'plan'; total: number; settled: number }
   | { event: 'progress'; file: string; done: number; total: number }
   | { event: 'batch_started'; request_id: number; file: string; key: string; entries: number;
-      stage: 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules' | 'brief' | 'terms' | 'review' | 'merge' | 'redo';
+      stage: 'pictures' | 'translate' | 'missing' | 'refine' | 'unchanged' | 'rules' | 'brief' | 'terms' | 'review' | 'merge' | 'redo';
       samples: {key: string; source: string}[] }
-  /** Rows, or scenes for the review. */
-  | { event: 'stage'; stage: 'brief' | 'terms' | 'translate' | 'review' | 'redo'; done: number; total: number }
+  /** Rows, pictures, or scenes for the review. */
+  | { event: 'stage'; stage: 'pictures' | 'brief' | 'terms' | 'translate' | 'review' | 'redo'; done: number; total: number }
   | { event: 'corrected'; file: string; key: string; source: string; before: string | null; after: string;
       category: FindingCategory; reason: string | null }
   | { event: 'batch_finished'; request_id: number; status: 'success' | 'partial' | 'error' | 'cancelled';
@@ -591,6 +597,8 @@ type Commands = {
   open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
+  /** One picture of a job's map, original and with the review's current lines drawn in. */
+  map_picture: [JobArg & { picture: string }, MapPicture];
   patch_settings: [{ patch: SettingsPatch }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */

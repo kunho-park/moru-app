@@ -167,6 +167,8 @@ export type StartView = {
   /** Files that cannot be read or written, by path. */
   unreadable: string[];
   map: MapInfo | null;
+  /** Pictures on the walls of a map; 0 for a modpack. */
+  pictures?: number;
   /** The pack by mod and kind, and what is left out of it (`scope.ts` edits it). */
   units: ScopeUnit[];
   scope: Scope;
@@ -193,7 +195,7 @@ export type StartView = {
 // --- 4. working -----------------------------------------------------------------------
 
 /** The parts of a job, in order. `place`: into the game, or a map's copy. `share`: to moru.gg. */
-export type StageId = 'brief' | 'terms' | 'translate' | 'review' | 'redo' | 'place' | 'share';
+export type StageId = 'pictures' | 'brief' | 'terms' | 'translate' | 'review' | 'redo' | 'place' | 'share';
 export type StageView = {
   id: StageId;
   state: 'todo' | 'doing' | 'done';
@@ -216,7 +218,7 @@ export type LiveTerm = {
 };
 /** A line that is being read or translated now. */
 export type ReadingSample = { stage: StageId; file: string; key: string; source: string };
-export type Crew = { terms: number; translate: number; review: number; redo: number };
+export type Crew = { pictures?: number; terms: number; translate: number; review: number; redo: number };
 /** What only the person can put right, and the one thing that does. */
 export type NeedView = {
   what: JobNeed;
@@ -297,7 +299,9 @@ export type DoneView = {
   /** The page on moru.gg it came from, when nobody here made it. */
   takenFrom: string | null;
   /** A map's copy: the folder that opens. */
-  copy: { directory: string; path: string; zip: boolean } | null;
+  copy: { directory: string; path: string; zip: boolean; pictures?: number } | null;
+  /** One translated picture from a map, shown on the done screen. */
+  picture?: import('./ipc').MapPicture | null;
   /** What came of a modpack ZIP, for the person to put into the pack themselves, and where each goes. Empty where moru does it. */
   files: { name: string; to: 'resourcepacks' | 'pack' }[];
   /** Lines changed since it went where it is used: what still has the old ones. */
@@ -460,17 +464,20 @@ export function usualPreset(offered: readonly Preset[], wanted: Preset): Preset 
 
 // --- how far a job is -----------------------------------------------------------------
 
-/** What each part takes of a job's time, about: the bar moves with the clock, not with the count of parts. */
-const weight: Record<StageId, number> = { brief: 3, terms: 7, translate: 52, review: 30, redo: 5, place: 2, share: 1 };
+/** What each part takes of a job's time, about: the bar moves with the clock, not with the count of parts.
+ * When a run reads pictures, its share comes out of `translate`. */
+const weight: Record<StageId, number> = { pictures: 4, brief: 3, terms: 7, translate: 52, review: 30, redo: 5, place: 2, share: 1 };
 
 /** How far along the whole job is, 0 to 1. Every number in it was counted. */
 export function progressOf(stages: readonly StageView[]): number {
+  const hasPictures = stages.some(stage => stage.id === 'pictures');
   let all = 0;
   let sum = 0;
   for (const { id, state, done, total } of stages) {
-    all += weight[id];
-    if (state === 'done') sum += weight[id];
-    else if (total > 0) sum += weight[id] * Math.min(1, done / total);
+    const share = id === 'translate' && hasPictures ? weight.translate - weight.pictures : weight[id];
+    all += share;
+    if (state === 'done') sum += share;
+    else if (total > 0) sum += share * Math.min(1, done / total);
   }
   return all ? sum / all : 0;
 }

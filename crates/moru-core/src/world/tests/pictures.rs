@@ -23,10 +23,16 @@ fn painted(seed: usize) -> Vec<u8> {
     (0..CELLS).map(cell).collect()
 }
 
-/// The NBT of a map item.
+/// The NBT of a map item someone locked.
 fn item(cells: &[u8]) -> Vec<u8> {
-    let around = r#"{data:{xCenter:64,banners:[{Color:"red",Name:'{"text":"North gate"}',Pos:{X:1,Y:2,Z:3}}],colors:[B;],locked:1b,scale:0b},DataVersion:3465}"#;
-    let mut nbt = sample::nbt(around);
+    let banner = r#"{Color:"red",Name:'{"text":"North gate"}',Pos:{X:1,Y:2,Z:3}}"#;
+    item_with(cells, &format!("xCenter:64,banners:[{banner}],locked:1b"))
+}
+
+/// One with this in its data.
+fn item_with(cells: &[u8], data: &str) -> Vec<u8> {
+    let around = format!("{{data:{{{data},colors:[B;],scale:0b}},DataVersion:3465}}");
+    let mut nbt = sample::nbt(&around);
     let name = b"colors";
     let own = nbt.windows(name.len()).position(|own| own == name);
     let length = own.unwrap() + name.len();
@@ -220,7 +226,7 @@ fn a_frame_is_read_the_way_each_version_saved_it() {
     }
 
     // A map item without a number was the first until Java 1.17.
-    for (version, places) in [(2586, 1), (2730, 0)] {
+    for (version, shown) in [(2586, 1), (2730, 0)] {
         let world = World::new(version, "1.17.1", "");
         world.file(&file(0), sample::gzip(&item(&painted(0))));
         let chunk = format!(
@@ -228,7 +234,7 @@ fn a_frame_is_read_the_way_each_version_saved_it() {
                 Item:{{id:"minecraft:filled_map",Count:1b}}}}]}}"#
         );
         world.region(ENTITIES, &[(5, 2, &chunk)]);
-        assert_eq!(only(&world).0.places.len(), places, "{version}");
+        assert_eq!(pictures(&world.root).unwrap().len(), shown, "{version}");
     }
 }
 
@@ -344,7 +350,7 @@ fn a_turned_map_item_is_seen_and_painted_turned() {
     // Looks count, not numbers: 1 is nothing, as 0 is.
     let mut clear = painted(0);
     clear[5] = 0;
-    let world = gallery(&[(7, clear)], &[]);
+    let world = gallery(&[(7, clear)], &[frame(2, [0, 70, 0], 7, 0)]);
     let (picture, old) = only(&world);
     let new = with_box(&old, (5, 0), (6, 1), 1);
     assert_eq!(picture.tiles_of(&new, &old), []);
@@ -389,9 +395,9 @@ fn what_hangs_in_one_block_is_told_apart() {
 
 #[test]
 fn one_picture_has_all_its_places() {
-    let items: Vec<_> = [1, 2, 3, 4, 1, 2, 9]
+    let items: Vec<_> = [1, 2, 3, 4, 1, 2]
         .into_iter()
-        .zip([1, 2, 3, 4, 11, 12, 9])
+        .zip([1, 2, 3, 4, 11, 12])
         .map(|(seed, map)| (map, painted(seed)))
         .collect();
     let wall = |z: i32, maps: [Option<i32>; 4]| {
@@ -417,11 +423,7 @@ fn one_picture_has_all_its_places() {
         frame(2, [5, 70, 12], 4, 2),
     ])
     .collect();
-    let world = gallery(&items, &frames);
-    let found = pictures(&world.root).unwrap();
-    let [(picture, old), (loose, _)] = found.as_slice() else {
-        panic!("{found:?}");
-    };
+    let (picture, old) = only(&gallery(&items, &frames));
     assert_eq!(picture.tiles, upright([1, 2, 3, 4]));
     assert_eq!(picture.copies, [[Some((11, 0)), Some((12, 0)), None, None]]);
     // Upside down its top left tile is at the bottom right.
@@ -430,12 +432,10 @@ fn one_picture_has_all_its_places() {
         blocks,
         [[4, 69, 12], [5, 70, 0], [5, 70, 3], [5, 70, 6], [5, 70, 9]]
     );
-    // A map item in no frame.
-    assert_eq!((loose.tiles.clone(), loose.places.len()), (upright([9]), 0));
 
     // All of them get what is new.
-    let new = with_box(old, (100, 10), (140, 20), NEW);
-    let tiles = picture.tiles_of(&new, old);
+    let new = with_box(&old, (100, 10), (140, 20), NEW);
+    let tiles = picture.tiles_of(&new, &old);
     let maps: Vec<i32> = tiles.iter().map(|tile| tile.map).collect();
     assert_eq!(maps, [1, 2, 11, 12]);
     assert_eq!(tiles[0].colors, tiles[2].colors);
@@ -488,6 +488,198 @@ fn pictures_that_touch_are_told_apart_when_one_hangs_alone() {
         listed(&[row(0, &[1, 2, 3]), row(5, &[3]), row(7, &[3])]),
         [one(&[1, 2], 1), one(&[3], 3)]
     );
+}
+
+/// A map item in a stack, as Java 1.13 to 1.20.4 has it.
+fn stack(map: i32) -> String {
+    format!(r#"{{Slot:0b,id:"minecraft:filled_map",Count:1b,tag:{{map:{map}}}}}"#)
+}
+
+/// The numbers of the map items `world` has pictures on that hang nowhere.
+fn loose(world: &World) -> Vec<i32> {
+    let found = pictures(&world.root).unwrap().into_iter();
+    let loose = found.filter(|(picture, _)| picture.places.is_empty());
+    loose
+        .flat_map(|(picture, _)| picture.tiles)
+        .map(|tile| tile.unwrap().0)
+        .collect()
+}
+
+/// A map item for each of these numbers, and one nobody ever sees.
+fn drawn(world: &World, maps: std::ops::RangeInclusive<i32>) {
+    for map in maps.chain([99]) {
+        world.file(&file(map), sample::gzip(&item(&painted(map as usize))));
+    }
+}
+
+#[test]
+fn a_map_item_in_no_frame_counts_where_a_player_can_come_by_it() {
+    let chest = |item: &str| format!(r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{item}]}}"#);
+    let command = |command: &str| {
+        format!(r#"{{id:"minecraft:command_block",x:2,y:1,z:1,Command:"{command}"}}"#)
+    };
+    let shulker = format!(
+        r#"{{Slot:1b,id:"minecraft:shulker_box",Count:1b,tag:{{BlockEntityTag:{{Items:[{}]}}}}}}"#,
+        stack(2)
+    );
+    let blocks = [
+        chest(&stack(1)),
+        chest(&shulker),
+        command("give @p filled_map{map:3}"),
+        // Asked for, and by a player who has to have it from somewhere.
+        command("clear @p filled_map{map:21}"),
+        command("execute if data entity @p {SelectedItem:{tag:{map:22}}} run say Hi"),
+    ];
+    let function = "\
+item replace entity @s weapon.offhand with filled_map{map:4}
+data modify entity @e[tag=screen,limit=1] Item.tag.map set value 5
+execute at @p run summon item ~ ~ ~ {Item:{id:\"minecraft:filled_map\",Count:1b,tag:{map:6}}}
+execute as @a[nbt={SelectedItem:{id:\"minecraft:filled_map\",tag:{map:23}}}] run say Hi
+";
+    let world = small(VERSION, "1.20.1", &blocks.join(","), function);
+    drawn(&world, 1..=30);
+    let entities = [
+        format!(r#"{{id:"minecraft:chest_minecart",Items:[{}]}}"#, stack(7)),
+        format!(r#"{{id:"minecraft:item_display",item:{}}}"#, stack(8)),
+        format!(
+            r#"{{id:"minecraft:armor_stand",HandItems:[{},{{}}]}}"#,
+            stack(9)
+        ),
+        format!(r#"{{id:"minecraft:item",Item:{}}}"#, stack(10)),
+        format!(
+            r#"{{id:"minecraft:villager",Offers:{{Recipes:[{{buy:{{id:"minecraft:emerald",Count:1b}},sell:{}}}]}}}}"#,
+            stack(11)
+        ),
+    ];
+    hang(&world, &entities);
+    let loot = |function: &str| {
+        format!(
+            r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:filled_map","functions":[{function}]}}]}}]}}"#
+        )
+    };
+    world.file(
+        "datapacks/p/data/p/loot_tables/prize.json",
+        loot(r#"{"function":"minecraft:set_nbt","tag":"{map:12}"}"#),
+    );
+    world.file(
+        "datapacks/q.zip",
+        zipped(&[(
+            "data/q/item_modifiers/turn.json",
+            br#"{"function":"minecraft:set_nbt","tag":"{\"map\":13}"}"#,
+        )]),
+    );
+    let template = format!(
+        "{{DataVersion:{VERSION},blocks:[{{pos:[0,0,0],state:0,nbt:{{id:\"minecraft:barrel\",Items:[{}]}}}}]}}",
+        stack(14)
+    );
+    let template = sample::gzip(&sample::nbt(&template));
+    world.file("generated/p/structures/hut.nbt", template);
+    // What players have on them may be from anywhere.
+    let player = format!(
+        "{{DataVersion:{VERSION},Inventory:[{}],EnderItems:[{}]}}",
+        stack(24),
+        stack(25)
+    );
+    world.file("playerdata/a.dat", sample::gzip(&sample::nbt(&player)));
+    assert_eq!(loose(&world), (1..=14).collect::<Vec<_>>());
+
+    // Since Java 1.20.5.
+    let blocks = [
+        chest(r#"{Slot:0b,id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":1}}"#),
+        command("give @p filled_map[map_id=2]"),
+        command("clear @p filled_map[map_id=20]"),
+    ];
+    let function = "data modify entity @s Item.components.\"minecraft:map_id\" set value 3";
+    let world = small(3839, "1.20.6", &blocks.join(","), function);
+    drawn(&world, 1..=20);
+    world.file(
+        "datapacks/p/data/p/loot_tables/prize.json",
+        loot(r#"{"function":"minecraft:set_components","components":{"minecraft:map_id":4}}"#),
+    );
+    assert_eq!(loose(&world), [1, 2, 3, 4]);
+
+    // Before 1.13, and before 1.8, when items had numbers.
+    for (id, name) in [(r#""minecraft:filled_map""#, "filled_map"), ("358s", "358")] {
+        let world = World::new(0, "1.7.10", "");
+        drawn(&world, 1..=20);
+        let blocks = [
+            chest(&format!("{{Slot:0b,id:{id},Damage:1s,Count:1b}}")),
+            command(&format!("give @p {name} 1 2")),
+            command(&format!("clear @p {name} 20")),
+            chest(r#"{Slot:0b,id:"minecraft:iron_sword",Damage:19s,Count:1b}"#),
+        ];
+        let chunk = format!("{{Level:{{TileEntities:[{}]}}}}", blocks.join(","));
+        world.region(TERRAIN, &[(0, 2, &chunk)]);
+        world.file(
+            "data/loot_tables/p/prize.json",
+            loot(r#"{"function":"set_data","data":3}"#),
+        );
+        assert_eq!(loose(&world), [1, 2, 3], "{name}");
+    }
+}
+
+#[test]
+fn any_picture_counts_when_a_command_picks_them_by_a_score() {
+    let store = "execute store result entity @e[tag=screen,limit=1] Item.tag.map int 1 run scoreboard players get slide show";
+    let copy =
+        "data modify entity @e[tag=screen,limit=1] Item.tag.map set from storage p:show slide";
+    for function in [store, copy, "$give @s filled_map{map:$(slide)}"] {
+        let world = small(VERSION, "1.20.1", "", function);
+        drawn(&world, 1..=3);
+        assert_eq!(loose(&world), [1, 2, 3, 99], "{function}");
+    }
+}
+
+#[test]
+fn a_view_of_the_world_is_no_picture_unless_it_hangs() {
+    // As the game draws hills, and as it draws a picture laid out in blocks.
+    let hills = |from: usize| -> Vec<u8> {
+        let shades = (from..from + CELLS).map(|at| (at / 7 % 3) as u8);
+        shades.map(|shade| 4 + shade).collect()
+    };
+    let blocks = (0..CELLS).map(|at| 14 + (at / 64 % 9) as u8);
+    let floor: Vec<u8> = blocks.map(|block| 4 * block + 1).collect();
+    let mut dark = hills(4);
+    dark[77] = 7;
+    let sea = [48, 49, 50, 48, 49, 50, 49, 48].repeat(CELLS / 8);
+    let explored = "trackingPosition:1b,unlimitedTracking:0b,locked:0b,xCenter:0,zCenter:0";
+    let treasure = "trackingPosition:1b,unlimitedTracking:1b,locked:0b";
+    let kept = [
+        (1, floor.clone(), explored),
+        (2, hills(2), "trackingPosition:0b"),
+        (3, hills(3), "trackingPosition:1b,locked:1b"),
+        (4, dark.clone(), explored),
+    ];
+    let left = [
+        (11, hills(11), explored),
+        // Since Java 1.21.5 only what is unusual is written.
+        (12, hills(12), "xCenter:0,zCenter:0"),
+        (13, dark, treasure),
+        (14, floor, treasure),
+        (15, sea, explored),
+    ];
+    let items = kept.iter().chain(&left);
+    let stacks: Vec<String> = items.clone().map(|(map, ..)| stack(*map)).collect();
+    let chest = format!(
+        r#"{{id:"minecraft:chest",x:1,y:1,z:1,Items:[{}]}}"#,
+        stacks.join(",")
+    );
+    let world = small(VERSION, "1.20.1", &chest, "");
+    for (map, cells, data) in items {
+        world.file(&file(*map), sample::gzip(&item_with(cells, data)));
+    }
+    assert_eq!(loose(&world), [1, 2, 3, 4]);
+    // Whoever made the map put these up for everyone.
+    hang(
+        &world,
+        &[frame(3, [0, 70, 0], 11, 0), frame(3, [9, 70, 0], 12, 0)],
+    );
+    let found = pictures(&world.root).unwrap();
+    let hung = found
+        .iter()
+        .filter(|(picture, _)| !picture.places.is_empty());
+    let hung: Vec<_> = hung.map(|(picture, _)| picture.tiles.clone()).collect();
+    assert_eq!(hung, [upright([11]), upright([12])]);
 }
 
 /// Every file of a copy is the source's but for the cells of `tiles`.
@@ -760,7 +952,7 @@ fn a_patch_brings_pictures_and_reads_as_before_without_them() {
     known.as_object_mut().unwrap().remove("pictures");
     assert_eq!(known.to_string(), json(&words(&world)).to_string());
     // It says nothing of the cells that stay: over others it is the same.
-    let other = gallery(&[(1, painted(5))], &[]);
+    let other = gallery(&[(1, painted(5))], &[frame(3, [0, 70, 0], 1, 0)]);
     let (picture, old) = only(&other);
     let new = with_box(&old, (64, 40), (128, 60), NEW);
     let tile = picture.tiles_of(&new, &old);

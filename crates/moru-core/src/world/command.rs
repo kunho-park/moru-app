@@ -659,10 +659,15 @@ impl Visitor<'_> {
                 "store" => {
                     self.stores_success |= args.word()? == "success";
                     match args.word()? {
-                        "block" => args.skip(6)?,
-                        "entity" => {
-                            self.target(&mut args)?;
-                            args.skip(3)?;
+                        kind @ ("block" | "entity") => {
+                            match kind {
+                                "block" => args.skip(3)?,
+                                _ => self.target(&mut args)?,
+                            }
+                            if picks_map(args.word()?) {
+                                self.numbered_map(None);
+                            }
+                            args.skip(2)?;
                         }
                         "storage" => args.skip(4)?,
                         "score" => self.score(&mut args, Does::Gives)?,
@@ -764,11 +769,20 @@ impl Visitor<'_> {
             return Ok(());
         };
         let id = self.item_argument(item)?;
+        let (mut numbers, mut data) = (0, "0");
         while let Some(argument) = args.next()? {
             if argument.text.starts_with('{') {
                 let value = value::parse_command(argument.text, argument.at)?;
                 self.tag(argument.value(value), Some(&id))?;
+                continue;
             }
+            numbers += 1;
+            if numbers == 2 {
+                data = argument.text;
+            }
+        }
+        if self.version() < NEW_COMMANDS && matches!(bare(&id), "filled_map" | "358") {
+            self.numbered_map(data.parse().ok());
         }
         Ok(())
     }
@@ -992,6 +1006,9 @@ impl Visitor<'_> {
                         if puts == Some(Puts::First) {
                             self.begins(&to);
                         }
+                        if picks_map(path.text) {
+                            self.numbered_map(None);
+                        }
                         let source = self.data_target(&mut args)?;
                         let taken = args.peek()?;
                         match (source.slot(taken), own) {
@@ -1159,6 +1176,10 @@ impl Visitor<'_> {
             "pages" => self.component(value, Class::Page, encoded, Lane::Books, "book.page.1"),
             "tag" => self.tag(value, None),
             "components" => self.item_components(value, None),
+            _ if value.kind() == Kind::Other && picks_map(path) => {
+                self.map_item(value);
+                Ok(())
+            }
             "" => self.tree(value, around, None),
             _ if value.kind() == Kind::String => self.strays(value),
             _ => self.tree(value, Around::Other, None),
@@ -1243,6 +1264,15 @@ impl Visitor<'_> {
             }
             _ => self.others(args),
         }
+    }
+}
+
+/// Whether `path` leads to the number of a map item.
+fn picks_map(path: &str) -> bool {
+    match path_names(path).as_slice() {
+        [.., tag, map] if tag == "tag" => map == "map",
+        [.., last] => bare(last) == "map_id",
+        [] => false,
     }
 }
 

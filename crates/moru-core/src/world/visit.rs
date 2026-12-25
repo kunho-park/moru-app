@@ -15,6 +15,7 @@ use super::document::{At, Edits, HasEdits, Located, Text};
 use super::flow::{self, Beside};
 use super::nbt::{LIST, Tag};
 use super::patch::mark;
+use super::pictures::is_map_item;
 use super::place::{Cuboid, Item, Order, Spot, Start, Started, Step, Thing, Trail, brief, option};
 use super::plan::{Reason, prose};
 use super::resources::is_games;
@@ -184,6 +185,9 @@ pub(super) struct Found {
     pub faces: Vec<([i32; 3], Option<Side>)>,
     /// Objectives the sidebar shows, now or later.
     pub sidebar: Vec<String>,
+    /// Map items that are here or that something here makes, by number;
+    /// `None` for one that is picked while the map is played.
+    pub maps: Vec<Option<i32>>,
 }
 
 /// Gives the pieces of a text new ones. It hears what the text is to its
@@ -224,6 +228,7 @@ impl Found {
         self.wired.extend(other.wired);
         self.faces.extend(other.faces);
         self.sidebar.extend(other.sidebar);
+        self.maps.extend(other.maps);
     }
 }
 
@@ -1414,7 +1419,11 @@ impl<'a> Visitor<'a> {
     /// Anything the game or a mod keeps: names, signs, books and commands are
     /// told by their keys, and what nests in it is looked through.
     fn compound<N: Located>(&mut self, node: N, around: Around, id: Option<&str>) -> Parse<()> {
-        let [own] = node.fields(["id"])?;
+        let [own, damage] = node.fields(["id", "Damage"])?;
+        // Which map item it is, before Java 1.13.
+        if let Some(number) = damage.filter(|_| own.is_some_and(is_map_item)) {
+            self.map_item(number);
+        }
         let own = id_of(&own)?;
         let id = own
             .as_deref()
@@ -1713,6 +1722,10 @@ impl<'a> Visitor<'a> {
             }
             "SkullOwner" if label.is_none() => self.head(value),
             "SkullOwner" | "AttributeModifiers" => Ok(()),
+            "map" if value.kind() == Kind::Other => {
+                self.map_item(value);
+                Ok(())
+            }
             "BlockEntityTag" => self.tree(value, Around::Block, id),
             "EntityTag" => self.tree(value, Around::Entity, None),
             _ => self.own_data(value, Slot::Own(vec![key.to_owned()])),
@@ -1765,11 +1778,26 @@ impl<'a> Visitor<'a> {
                 "block_entity_data" => self.tree(*value, Around::Block, id)?,
                 "lock" => self.comparing(|visitor| visitor.predicate(*value))?,
                 "custom_data" => self.own_data(*value, Slot::Own(Vec::new()))?,
+                "map_id" => self.map_item(*value),
                 "profile" | "attribute_modifiers" => {}
                 _ => self.tree(*value, Around::Other, None)?,
             }
         }
         Ok(())
+    }
+
+    /// The map item with this number is here, or gets here. A macro's
+    /// argument in its place could be any.
+    pub(super) fn map_item<N: Node>(&mut self, number: N) {
+        self.numbered_map(number.number());
+    }
+
+    /// [`Self::map_item`], with `None` for any.
+    pub(super) fn numbered_map(&mut self, number: Option<i64>) {
+        if self.role != Role::Follows {
+            let number = number.and_then(|number| i32::try_from(number).ok());
+            self.found.maps.push(number);
+        }
     }
 
     pub fn lore<N: Located>(&mut self, lore: N, label: Option<&str>, encoded: bool) -> Parse<()> {
@@ -2501,8 +2529,15 @@ impl<'a> Visitor<'a> {
     }
 
     fn loot_function<N: Located>(&mut self, node: N, function: &str) -> Parse<()> {
-        let [name, lore, pages, title, components, tag] =
-            node.fields(["name", "lore", "pages", "title", "components", "tag"])?;
+        let [name, lore, pages, title, components, tag, data] = node.fields([
+            "name",
+            "lore",
+            "pages",
+            "title",
+            "components",
+            "tag",
+            "data",
+        ])?;
         match (
             function.strip_prefix("minecraft:").unwrap_or(function),
             name,
@@ -2545,6 +2580,17 @@ impl<'a> Visitor<'a> {
                 None => Ok(()),
             },
             ("copy_nbt" | "copy_custom_data", ..) => self.copied(node),
+            // Which map item it is, before Java 1.13.
+            ("set_data", ..) => {
+                let item = self.trail.iter().rev().find_map(|step| match step {
+                    Step::Item(item) => Some(item.id.as_str()),
+                    _ => None,
+                });
+                if let Some(data) = data.filter(|_| item == Some("filled_map")) {
+                    self.map_item(data);
+                }
+                Ok(())
+            }
             ("set_nbt", ..) => match tag {
                 Some(tag) if tag.kind() == Kind::String => {
                     let label = self.key.clone();

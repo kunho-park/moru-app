@@ -5,6 +5,7 @@ mod font;
 mod gone;
 mod picture;
 mod set;
+mod settle;
 
 use crate::set::{Boxes, olds};
 use crate::{Canvas, Face, Fonts, Image, Outcome, Reading, fill, redraw};

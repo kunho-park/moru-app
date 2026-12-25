@@ -139,6 +139,34 @@ fn an_item_nobody_named_is_called_as_in_the_players_language() {
     );
 }
 
+#[test]
+fn what_an_item_does_is_said_around_its_lore() {
+    let world = chest(
+        4440,
+        r#"id:"minecraft:goat_horn",count:1,components:{"minecraft:custom_name":"Old Horn","minecraft:lore":["Smells of salt"],
+        "minecraft:instrument":{sound_event:"minecraft:item.goat_horn.sound.0",use_duration:7.0f,range:256.0f,description:"A low call"},
+        "minecraft:attribute_modifiers":[{type:"minecraft:luck",id:"p:luck",amount:1.0d,operation:"add_value",
+          display:{type:"override",value:{text:"Brings luck",color:"blue"}}}]}"#,
+    );
+    let Look::Item { lore, .. } = before(&world, "Old Horn") else {
+        panic!("no item");
+    };
+    assert_eq!(
+        texts(&lore),
+        ["A low call", "Smells of salt", "Brings luck"]
+    );
+    let colors: Vec<_> = lore.iter().map(|line| &line.spans[0].color).collect();
+    assert_eq!(colors, ["#aaaaaa", "#aa00aa", "#5555ff"]);
+    let Look::Item { lore, .. } = after(&world, "Brings luck", "행운을 부른다") else {
+        panic!("no item");
+    };
+    assert_eq!(
+        texts(&lore),
+        ["A low call", "Smells of salt", "행운을 부른다"]
+    );
+    assert_eq!(lore[2].spans[0].row, Some(0));
+}
+
 /// Java 1.16: a head is called by whose it is.
 #[test]
 fn a_head_is_called_by_its_owner() {
@@ -216,6 +244,27 @@ fn text_in_the_air_is_as_wide_as_its_widest_line() {
     };
     assert_eq!((of, id.as_deref()), (Named::Entity, Some("villager")));
     assert_eq!(styles(&line), [("문지기 알도", "#ffffff", "")]);
+}
+
+#[test]
+fn a_mannequin_has_two_lines_over_it() {
+    let world = small(4556, "1.21.9", "", "");
+    world.region(
+        ENTITIES,
+        &[(
+            0,
+            2,
+            r#"{DataVersion:4556,Position:[I;0,0],Entities:[
+  {id:"minecraft:mannequin",Pos:[4.0d,64.0d,2.0d],CustomName:"Rina",description:"Keeps the inn"}]}"#,
+        )],
+    );
+    for (source, said) in [("Rina", "리나"), ("Keeps the inn", "여관 주인")] {
+        let Look::Name { of, id, line } = after(&world, source, said) else {
+            panic!("no name");
+        };
+        assert_eq!((of, id.as_deref()), (Named::Entity, Some("mannequin")));
+        assert_eq!(text(&line), said);
+    }
 }
 
 #[test]
@@ -571,6 +620,37 @@ fn a_dialog_is_seen_as_a_whole() {
 }
 
 #[test]
+fn a_slider_has_its_number_and_an_option_may_be_its_id() {
+    let world = small(4440, "1.21.6", "", "");
+    world.file(
+        "datapacks/p/data/p/dialog/fare.json",
+        r#"{"type":"minecraft:notice","title":"The ferry","inputs":[
+  {"type":"minecraft:number_range","key":"coins","label":"You pay","label_format":"%s %s coins","start":1,"end":9},
+  {"type":"minecraft:number_range","key":"tip","label":"Tip","start":0,"end":5,"initial":2},
+  {"type":"minecraft:single_option","key":"seat","label":"Seat","options":["At the bow"]}]}"#,
+    );
+    let inputs = |look: Look| match look {
+        Look::Dialog { inputs, .. } => inputs,
+        other => panic!("{other:?}"),
+    };
+    let labels = |look: Look| {
+        let labels = inputs(look).into_iter().map(|input| input.label.unwrap());
+        labels.map(|label| text(&label)).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        labels(before(&world, "You pay")),
+        ["You pay 5 coins", "Tip: 2", "Seat"]
+    );
+    assert_eq!(
+        labels(after(&world, "%s %s coins", "%s: 동전 %s개")),
+        ["You pay: 동전 5개", "Tip: 2", "Seat"]
+    );
+    let seat = inputs(after(&world, "At the bow", "뱃머리")).remove(2);
+    assert_eq!(texts(&seat.options), ["뱃머리"]);
+    assert_eq!(seat.options[0].spans[0].row, Some(0));
+}
+
+#[test]
 fn an_advancement_is_a_note_and_a_box() {
     let world = small(3465, "1.20.1", "", "");
     world.file(
@@ -608,6 +688,20 @@ fn an_advancement_is_a_note_and_a_box() {
 }
 
 // --- the resource pack -------------------------------------------------------------
+
+#[test]
+fn a_key_no_language_has_is_seen_as_it_is() {
+    let world = runs(r#"tellraw @a {"translate":"Onward","color":"gold"}"#);
+    let line = |look: Look| match look {
+        Look::Chat { mut lines, .. } => lines.remove(0),
+        other => panic!("{other:?}"),
+    };
+    let own = line(before(&world, "Onward"));
+    assert_eq!(styles(&own), [("Onward", "#ffaa00", "")]);
+    assert_eq!((&own.spans[0].value, own.spans[0].row), (&None, Some(0)));
+    let own = line(after(&world, "Onward", "앞으로"));
+    assert_eq!(styles(&own), [("앞으로", "#ffaa00", "")]);
+}
 
 #[test]
 fn a_line_of_a_language_file_is_seen_where_the_map_asks_for_it() {

@@ -22,7 +22,11 @@ const leftReasons: Record<string, Words> = {
   ],
 };
 
+/** As moru-runtime's `lettering.rs` says it; why comes behind it. */
+const missingFont = /^the font (.+) could not be fetched: /;
+
 const words = {
+  fontMissing: ['{font} 글꼴을 받지 못했어요', 'Could not download the font {font}', 'フォント {font} を取得できませんでした', '未能下载字体 {font}'],
   notDrawnFallback: ['그림에 그려 넣지 못했어요', 'Could not draw into the picture', '画像に描き込めませんでした', '未能绘制到图片中'],
   pictureGone: ['맵에서 이 그림을 찾을 수 없어요', 'This picture is no longer in the map', 'マップにこの画像が見つかりません', '地图中已找不到这张图片'],
   pictureBusy: ['다른 작업이 끝난 뒤 다시 불러와요', 'Busy with another task', '他の処理が終わってから再読み込みします', '正在等待其他操作完成'],
@@ -123,8 +127,9 @@ export function pictureLeftReason(raw: string, locale: Locale): string {
   const parts = raw.split('; ').map(part => part.trim()).filter(Boolean);
   const translated = new Set<string>();
   for (const part of parts) {
-    const known = Object.hasOwn(leftReasons, part) ? leftReasons[part]![col] : null;
-    translated.add(known ?? words.notDrawnFallback[col]);
+    const font = missingFont.exec(part)?.[1];
+    const known = Object.hasOwn(leftReasons, part) ? leftReasons[part]![col] : words.notDrawnFallback[col];
+    translated.add(font ? words.fontMissing[col].replace('{font}', font) : known);
   }
   return translated.size ? [...translated].join(' · ') : words.notDrawnFallback[col];
 }

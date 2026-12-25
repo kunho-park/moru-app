@@ -418,7 +418,7 @@ impl Looks {
         Ok(Looks {
             version: save.version,
             save: Resting::new(save),
-            languages: Languages::of(&scanned.resources.languages, source, target),
+            languages: Languages::of(scanned.resources.all_languages(), source, target),
             scanned,
             fonts,
             asks: None,
@@ -514,7 +514,9 @@ impl Looks {
         let asks = match &mut self.asks {
             Some(asks) => asks,
             none => {
-                let (asks, documents) = scan::translations(&self.save.open()?)?;
+                let save = self.save.open()?;
+                let world = (&save, &self.scanned.resources);
+                let (asks, documents) = scan::translations(world)?;
                 let mut places: HashMap<String, Vec<_>> = HashMap::new();
                 for ask in asks {
                     let of = places.entry(ask.key).or_default();
@@ -657,13 +659,14 @@ impl Looks {
         }
     }
 
-    fn piece<'s>(&self, id: SiteId, about: &'s scan::Document, path: &'s str) -> Piece<'s> {
+    fn piece<'s>(&'s self, id: SiteId, about: &'s scan::Document, path: &'s str) -> Piece<'s> {
         let member = about.member.as_ref();
         Piece {
             kind: about.kind,
             path: member.map_or(path, |(_, member)| member),
             version: self.version,
             id: SiteId { number: 0, ..id },
+            resources: &self.scanned.resources,
             looks: Keeps::Sketches,
         }
     }

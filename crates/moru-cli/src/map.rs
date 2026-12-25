@@ -63,6 +63,17 @@ pub enum MapCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Write the translated lines that need no copy of the map as a resource
+    /// pack: those of the map's own language files.
+    Pack {
+        /// ID reported by `translate`.
+        job: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The new zip, or a folder for it.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
     /// Write a job's translation without the map, for others who have it.
     Patch {
         /// ID reported by `translate`.
@@ -103,6 +114,18 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
             let mut looks = Looks::open(&map, &source, &target)?;
             let row = (file.as_deref(), key.as_deref());
             crate::look::run(&mut looks, row, text.as_deref(), json)
+        }
+        MapCommand::Pack {
+            job,
+            data_dir: data,
+            out,
+        } => {
+            let jobs = data_dir(data.as_deref())?.join("jobs");
+            let job = JobDir::open(&jobs, &job).map_err(|error| error.to_string())?;
+            let written = moru_runtime::export_map_pack(&job, &out)?;
+            crate::print_withheld(&written.withheld);
+            crate::print_json(&json!(written));
+            Ok(ExitCode::SUCCESS)
         }
         MapCommand::Patch {
             job,

@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use moru_core::archive::{NewMember, write_zip};
+use flate2::{Compression, write::GzEncoder};
+use moru_core::archive::{Archive, NewMember, write_zip};
 use moru_core::scanner::Scanner;
 use serde_json::{Value, json};
 
@@ -305,4 +307,158 @@ fn a_map_job_pauses_resumes_and_ends_in_a_copy() {
     let path = Path::new(shared["map"]["path"].as_str().unwrap());
     assert_eq!(path.file_name().unwrap(), "Ruins 한글패치.zip");
     assert_eq!(texts(path), translated);
+}
+
+/// The payload of an NBT compound with these tags, each by its type.
+fn compound(tags: &[(u8, &str, &[u8])]) -> Vec<u8> {
+    let mut nbt = Vec::new();
+    for (kind, name, payload) in tags {
+        nbt.extend([*kind, 0, name.len() as u8]);
+        nbt.extend([name.as_bytes(), payload].concat());
+    }
+    nbt.push(0);
+    nbt
+}
+
+fn write_nbt(path: &Path, root: &[(u8, &str, &[u8])]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = GzEncoder::new(fs::File::create(path).unwrap(), Compression::fast());
+    file.write_all(&[&[10, 0, 0][..], &compound(root)].concat())
+        .unwrap();
+    file.finish().unwrap();
+}
+
+/// A `level.dat` that says Java 1.20.1.
+fn write_level(map: &Path) {
+    let version = 3465i32.to_be_bytes();
+    let release = compound(&[(8, "Name", b"\0\x061.20.1")]);
+    let level = compound(&[(3, "DataVersion", &version), (10, "Version", &release)]);
+    write_nbt(&map.join("level.dat"), &[(10, "Data", &level)]);
+}
+
+/// Of a map's texts only those in its own language file need no copy of it.
+#[test]
+fn the_lines_of_a_maps_language_file_come_as_a_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let (map, data, echo) = (at("Moat"), at("data"), at("echo.json"));
+    write_level(Path::new(&map));
+    let function = root.join("Moat/datapacks/moat/data/moat/functions/open.mcfunction");
+    fs::create_dir_all(function.parent().unwrap()).unwrap();
+    fs::write(function, "say Mind the moat\n").unwrap();
+    let member = |name, data| NewMember {
+        name,
+        data,
+        deflate: true,
+    };
+    let own = write_zip(&[
+        member(
+            "assets/moat/lang/en_us.json",
+            br#"{"moat.gate":"The gate","moat.bell":"The bell"}"#,
+        ),
+        member("assets/moat/textures/item/key.png", b"\x89PNG"),
+    ]);
+    fs::write(at("Moat/resources.zip"), own.unwrap()).unwrap();
+    fs::write(&echo, r#"{"then": "echo"}"#).unwrap();
+
+    let (scan, _) = moru(&["scan", &map, "--json"]);
+    assert_eq!(scan["map"]["pack_rows"], 2);
+    let model = ["--target", "ko_kr", "--model", "test/echo", "--data-dir"];
+    let mock = ["--offline", "--mock", &echo, "--out", &at("copy")];
+    let (done, _) = moru(&[&["translate", &map], &model[..], &[&data], &mock].concat());
+    assert_eq!(done["map"]["translated"], 3, "{done}");
+    let job = done["job"].as_str().unwrap();
+    let pack = |out: &str| ["map", "pack", job, "--data-dir", &data, "-o", out].map(str::to_owned);
+    let written = pack(&at("lines.zip"));
+    let written: Vec<&str> = written.iter().map(String::as_str).collect();
+    let (made, ok) = moru(&written);
+    assert!(ok, "{made}");
+    assert_eq!(
+        (&made["translated"], &made["of"], &made["withheld"]["rows"]),
+        (&json!(2), &json!(2), &json!([]))
+    );
+    let files = Archive::open(Path::new(&at("lines.zip")))
+        .and_then(|mut pack| pack.files())
+        .unwrap();
+    let names: Vec<&str> = files.iter().map(|(name, ..)| name.as_str()).collect();
+    let lines = "assets/moat/lang/ko_kr.json";
+    assert_eq!(names, [lines, "pack.mcmeta", "pack.png"]);
+    let lines: Value = serde_json::from_slice(&files[0].2).unwrap();
+    assert_eq!(
+        lines,
+        json!({"moat.gate": "ko_kr: The gate", "moat.bell": "ko_kr: The bell"})
+    );
+    let about: Value = serde_json::from_slice(&files[1].2).unwrap();
+    assert_eq!(about["pack"]["pack_format"], 15);
+}
+
+/// Its texts are translated all the same, and the picture stays as it is.
+#[test]
+fn a_picture_whose_font_cannot_be_had_names_the_font() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let (map, data, copy) = (at("Gate"), at("data"), at("copy"));
+    write_level(Path::new(&map));
+    let cells: Vec<u8> = (0..128 * 128).map(|cell| 4 + (cell % 97) as u8).collect();
+    let cells = [&(cells.len() as i32).to_be_bytes()[..], &cells].concat();
+    let item = compound(&[(1, "locked", &[1]), (7, "colors", &cells)]);
+    let picture = root.join("Gate/data/map_0.dat");
+    write_nbt(&picture, &[(10, "data", &item)]);
+    let function = "datapacks/gate/data/gate/functions/open.mcfunction";
+    let commands = "tellraw @a {\"text\":\"Open the gate\"}\ngive @a filled_map{map:0}\n";
+    fs::create_dir_all(root.join("Gate").join(function).parent().unwrap()).unwrap();
+    fs::write(root.join("Gate").join(function), commands).unwrap();
+
+    // What an earlier job read in it, so that no model has to look.
+    let (listed, ok) = moru(&["map", "pictures", &map, "--out", &at("pictures")]);
+    assert!(ok, "{listed}");
+    let id = listed[0]["id"].as_str().unwrap();
+    let words = json!({"text": "Way out", "box": [100, 100, 900, 300], "face": "brush", "color": "#000000"});
+    fs::create_dir_all(root.join("data/pictures")).unwrap();
+    fs::write(
+        root.join(format!("data/pictures/{id}.json")),
+        json!({"by": 1, "pieces": [words]}).to_string(),
+    )
+    .unwrap();
+    fs::write(at("echo.json"), r#"{"then": "echo"}"#).unwrap();
+    let (done, _) = moru(
+        &[
+            &[
+                "translate",
+                &map,
+                "--target",
+                "ko_kr",
+                "--model",
+                "test/echo",
+            ][..],
+            &["--data-dir", &data, "--out", &copy, "--offline", "--mock"],
+            &[&at("echo.json")],
+        ]
+        .concat(),
+    );
+    assert_eq!(done["state"], "completed", "{done}");
+    let made = &done["map"];
+    assert_eq!(
+        (&made["translated"], &made["pictures"]),
+        (&json!(1), &json!(0))
+    );
+    let [left] = &made["withheld"]["rows"].as_array().unwrap()[..] else {
+        panic!("{made}");
+    };
+    assert_eq!(left["id"]["key"], format!("{id}.0_text"));
+    assert_eq!(
+        left["reasons"],
+        json!(["the font East Sea Dokdo could not be fetched: offline mode (--offline)"])
+    );
+    let copy = Path::new(&copy);
+    assert_eq!(
+        fs::read_to_string(copy.join(function)).unwrap(),
+        commands.replace("Open the gate", "ko_kr: Open the gate")
+    );
+    assert_eq!(
+        fs::read(copy.join("data/map_0.dat")).unwrap(),
+        fs::read(picture).unwrap()
+    );
 }

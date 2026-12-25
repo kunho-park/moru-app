@@ -284,6 +284,8 @@ export type MapInfo = {
   name: string; release: string | null; regions: number; chunks: number;
   /** Places with text by what holds it: `signs`, `book_pages`, `functions`… */
   sources: Record<string, number>;
+  /** Rows a resource pack alone translates; the others need a copy of the map. */
+  pack_rows?: number;
   /** `compressions`: chunks by a compression only a mod or a server knows. */
   unreadable: { compressions: Record<string, number>; damaged_chunks: number; files: string[] };
   /** Names and texts that stay whatever is translated. */
@@ -294,6 +296,8 @@ export type MapInfo = {
 export type MapCopy = {
   directory: string; path: string; zip: boolean; translated: number; pictures?: number; withheld: Withheld; left: MapLeft[]; open_error: string | null;
 };
+/** The lines of a map that a resource pack alone translates, as one: `translated` of `of`. `withheld`: those of them to fix in review. */
+export type MapPack = { directory: string; path: string; translated: number; of: number; withheld: Withheld; open_error: string | null };
 /** One picture on a map's walls, before and after drawing its translated lines. `about` is English and for models. */
 export type MapPicture = {
   width: number; height: number; about: string; before: string; after: string | null; left: [string, string][];
@@ -597,6 +601,7 @@ type Commands = {
   open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
+  export_map_pack: [JobArg, MapPack | null];
   /** One picture of a job's map, original and with the review's current lines drawn in. */
   map_picture: [JobArg & { picture: string }, MapPicture];
   patch_settings: [{ patch: SettingsPatch }, Settings];

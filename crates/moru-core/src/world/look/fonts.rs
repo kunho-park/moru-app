@@ -3,12 +3,16 @@
 //! https://minecraft.wiki/w/Font
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek};
+
+use zip::ZipArchive;
 
 use crate::font::halves;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse, Value};
+use crate::world::resources::asset;
 use crate::world::save::Save;
-use crate::world::scan::{self, Packed};
+use crate::world::scan;
 use crate::world::visit::id_of;
 
 /// Java 1.19, before which every font had the same space.
@@ -56,44 +60,16 @@ enum Part {
 }
 
 impl Fonts {
-    /// Those in the resource pack of `save`.
+    /// Those in the resource pack of `save`, and in the packs that were shared
+    /// with it.
     pub fn of(save: &Save) -> Self {
-        let own = Self::in_pack(save).unwrap_or_default();
-        Fonts {
-            own,
-            spaces: save.version < SPACES,
+        let mut parts: HashMap<String, Vec<Part>> = HashMap::new();
+        let own = scan::resources(save).and_then(|index| save.reader().read(index).ok());
+        if let Some(mut pack) = own.and_then(|bytes| scan::open_pack(bytes).ok()) {
+            read(&mut pack, &mut parts);
         }
-    }
-
-    fn in_pack(save: &Save) -> Option<HashMap<String, Font>> {
-        let bytes = save.reader().read(scan::resources(save)?).ok()?;
-        let mut pack = scan::open_pack(bytes).ok()?;
-        let mut files = BTreeMap::new();
-        for index in 0..pack.len() {
-            if let Some(Ok(name)) = pack.name_for_index(index)
-                && let Some(name) = name.strip_prefix("assets/")
-            {
-                files.insert(name.to_owned(), index);
-            }
-        }
-        let mut parts = HashMap::new();
-        for (name, index) in &files {
-            let Some((namespace, font)) = name.split_once("/font/") else {
-                continue;
-            };
-            let Some(font) = font.strip_suffix(".json") else {
-                continue;
-            };
-            let source = scan::read_member(&mut pack, *index).ok()?;
-            let source = String::from_utf8_lossy(&source);
-            let mut read = Vec::new();
-            // The game leaves out a font it can't read.
-            if parse(&source)
-                .and_then(|root| providers(root, &mut pack, &files, &mut read))
-                .is_ok()
-            {
-                parts.insert(bare(&format!("{namespace}:{font}")).to_owned(), read);
-            }
+        for (_, mut pack) in save.beside() {
+            read(&mut pack, &mut parts);
         }
         let whole = |id: &String| {
             let mut font = Font::default();
@@ -104,7 +80,10 @@ impl Fonts {
             }
             (id.clone(), font)
         };
-        Some(parts.keys().map(whole).collect())
+        Fonts {
+            own: parts.keys().map(whole).collect(),
+            spaces: save.version < SPACES,
+        }
     }
 
     /// Pixels a line moves on after `c` in `font`, and whether that is sure.
@@ -123,6 +102,34 @@ impl Fonts {
             (None, Behind::Games) => (games, true),
             (None, Behind::Nothing) => (BOX + thicker, true),
             (None, Behind::Unknown) => (games, false),
+        }
+    }
+}
+
+/// Add the fonts of `pack` to those of the packs above it.
+fn read<R: Read + Seek>(pack: &mut ZipArchive<R>, parts: &mut HashMap<String, Vec<Part>>) {
+    let mut files = BTreeMap::new();
+    for index in 0..pack.len() {
+        if let Some(Ok(name)) = pack.name_for_index(index)
+            && let Some(name) = asset(&name)
+        {
+            files.insert(name.to_owned(), index);
+        }
+    }
+    for (name, index) in &files {
+        let font = name.split_once("/font/");
+        let font =
+            font.and_then(|(namespace, font)| Some((namespace, font.strip_suffix(".json")?)));
+        let (Some((namespace, font)), Ok(source)) = (font, scan::read_member(pack, *index)) else {
+            continue;
+        };
+        let source = String::from_utf8_lossy(&source);
+        let mut read = Vec::new();
+        // The game leaves out a font it can't read.
+        let whole = parse(&source).and_then(|root| providers(root, pack, &files, &mut read));
+        if whole.is_ok() {
+            let id = format!("{namespace}:{font}");
+            parts.entry(bare(&id).to_owned()).or_default().extend(read);
         }
     }
 }
@@ -177,9 +184,9 @@ fn is_private(c: char) -> bool {
     matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}')
 }
 
-fn providers(
+fn providers<R: Read + Seek>(
     root: Value<'_>,
-    pack: &mut Packed,
+    pack: &mut ZipArchive<R>,
     files: &BTreeMap<String, usize>,
     parts: &mut Vec<Part>,
 ) -> Parse<()> {

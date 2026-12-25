@@ -146,9 +146,18 @@ impl<'d> Drawing<'d> {
                     rarity,
                     enchanted,
                 },
-                Stands::Name | Stands::ItemName | Stands::Owner | Stands::Line(_),
+                Stands::Name
+                | Stands::ItemName
+                | Stands::Owner
+                | Stands::Description
+                | Stands::Modifier
+                | Stands::Line(_),
             ) => self.item(scene, id, (rarity.as_deref(), *enchanted)),
-            (Frame::Thing { id, .. }, stands @ (Stands::Name | Stands::Window)) => {
+            // A mannequin has another line below its name.
+            (
+                Frame::Thing { id, .. },
+                stands @ (Stands::Name | Stands::Window | Stands::Display),
+            ) if stands != Stands::Display || id == "mannequin" => {
                 let (of, color) = match stands {
                     Stands::Window => (Named::Container, WINDOW),
                     _ => (Named::Entity, WHITE),
@@ -414,7 +423,7 @@ impl<'d> Drawing<'d> {
 }
 
 /// A piece of what a translation says.
-enum Filled<'p> {
+pub(super) enum Filled<'p> {
     Text(&'p str),
     /// The argument that goes there.
     Argument(usize),
@@ -422,7 +431,7 @@ enum Filled<'p> {
 
 /// `pattern` with its `%s` and `%1$s` for one of `count` arguments each.
 /// Anything else after a `%` makes the game show it as it is.
-fn filled(pattern: &str, count: usize) -> Vec<Filled<'_>> {
+pub(super) fn filled(pattern: &str, count: usize) -> Vec<Filled<'_>> {
     let mut parts = Vec::new();
     let (mut start, mut next) = (0, 0);
     let mut chars = pattern.char_indices();

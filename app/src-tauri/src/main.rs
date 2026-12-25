@@ -25,7 +25,7 @@ use moru_desktop::{
 };
 use moru_desktop::{ClaudeAccount, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
-use moru_desktop::{Draft, MapCopy, MapPicture, RowLook, SharedMap};
+use moru_desktop::{Draft, MapCopy, MapPack, MapPicture, RowLook, SharedMap};
 use moru_desktop::{DropEvent, LauncherId, LauncherList};
 use moru_desktop::{
     FinishStep, JobAi, JobFacts, JobScope, JobsEvent, Order, Quote, ReviewPlaces, Sample, SeenPrice,
@@ -197,6 +197,7 @@ commands! {
     choose_map(zip:bool) -> Option<String>;
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
+    export_map_pack(id:String) -> Option<MapPack>;
     map_picture(id:String,picture:String) -> MapPicture;
     map_look(id:String,file:String,key:String,texts:Vec<Draft>) -> RowLook;
     patch_settings(patch: serde_json::Map<String, serde_json::Value>) -> Settings;
@@ -647,6 +648,7 @@ fn main() -> std::process::ExitCode {
             choose_map,
             open_dropped,
             export_map,
+            export_map_pack,
             map_picture,
             map_look,
             model_catalog,

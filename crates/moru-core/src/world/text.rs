@@ -715,6 +715,8 @@ pub enum Refusal {
     Selector,
     /// The name of a function or a file changed.
     Id,
+    /// A picture the map's own font has for a letter is gone, or new.
+    Picture(char),
     ReadsAsCode,
     SameName,
     /// The encoding it has to go into can't hold it.
@@ -778,6 +780,11 @@ impl fmt::Display for Refusal {
             Refusal::Id => f.write_str(
                 "the name of a function or a file changed (like quest:talk/intro); keep it exactly as in the source",
             ),
+            Refusal::Picture(letter) => write!(
+                f,
+                "a picture letter of the map's font (U+{:04X}) is missing or new; keep each of them exactly as in the source",
+                u32::from(*letter)
+            ),
             Refusal::ReadsAsCode => {
                 f.write_str("text reads as code here; it must stay plain text")
             }
@@ -789,6 +796,25 @@ impl fmt::Display for Refusal {
             }
         }
     }
+}
+
+/// The first letter of `source` or `text` that a map's font has a picture for
+/// and that the other doesn't have as often. Those from U+F800 on only move
+/// what comes next, which no translation needs.
+pub(super) fn picture(source: &str, text: &str) -> Option<char> {
+    let drawn = |text: &str| {
+        let letters = text
+            .chars()
+            .filter(|c| ('\u{e000}'..'\u{f800}').contains(c));
+        let mut letters: Vec<char> = letters.collect();
+        letters.sort_unstable();
+        letters
+    };
+    let (own, new) = (drawn(source), drawn(text));
+    let same = own.iter().zip(&new).take_while(|(own, new)| own == new);
+    let at = same.count();
+    let (own, new) = (own.get(at), new.get(at));
+    own.into_iter().chain(new).min().copied()
 }
 
 /// The `@…` tokens chat would resolve, sorted.

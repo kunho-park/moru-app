@@ -192,17 +192,30 @@ impl<'d> Drawing<'d> {
         let name = name
             .or_else(|| self.head(scene, color))
             .or_else(|| self.games_name(id, color, scene));
-        let mut lore = Vec::new();
-        while let Some((words, own)) = scene.words(Stands::Line(lore.len())) {
+        let name = name.map(|letters| self.line(&letters));
+        let mut lore = self.told(scene, Stands::Description, GRAY);
+        let above = lore.len();
+        while let Some((words, own)) = scene.words(Stands::Line(lore.len() - above)) {
             let letters = self.letters(words, own, &Paint::italic(LORE), scene.answers);
             lore.push(self.line(&letters));
         }
+        lore.extend(self.told(scene, Stands::Modifier, WHITE));
         Look::Item {
             id: some(id),
-            name: name.map(|letters| self.line(&letters)),
+            name,
             lore,
             line_height: TOOLTIP_LINE,
         }
+    }
+
+    /// The lines of a tooltip that stand so.
+    fn told(&mut self, scene: Scene<'_>, stands: Stands, color: u32) -> Vec<Line> {
+        let texts = scene.texts().filter(|(words, _)| words.stands == stands);
+        let lines = texts.map(|(words, own)| {
+            let letters = self.letters(words, own, &Paint::plain(color), scene.answers);
+            self.line(&letters)
+        });
+        lines.collect()
     }
 
     /// What a head is called by whose it is.

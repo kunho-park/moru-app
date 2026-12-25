@@ -10,7 +10,7 @@ use super::scores::Does;
 use super::slots::{Slot, Use};
 use super::text::Class;
 use super::typed::{Kept, Puts};
-use super::visit::{Around, DIRECT_COMPONENTS, Lane, NEW_COMMANDS, Visitor, until};
+use super::visit::{Around, DIRECT_COMPONENTS, Lane, NEW_COMMANDS, Visitor, named, until};
 use crate::structured::datapack::command::after_fragment;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{self, Kind, Parse};
@@ -107,23 +107,6 @@ fn bare(id: &str) -> &str {
     id.strip_prefix("minecraft:").unwrap_or(id)
 }
 
-/// The ID a command names, with the namespace it can leave out; `None` for
-/// one a macro completes.
-fn named(id: &str) -> Option<String> {
-    let (tag, id) = match id.strip_prefix('#') {
-        Some(id) => ("#", id),
-        None => ("", id),
-    };
-    if id.is_empty() || id.contains("$(") {
-        return None;
-    }
-    Some(if id.contains(':') {
-        format!("{tag}{id}")
-    } else {
-        format!("{tag}minecraft:{id}")
-    })
-}
-
 const EXECUTE: [&str; 14] = [
     "align",
     "anchored",
@@ -196,6 +179,10 @@ impl Visitor<'_> {
                 self.addressed(&mut args, "tell")?;
                 self.chat(args.rest(), "tell")
             }
+            "kick" => {
+                self.addressed(&mut args, "kick")?;
+                self.chat(args.rest(), name)
+            }
             "bossbar" => match args.word()? {
                 "add" => {
                     self.of_bar(args.word()?);
@@ -263,9 +250,7 @@ impl Visitor<'_> {
                     }
                     return Ok(());
                 }
-                let value = dialog.value(value::parse_command(dialog.text, dialog.at)?);
-                let lane = self.message_lane();
-                self.within(name, |visitor| visitor.dialog(value, lane))
+                self.opened(dialog.value(value::parse_command(dialog.text, dialog.at)?))
             }
             "give" => {
                 self.addressed(&mut args, "give")?;
@@ -752,11 +737,11 @@ impl Visitor<'_> {
             }
             "slots" => {
                 self.carrier(args)?;
-                args.skip(1)
+                self.slots(args)
             }
             "items" => {
                 self.carrier(args)?;
-                args.skip(1)?;
+                self.slots(args)?;
                 match args.next()? {
                     Some(item) => self.item_argument(item).map(|_| ()),
                     None => Ok(()),
@@ -848,20 +833,31 @@ impl Visitor<'_> {
         Ok(found)
     }
 
+    /// Slots of something. Since Java 26.3 these can go by what is in them.
+    fn slots(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
+        match args.next()? {
+            Some(source) if source.text.starts_with('{') => {
+                let value = value::parse_command(source.text, source.at)?;
+                self.comparing(|visitor| visitor.predicate(source.value(value)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn item(&mut self, mut args: Arguments<'_>) -> Parse<()> {
         let modify = match args.word()? {
             "modify" => true,
-            "replace" => false,
+            "replace" | "override" | "fill" => false,
             _ => return Err("an unknown item argument"),
         };
         let whom = self.carrier(&mut args)?;
-        args.skip(1)?;
+        self.slots(&mut args)?;
         if !modify {
             match args.word()? {
                 "with" => return self.stack_for(whom, &mut args),
                 "from" => {
                     self.carrier(&mut args)?;
-                    args.skip(1)?;
+                    self.slots(&mut args)?;
                 }
                 _ => return Err("an unknown item source"),
             }
@@ -1163,6 +1159,17 @@ impl Visitor<'_> {
         let last = names.last().map_or("", |name| bare(name));
         let own = |name: &String| matches!(bare(name), "data" | "custom_data");
         let own = around == Around::Entity && names.iter().any(own);
+        // Of a mob in a spawner, or who rides another.
+        let holders = names.iter().rev().skip(1);
+        let inside = holders
+            .map(|name| Around::at(bare(name)))
+            .find(|inside| *inside != Around::Other)
+            .unwrap_or(around);
+        let component = names
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|name| name == "components");
         match last {
             _ if let Some(slot) = Slot::own(path).filter(|_| own) => self.own_data(value, slot),
             "CustomName" if around == Around::Block => self.name(value, "container", false),
@@ -1176,9 +1183,10 @@ impl Visitor<'_> {
             "Lore" | "lore" => {
                 self.component(value, Class::Lore, encoded, Lane::Items, "item.lore")
             }
-            "text" if around == Around::Entity => {
-                self.component(value, Class::Text, encoded, Lane::Displays, "text")
+            "text" | "description" if inside == Around::Entity => {
+                self.component(value, Class::Text, encoded, Lane::Displays, last)
             }
+            "Lock" if value.kind() == Kind::String => self.opens_for(value),
             "front_text" | "back_text" => self.sign_side(value, None, "front"),
             "messages" if value.kind() == Kind::List => self.sign_lines(value, None, "front"),
             "messages" | "Text1" | "Text2" | "Text3" | "Text4" => {
@@ -1194,8 +1202,9 @@ impl Visitor<'_> {
                 Ok(())
             }
             "" => self.tree(value, around, None),
+            _ if component => self.item_component_list(&[(last.to_owned(), value)], None),
             _ if value.kind() == Kind::String => self.strays(value),
-            _ => self.tree(value, Around::Other, None),
+            _ => self.tree(value, Around::at(last), None),
         }
     }
 

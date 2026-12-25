@@ -1,10 +1,18 @@
-//! The `pack.mcmeta` description: the default one, in the language the
-//! pack translates into, and fitting any description into the two visual
+//! A resource pack's `pack.mcmeta`: the format of each release, and the
+//! description. That is the default one, in the language the pack translates
+//! into, or any other. Either has to fit into the two visual
 //! lines the resource-pack screen shows. The screen drops the overflow from
 //! the end, where the moru.gg link sits, so the description is trimmed from
 //! the front instead.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::{Value, json};
+
 use crate::font::advance;
+use crate::parsers::json::to_pretty;
+use crate::text;
 
 /// The client's wrap width.
 pub const LINE_WIDTH: usize = 157;
@@ -152,6 +160,113 @@ pub fn fit_description(text: &str) -> String {
         }
     }
     tokens.last().copied().unwrap_or("").to_owned()
+}
+
+pub const DEFAULT_PACK_FORMAT: u32 = 15;
+/// From this format `pack.mcmeta` takes `min_format`/`max_format`
+/// instead of `pack_format` (MC 1.21.9).
+pub const MINOR_VERSION_ERA_FORMAT: u32 = 65;
+
+/// First release using each resource-pack format, newest first.
+const RESOURCE_PACK_FORMATS: &[(&[u32], u32)] = &[
+    (&[26, 4], 104),
+    (&[26, 3], 97),
+    (&[26, 2], 88),
+    (&[26, 1], 84),
+    (&[1, 21, 11], 75),
+    (&[1, 21, 9], 69),
+    (&[1, 21, 7], 64),
+    (&[1, 21, 6], 63),
+    (&[1, 21, 5], 55),
+    (&[1, 21, 4], 46),
+    (&[1, 21, 2], 42),
+    (&[1, 21], 34),
+    (&[1, 20, 5], 32),
+    (&[1, 20, 3], 22),
+    (&[1, 20, 2], 18),
+    (&[1, 20], 15),
+    (&[1, 19, 4], 13),
+    (&[1, 19, 3], 12),
+    (&[1, 19], 9),
+    (&[1, 18], 8),
+    (&[1, 17], 7),
+    (&[1, 16, 2], 6),
+    (&[1, 15], 5),
+    (&[1, 13], 4),
+    (&[1, 11], 3),
+    (&[1, 9], 2),
+    (&[1, 6, 1], 1),
+];
+
+/// A whole version string: `1.20.1`, `v26.1`.
+static RELEASE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\Av?(\d{1,4}(?:\.\d+){0,3})\z").expect("release pattern compiles")
+});
+
+/// A `1.x(.y)` release inside a longer string (`Minecraft 1.11.2 Forge`),
+/// not glued to other digits; the greedy runs never stop before a digit.
+static EMBEDDED_RELEASE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\A|\D)(1\.\d+(?:\.\d+)?)").expect("release pattern compiles"));
+
+fn embedded_release(text: &str) -> Option<&str> {
+    EMBEDDED_RELEASE_RE
+        .captures(text)
+        .and_then(|captures| captures.get(1))
+        .map(|found| found.as_str())
+}
+
+fn release_tuple(mc_version: &str) -> Option<Vec<u64>> {
+    let trimmed = mc_version.trim();
+    let release = match RELEASE_RE.captures(trimmed) {
+        Some(captures) => captures.get(1).expect("group 1").as_str(),
+        None => embedded_release(trimmed)?,
+    };
+    // Saturating keeps the order: no real version part comes close.
+    release
+        .split('.')
+        .map(|part| {
+            part.chars().try_fold(0u64, |acc, c| {
+                Some(
+                    acc.saturating_mul(10)
+                        .saturating_add(u64::from(text::digit_value(c)?)),
+                )
+            })
+        })
+        .collect()
+}
+
+/// The resource-pack format of a Minecraft version, or `fallback` when the
+/// version is unknown or older than resource packs.
+pub fn pack_format_for_minecraft_version(mc_version: Option<&str>, fallback: u32) -> u32 {
+    let Some(release) = mc_version.and_then(release_tuple) else {
+        return fallback;
+    };
+    RESOURCE_PACK_FORMATS
+        .iter()
+        .find(|(first, _)| {
+            first
+                .iter()
+                .map(|&n| u64::from(n))
+                .cmp(release.iter().copied())
+                .is_le()
+        })
+        .map_or(fallback, |&(_, format)| format)
+}
+
+pub fn pack_metadata(pack_format: u32, description: &str) -> String {
+    let format = json!(pack_format);
+    let mut pack = serde_json::Map::new();
+    if pack_format >= MINOR_VERSION_ERA_FORMAT {
+        pack.insert("min_format".to_owned(), format.clone());
+        pack.insert("max_format".to_owned(), format);
+    } else {
+        pack.insert("pack_format".to_owned(), format);
+    }
+    pack.insert(
+        "description".to_owned(),
+        Value::String(fit_description(description)),
+    );
+    to_pretty(&json!({"pack": pack}), 2)
 }
 
 #[cfg(test)]

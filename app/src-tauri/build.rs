@@ -19,6 +19,7 @@ fn main() {
             "choose_map",
             "open_dropped",
             "export_map",
+            "export_map_pack",
             "patch_settings",
             "set_provider_key",
             "set_custom_server",

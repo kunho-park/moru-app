@@ -156,6 +156,9 @@ pub(in crate::world) enum Stands {
     ItemName,
     /// Whose head an item is.
     Owner,
+    /// What the tooltip of an item says above its lore, and below it.
+    Description,
+    Modifier,
     /// The name of a container, in its window.
     Window,
     /// In the air.

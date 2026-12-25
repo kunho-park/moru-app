@@ -115,6 +115,52 @@ fn a_maps_ending_and_its_other_files_of_text_are_translated_in_its_pack() {
 }
 
 #[test]
+fn what_a_pack_calls_its_sounds_and_says_in_an_overlay_is_text_too() {
+    let world = small(4189, "1.21.4", "", "say hi");
+    let sounds = r#"{"door.creak":{"subtitle":"A door creaks","sounds":["castle:creak"]},
+        "door.slam":{"subtitle":"Slam","sounds":[]},"door.knock":{"subtitle":"castle.sound.knock","sounds":[]}}"#;
+    let ending = "The gate is open.\n";
+    let pack = zipped(&[
+        ("pack.mcmeta", br#"{"pack":{"pack_format":46}}"#),
+        ("assets/castle/sounds.json", sounds.as_bytes()),
+        ("winter/assets/minecraft/texts/end.txt", ending.as_bytes()),
+        (
+            "winter/assets/castle/lang/en_us.json",
+            br#"{"castle.sound.knock":"Someone knocks"}"#,
+        ),
+    ]);
+    world.file("resources.zip", &pack);
+    let found = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&found)),
+        [
+            ("functions/p/p#f#1.say", "hi"),
+            ("resources#sounds.door_creak.subtitle", "A door creaks"),
+            ("resources#sounds.door_slam.subtitle", "Slam"),
+            ("resources#minecraft_texts_end#1.line", "The gate is open."),
+            (
+                "resources.zip!/winter/assets/castle/lang/en_us.json#castle.sound.knock",
+                "Someone knocks"
+            ),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    let mut after = members(std::fs::read(copy.path.join("resources.zip")).unwrap());
+    let mut text = |name: &str| String::from_utf8(after.remove(name).unwrap()).unwrap();
+    assert_eq!(
+        text("assets/castle/sounds.json"),
+        sounds
+            .replace("A door creaks", "A DOOR CREAKS")
+            .replace("Slam", "SLAM")
+    );
+    assert_eq!(
+        text("winter/assets/minecraft/texts/end.txt"),
+        "THE GATE IS OPEN.\n"
+    );
+    assert!(text("winter/assets/castle/lang/ko_kr.json").contains("SOMEONE KNOCKS"));
+}
+
+#[test]
 fn old_credits_are_lines_with_names_that_stay() {
     let world = small(2586, "1.16.5", "", "say hi");
     let credits = "[C]§f============\n[C]§eMojang\n[C]§eThe Castle\n\n§7Stone Masons\n§f          Ann Example\n";
@@ -201,4 +247,245 @@ fn a_maps_own_fonts_get_the_letters_a_translation_needs() {
         let translated = usize::from(translation != "Hello");
         assert_eq!(files, translated + usize::from(provider.is_some()));
     }
+}
+
+/// A map with a line of its own in the world and others in its pack.
+fn lined(version: i32, release: &str, pack: &[(&str, &[u8])]) -> World {
+    let function = "tellraw @a {\"translate\":\"castle.gate\"}\nsay hi\n";
+    let world = small(version, release, "", function);
+    world.file("resources.zip", zipped(pack));
+    world
+}
+
+/// The pack with what `translation` makes of a map's lines, how many of them
+/// that is, and how many the scan says it can be.
+fn line_pack(
+    world: &World,
+    translation: impl Fn(&str, &str) -> Option<String>,
+) -> (BTreeMap<String, Vec<u8>>, usize, usize) {
+    let found = scan(&world.root);
+    let files = outputs(&found, translation);
+    let before = files_below(&world.root);
+    let pack = crate::world::pack(&world.root, &files, ("en_us", "ko_kr")).unwrap();
+    assert_eq!(files_below(&world.root), before);
+    let of = found.map.unwrap().pack_rows;
+    (members(pack.bytes), pack.translated, of)
+}
+
+#[test]
+fn the_lines_of_a_maps_own_files_need_only_a_pack() {
+    let own = br#"{"castle.gate":"The gate is open","castle.bell":"The bell rings","castle.moat":"Mind the moat"}"#;
+    let runes = r#"{"providers":[{"type":"bitmap","file":"castle:font/runes.png","ascent":7,"chars":["abcdefghijklm","nopqrstuvwxyz"]}]}"#;
+    let world = lined(
+        4189,
+        "1.21.4",
+        &[
+            ("pack.mcmeta", br#"{"pack":{"pack_format":46},"overlays":{"entries":[
+                {"formats":[42,60],"directory":"winter"},{"formats":{"min_inclusive":1,"max_inclusive":34},"directory":"old"}]}}"#),
+            ("assets/castle/lang/en_us.json", own),
+            ("assets/castle/lang/ko_kr.json", br#"{"castle.moat":"MOAT"}"#),
+            ("winter/assets/castle/lang/en_us.json", br#"{"castle.bell":"The bell is frozen"}"#),
+            ("old/assets/castle/lang/en_us.json", br#"{"castle.bell":"An old bell"}"#),
+            ("assets/castle/font/runes.json", runes.as_bytes()),
+            ("assets/castle/textures/item/key.png", b"\x89PNG"),
+        ],
+    );
+    let (mut pack, translated, of) = line_pack(&world, |key, text| match key {
+        "castle.gate" => Some("문이 열렸다".to_owned()),
+        "castle.bell" if text == "The bell is frozen" => Some("종이 얼었다".to_owned()),
+        "castle.bell" => Some(format!("종 {text}")),
+        _ => None,
+    });
+    // The line of the overlay for other versions is not in it.
+    assert_eq!((translated, of), (3, 5));
+    let mut text = |name: &str| String::from_utf8(pack.remove(name).unwrap()).unwrap();
+    assert_eq!(
+        text("assets/castle/lang/ko_kr.json"),
+        "{\n    \"castle.gate\": \"문이 열렸다\",\n    \"castle.bell\": \"종이 얼었다\"\n}"
+    );
+    assert_eq!(
+        text("assets/castle/font/runes.json"),
+        r#"{"providers":[{"type":"reference","id":"minecraft:include/unifont"}]}"#
+    );
+    let about: serde_json::Value = serde_json::from_str(&text("pack.mcmeta")).unwrap();
+    assert_eq!(about["pack"]["pack_format"], 46);
+    assert!(
+        about["pack"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("한국어")
+    );
+    assert_eq!(pack.keys().collect::<Vec<_>>(), ["pack.png"]);
+}
+
+#[test]
+fn a_pack_is_written_as_the_maps_release_reads_it() {
+    let line = |_: &str, text: &str| Some(loud(text));
+    // Java 1.12 has other language files, and 26.3 another `pack.mcmeta`.
+    let old = lined(
+        1343,
+        "1.12.2",
+        &[(
+            "assets/castle/lang/en_us.lang",
+            b"castle.gate=The gate\ncastle.bell=A bell\n",
+        )],
+    );
+    let (mut pack, ..) = line_pack(&old, line);
+    let mut text = |name: &str| String::from_utf8(pack.remove(name).unwrap()).unwrap();
+    let lines = text("assets/castle/lang/ko_kr.lang");
+    assert_eq!(lines.trim_end(), "castle.bell=A BELL\ncastle.gate=THE GATE");
+    let about: serde_json::Value = serde_json::from_str(&text("pack.mcmeta")).unwrap();
+    assert_eq!(about["pack"]["pack_format"], 3);
+
+    let new = lined(
+        5023,
+        "26.3",
+        &[(
+            "assets/castle/lang/en_us.json",
+            br#"{"castle.gate":"The gate"}"#,
+        )],
+    );
+    let (pack, ..) = line_pack(&new, line);
+    let about: serde_json::Value = serde_json::from_slice(&pack["pack.mcmeta"]).unwrap();
+    let formats = ["pack_format", "min_format", "max_format"].map(|key| about["pack"][key].clone());
+    assert_eq!(formats, [serde_json::Value::Null, 97.into(), 97.into()]);
+
+    // Nothing to put into one.
+    let none = lined(5023, "26.3", &[("pack.mcmeta", br#"{"pack":{}}"#)]);
+    let files = outputs(&scan(&none.root), line);
+    let error = crate::world::pack(&none.root, &files, ("en_us", "ko_kr")).unwrap_err();
+    assert!(error.starts_with("pack-empty: "), "{error}");
+}
+
+#[test]
+fn a_copy_counts_the_lines_of_its_pack_too() {
+    let world = lined(
+        4189,
+        "1.21.4",
+        &[(
+            "assets/castle/lang/en_us.json",
+            br#"{"castle.gate":"The gate is open","castle.bell":"Bong","castle.moat":"42"}"#,
+        )],
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |key, text| match key {
+        "castle.bell" => Some(text.to_owned()),
+        _ => Some(loud(text)),
+    });
+    assert_eq!((copy.changed, copy.translated), (2, 2));
+}
+
+#[test]
+fn a_pack_beside_a_map_goes_into_the_maps_own() {
+    let function = concat!(
+        "give @p stone{display:{Name:'{\"text\":\"Old Key\"}'}}\n",
+        "say Welcome\n",
+    );
+    let beside = zipped(&[
+        (
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":9,"description":"Castle"}}"#,
+        ),
+        (
+            "assets/castle/lang/en_us.json",
+            br#"{"castle.gate":"The gate is open","castle.bell":"The bell rings"}"#,
+        ),
+        (
+            "assets/minecraft/optifine/cit/key.properties",
+            b"type=item\nitems=stone\nnbt.display.Name=Old Key\ntexture=key",
+        ),
+    ]);
+    let gate = "castle.gate".to_owned();
+    for own in [None, Some(br#"{"castle.bell":"DONG"}"#.as_slice())] {
+        let world = small(3105, "1.19", "", function);
+        if let Some(lines) = own {
+            let own = zipped(&[("assets/castle/lang/ko_kr.json", lines)]);
+            world.file("resources.zip", own);
+        }
+        // In the zip a map is shared in, and in the world itself.
+        let mut files = files_below(&world.root);
+        let alone = crate::world::patch::fingerprint(&world.root).unwrap();
+        world.file("Castle Pack.zip", beside.clone());
+        let unpacked = world.root.clone();
+        let named: Vec<(String, Vec<u8>)> = std::mem::take(&mut files)
+            .into_iter()
+            .map(|(name, bytes)| (format!("Castle/{name}"), bytes))
+            .chain([("Castle Pack.zip".to_owned(), beside.clone())])
+            .collect();
+        let all: Vec<(&str, &[u8])> = named
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let shared = world.out.join("shared.zip");
+        std::fs::write(&shared, zipped(&all)).unwrap();
+        assert_eq!(crate::world::patch::fingerprint(&shared).unwrap(), alone);
+
+        for source in [unpacked, shared] {
+            let found = scan(&source);
+            let rows = rows(&found);
+            let mut texts: Vec<&str> = rows.iter().map(|(_, text)| text.as_str()).collect();
+            texts.sort_unstable();
+            assert_eq!(texts, ["The bell rings", "The gate is open", "Welcome"]);
+            let map = found.map.as_ref().unwrap();
+            assert_eq!(map.pack_rows, 2);
+            assert!(map.left.iter().any(|left| left.reason == Reason::Texture));
+
+            let out = tempfile::tempdir().unwrap();
+            let copy = copy_to(&source, out.path(), "copy", |_, text| Some(loud(text)));
+            let covered = usize::from(own.is_some());
+            assert_eq!((copy.changed, copy.translated), (2, 3 - covered));
+            let pack = std::fs::read(copy.path.join("resources.zip")).unwrap();
+            let pack = members(pack);
+            let lines = &pack["assets/castle/lang/ko_kr.json"];
+            let lines: BTreeMap<String, String> = serde_json::from_slice(lines).unwrap();
+            // What the map has in the language itself stays.
+            let bell = own.map_or("THE BELL RINGS", |_| "DONG");
+            assert_eq!(lines[&gate], "THE GATE IS OPEN");
+            assert_eq!(lines["castle.bell"], bell);
+            assert_eq!(pack.contains_key("pack.mcmeta"), own.is_none());
+            let files = outputs(&found, |_, text| Some(loud(text)));
+            let small = crate::world::pack(&source, &files, ("en_us", "ko_kr")).unwrap();
+            assert_eq!(small.translated, 2 - covered);
+            let small = members(small.bytes);
+            let about: serde_json::Value = serde_json::from_slice(&small["pack.mcmeta"]).unwrap();
+            assert_eq!(about["pack"]["pack_format"], 9);
+            assert!(small.contains_key("assets/castle/lang/ko_kr.json"));
+        }
+    }
+}
+
+#[test]
+fn a_line_the_map_has_untranslated_in_the_language_needs_a_copy() {
+    let world = lined(
+        4189,
+        "1.21.4",
+        &[
+            (
+                "assets/castle/lang/en_us.json",
+                br#"{"castle.gate":"The gate is open","castle.bell":"The bell rings","castle.moat":"Mind the moat"}"#,
+            ),
+            (
+                "assets/castle/lang/ko_kr.json",
+                br#"{"castle.gate":"The gate is open","castle.bell":"DONG"}"#,
+            ),
+        ],
+    );
+    // As a job has them: what the map says in the language itself is done.
+    let mut files = outputs(&scan(&world.root), |key, text| {
+        (key != "castle.bell").then(|| loud(text))
+    });
+    for file in &mut files {
+        if file.source.contains_key("castle.bell") {
+            let own = ("castle.bell".to_owned(), "DONG".to_owned());
+            file.full.extend([own]);
+        }
+    }
+    let pack = crate::world::pack(&world.root, &files, ("en_us", "ko_kr")).unwrap();
+    let lines = members(pack.bytes).remove("assets/castle/lang/ko_kr.json");
+    assert_eq!(
+        String::from_utf8(lines.unwrap()).unwrap(),
+        "{\n    \"castle.moat\": \"MIND THE MOAT\"\n}"
+    );
+    // All but the gate, whose line in the map's own pack is above any other.
+    let found = scan(&world.root).map.unwrap();
+    assert_eq!((pack.translated, found.pack_rows), (2, 2));
 }

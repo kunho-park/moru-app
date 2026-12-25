@@ -12,7 +12,7 @@ use std::{
 
 use flate2::read::MultiGzDecoder;
 
-use super::{nbt::Tag, region};
+use super::{nbt::Tag, region, scan::RESOURCES};
 use crate::archive::is_safe_name;
 
 #[cfg(feature = "native")]
@@ -509,6 +509,48 @@ impl Save {
             .filter_map(|name| Some(name.strip_prefix("file/")?.to_owned()))
             .collect();
         Ok(save)
+    }
+
+    /// The zips that were shared with the save, by their names: beside its
+    /// folder, or in it where the game doesn't look. One can be the resource
+    /// pack a player is to put into the game.
+    pub fn beside(&self) -> Vec<(String, Archive)> {
+        let loose = |path: &str| is_zip(Path::new(path)) && !path.contains('/');
+        let inside = self.files.iter().enumerate();
+        let inside = inside.filter(|(_, file)| loose(&file.path) && file.path != RESOURCES[0]);
+        let mut reader = self.reader();
+        let mut found: Vec<(String, Archive)> = inside
+            .take(MAX_INNER)
+            .filter_map(|(index, file)| {
+                let zip = Held::from(reader.read(index).ok()?);
+                Some((file.path.clone(), (&zip as &dyn Storage).archive().ok()?))
+            })
+            .collect();
+        let (shared, own, folder) = match &self.origin {
+            #[cfg(feature = "native")]
+            Origin::Folder(_) => return found,
+            Origin::Zip(Zipped { zip, prefix, outer }) => match outer {
+                Some(outer) => (&outer.zip, Some(outer.member), None),
+                None if prefix.is_empty() => return found,
+                None => (zip, None, Some(prefix.as_str())),
+            },
+        };
+        let Ok(mut archive) = shared.archive() else {
+            return found;
+        };
+        let names = (0..archive.len()).filter(|member| Some(*member) != own);
+        let names = names.filter_map(|member| {
+            let name = archive.name_for_index(member)?.ok()?;
+            let own = folder.is_some_and(|folder| name.starts_with(folder));
+            let pack = !own && is_zip(Path::new(&*name)) && is_safe_name(&name);
+            pack.then(|| (member, name.into_owned()))
+        });
+        let names: Vec<(usize, String)> = names.take(MAX_INNER).collect();
+        found.extend(names.into_iter().filter_map(|(member, name)| {
+            let zip = unpack(&**shared, &mut archive, member).ok()?;
+            Some((name, zip.archive().ok()?))
+        }));
+        found
     }
 
     pub fn reader(&self) -> Reader<'_> {

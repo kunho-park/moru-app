@@ -346,6 +346,10 @@ pub(super) trait Located: Node {
     /// Put a string of its own after this element of `list`.
     fn add_after(self, edits: &mut Edits, list: Self, text: &str, escapes: bool);
 
+    /// Have a dialog show `text` for this option, which a command goes on
+    /// getting. `alone`: it is all there is of the option.
+    fn show_as(self, edits: &mut Edits, text: &str, alone: bool);
+
     /// Read the string's text; `false` when it isn't one that can be mapped.
     fn open<V: HasEdits>(
         self,
@@ -388,6 +392,10 @@ impl Located for Tag<'_> {
             }
             None => edits.refused = true,
         }
+    }
+
+    fn show_as(self, edits: &mut Edits, _: &str, _: bool) {
+        edits.refused = true;
     }
 
     fn open<V: HasEdits>(
@@ -451,6 +459,17 @@ impl Located for At<'_> {
         self.value.write_beside(&mut element, text);
         let end = self.value.range().end;
         edits.put(end..end, element, self.map);
+    }
+
+    fn show_as(self, edits: &mut Edits, text: &str, alone: bool) {
+        let range = self.value.range();
+        let mut shown = String::from(r#","display":"#);
+        self.value.write_beside(&mut shown, text);
+        if alone {
+            edits.put(range.start..range.start, r#"{"id":"#.to_owned(), self.map);
+            shown.push('}');
+        }
+        edits.put(range.end..range.end, shown, self.map);
     }
 
     fn open<V: HasEdits>(

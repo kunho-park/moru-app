@@ -10,8 +10,8 @@ use regex::Regex;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::text::{
-    Answer, Board, Class, Refusal, Unit, check, fit_sign, hangul, same_lines, speaker, spill_sign,
-    unspaced, worded,
+    Answer, Board, Class, Refusal, Unit, check, fit_sign, hangul, picture, same_lines, speaker,
+    spill_sign, unspaced, worded,
 };
 use super::typed;
 
@@ -1048,6 +1048,9 @@ pub(super) fn refuse(
     let mut ids = ID.find_iter(source).map(|id| id.as_str());
     if source.contains(':') && ids.any(|id| is_file(id) && !text.contains(id)) {
         return Some(Refusal::Id);
+    }
+    if let Some(letter) = picture(source, text) {
+        return Some(Refusal::Picture(letter));
     }
     if !styled {
         return match class {

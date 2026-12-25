@@ -1,7 +1,7 @@
 //! A dialog: a window a map opens, with text, things to fill in and buttons.
 //! https://minecraft.wiki/w/Dialog
 
-use super::draw::{Drawing, Scene, WHITE};
+use super::draw::{Drawing, Filled, Scene, WHITE, filled};
 use super::layout::{Letters, Paint};
 use super::runs::{Value, ValueKind};
 use super::sketch::item_id;
@@ -44,6 +44,15 @@ struct Asked {
     width: u32,
     label: Option<usize>,
     options: Vec<usize>,
+    slider: Option<Slider>,
+}
+
+/// What a slider says: its label and its number, put together.
+#[derive(Clone, Debug)]
+struct Slider {
+    /// The key of the words around them, or these words, and where they start.
+    format: Option<(String, usize)>,
+    value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -116,11 +125,16 @@ impl Dialogue {
                 shown.extend(display.or(id).map(N::start));
                 Ok(())
             })?;
+            let of = of.trim_start_matches("minecraft:");
             dialog.inputs.push(Asked {
-                of: of.trim_start_matches("minecraft:").to_owned(),
+                of: of.to_owned(),
                 width: size(width, INPUT),
                 label: label.filter(|_| !hidden).map(N::start),
                 options: shown,
+                slider: match of {
+                    "number_range" => Some(slider(input)?),
+                    _ => None,
+                },
             });
             Ok(())
         })?;
@@ -189,6 +203,18 @@ fn size<N: Node>(node: Option<N>, usual: u32) -> u32 {
     size.map_or(usual, |size| size.clamp(1, 1024) as u32)
 }
 
+fn slider<N: Node>(input: N) -> Parse<Slider> {
+    let [format, initial, start, end] =
+        input.fields(["label_format", "initial", "start", "end"])?;
+    let number = |field: &Option<N>| -> Option<f32> { field.as_ref()?.literal().parse().ok() };
+    let middle = || Some((number(&start)? + number(&end)?) / 2.0);
+    let value = number(&initial).or_else(middle);
+    Ok(Slider {
+        format: id_of(&format)?.zip(format.map(N::start)),
+        value: value.map_or(String::new(), |value| value.to_string()),
+    })
+}
+
 fn click<N: Node>(action: N) -> Parse<Click> {
     let [label, width, tooltip] = action.fields(["label", "width", "tooltip"])?;
     Ok(Click {
@@ -236,11 +262,19 @@ impl<'d> Drawing<'d> {
                 let letters = self.written(scene, Some(at));
                 self.line(&letters)
             };
+            let options = asked.options.iter().map(|at| line(*at)).collect();
+            let label = match &asked.slider {
+                Some(slider) => {
+                    let letters = self.slider(scene, asked.label, slider);
+                    Some(self.line(&letters))
+                }
+                None => asked.label.map(line),
+            };
             inputs.push(Input {
                 of: asked.of.clone(),
                 width: asked.width,
-                label: asked.label.map(&mut line),
-                options: asked.options.iter().map(|at| line(*at)).collect(),
+                label,
+                options,
             });
         }
         let buttons = dialog.buttons.iter();
@@ -252,6 +286,32 @@ impl<'d> Drawing<'d> {
             columns: dialog.columns,
             exit: dialog.exit.as_ref().map(|click| self.button(scene, click)),
         }
+    }
+
+    fn slider(&self, scene: Scene<'_>, label: Option<usize>, slider: &Slider) -> Letters<'d> {
+        let white = Paint::plain(WHITE);
+        let mut letters = Letters::new(self.fonts);
+        let format = slider.format.as_ref();
+        let key = format.map_or("options.generic_value", |(key, _)| key);
+        let own = format.and_then(|(_, at)| scene.starting(*at));
+        let (pattern, row) = match own {
+            Some((words, own)) => {
+                let rows = self.origins(words, own, scene.answers);
+                (key, rows.into_values().next())
+            }
+            None => {
+                let said = self.said(key, scene.answers.is_some());
+                said.unwrap_or((format.map_or("%s: %s", |_| key), None))
+            }
+        };
+        for part in filled(pattern, 2) {
+            match part {
+                Filled::Text(text) => letters.words(text, &white, row, false),
+                Filled::Argument(0) => self.put(&mut letters, scene, label, &white),
+                Filled::Argument(_) => letters.piece(&slider.value, &white, None, None),
+            }
+        }
+        letters
     }
 
     fn button(&mut self, scene: Scene<'_>, click: &Click) -> Button {

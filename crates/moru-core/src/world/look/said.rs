@@ -33,7 +33,11 @@ pub(super) struct Languages {
 impl Languages {
     /// `files` by their path, with what is in them. One the game can't read
     /// says nothing.
-    pub fn of(files: &[(String, Vec<u8>)], source: &str, target: &str) -> Self {
+    pub fn of<'f>(
+        files: impl Iterator<Item = &'f (String, Vec<u8>)>,
+        source: &str,
+        target: &str,
+    ) -> Self {
         let read = |(path, bytes): &(String, Vec<u8>)| {
             Some(File {
                 path: path.clone(),
@@ -56,7 +60,7 @@ impl Languages {
         Languages {
             source,
             target,
-            files: files.iter().filter_map(read).collect(),
+            files: files.filter_map(read).collect(),
             games: spoken.into_iter().filter_map(games).collect(),
         }
     }

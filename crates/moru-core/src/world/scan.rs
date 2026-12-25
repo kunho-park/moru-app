@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek};
 use std::sync::LazyLock;
 
 use regex::{Regex, bytes};
@@ -20,7 +20,7 @@ use super::pictures::Framings;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Slot, Unread};
-use super::resources::Resources;
+use super::resources::{Resources, is_other_line};
 use super::save::{Held, Reader, Save, SaveFile};
 use super::scenes;
 use super::scores::Sidebar;
@@ -35,12 +35,14 @@ use crate::parsers::Entries;
 use crate::progress::{ControlledScanError, CopyStep, Observer, ScanError, ScanPhase, Tally};
 use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
+use crate::structured::datapack::component;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::structure;
 use crate::structured::datapack::value;
 
 /// The world's own resource pack, before and since Java 26.1.
 pub(super) const RESOURCES: [&str; 2] = ["resources.zip", "resourcepacks/resources.zip"];
+const MOVED_RESOURCES: i32 = 4786;
 
 /// How a file is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +64,12 @@ pub(super) enum Kind {
     Loot,
     Predicate,
     Dialog,
-    /// Data whose one text is this field.
+    /// Data whose text is this field.
     Described(&'static str),
+    /// How chat shows what somebody says.
+    ChatType,
+    /// Dimensions, biomes, and what is done to structures.
+    Generation,
     /// JSON with items in it: recipes, trades, spawners.
     Items,
     /// Of the world's resource pack: what it says of itself, and the texts
@@ -72,6 +78,7 @@ pub(super) enum Kind {
     Ending,
     Splashes,
     Credits,
+    Sounds,
 }
 
 /// A file to read: what it is, and the name its rows are listed under.
@@ -184,6 +191,8 @@ pub(super) fn dimension(path: &str) -> Option<(String, (i64, i64))> {
 /// Java 1.21, whose data packs have `function` where there was `functions`,
 /// and so for every folder. The game doesn't look into the old ones.
 const NEW_FOLDERS: i32 = 3953;
+/// Java 1.21.6, which doesn't load a file that isn't JSON to the letter.
+const STRICT_JSON: i32 = 4435;
 
 /// What a data pack's file is, by its registry.
 fn registry(directory: &str, extension: &str) -> Option<Kind> {
@@ -194,12 +203,21 @@ fn registry(directory: &str, extension: &str) -> Option<Kind> {
         ("tags", _) => Kind::FunctionTag,
         ("advancement" | "advancements", _) => Kind::Advancement,
         ("loot_table" | "loot_tables" | "item_modifier" | "item_modifiers", _) => Kind::Loot,
-        ("predicate" | "predicates", _) => Kind::Predicate,
+        (
+            "predicate"
+            | "predicates"
+            | "context_int_provider"
+            | "context_float_provider"
+            | "slot_source",
+            _,
+        ) => Kind::Predicate,
         ("dialog", _) => Kind::Dialog,
         ("enchantment" | "jukebox_song" | "instrument" | "trim_material" | "trim_pattern", _) => {
             Kind::Described("description")
         }
         ("painting_variant", _) => Kind::Described("title"),
+        ("chat_type", _) => Kind::ChatType,
+        ("dimension_type" | "timeline" | "worldgen", _) => Kind::Generation,
         ("recipe" | "recipes" | "villager_trade" | "trial_spawner", _) => Kind::Items,
         _ => return None,
     })
@@ -274,7 +292,7 @@ fn kind_of(path: &str, version: i32) -> Option<(Kind, String)> {
         ("data", "dat") if stem.starts_with("map_") => return plain(Kind::Map),
         ("data/minecraft/maps", "dat") if stem != "last_id" => return plain(Kind::Map),
         ("playerdata" | "players/data" | "players", "dat") => return plain(Kind::Player),
-        ("structures", "nbt") => return plain(Kind::Structure),
+        (_, "nbt") if path.starts_with("structures/") => return plain(Kind::Structure),
         _ => {}
     }
     if name == "command_storage.dat" && folder.starts_with("data/") {
@@ -343,6 +361,7 @@ pub(super) struct Piece<'d> {
     pub version: i32,
     /// The document, and the chunk of it.
     pub id: SiteId,
+    pub resources: &'d Resources,
     pub looks: Keeps,
 }
 
@@ -383,7 +402,7 @@ impl Piece<'_> {
 
     fn walk(&self, bytes: &[u8], answers: Option<&Answers>) -> Result<(Found, Edits), String> {
         let new = |version, lane, role| {
-            let mut visitor = Visitor::new(answers, version, lane, role);
+            let mut visitor = Visitor::new((answers, self.resources), version, lane, role);
             visitor.of_document(self.id);
             visitor.found.sketches = self.looks.sketches();
             visitor
@@ -426,7 +445,9 @@ impl Piece<'_> {
                 }
                 Ok(visitor.finish())
             }
-            Kind::PackMeta | Kind::Credits => {
+            // There are thousands of these, and hardly one with a text.
+            Kind::Generation if !has_text(bytes) => Ok(<(Found, Edits)>::default()),
+            Kind::PackMeta | Kind::Credits | Kind::Sounds => {
                 self.json(bytes, new(self.version, Lane::Resources, Role::Shown))
             }
             Kind::FunctionTag
@@ -435,6 +456,8 @@ impl Piece<'_> {
             | Kind::Predicate
             | Kind::Dialog
             | Kind::Described(_)
+            | Kind::ChatType
+            | Kind::Generation
             | Kind::Items => self.json(bytes, new(self.version, Lane::Functions, Role::Shown)),
             _ => self.nbt(bytes, answers),
         }
@@ -449,8 +472,12 @@ impl Piece<'_> {
             map: SourceMap::Direct(0),
         };
         visitor.at_key(&resource_key(self.path));
-        let Ok(root) = value::parse_json(document.text, document.at) else {
-            // The game may still read it, being more lenient about JSON.
+        let root = value::parse_json(document.text, document.at).ok();
+        let lenient = || {
+            let old = self.version < STRICT_JSON;
+            old.then(|| value::parse_lenient(document.text, document.at).ok())?
+        };
+        let Some(root) = root.or_else(lenient) else {
             visitor.unread(source);
             return Ok(visitor.finish());
         };
@@ -486,6 +513,11 @@ impl Piece<'_> {
                         visitor.following(|visitor| visitor.predicate(icon))?;
                     }
                 }
+                if let Some(rewards) = rewards
+                    && let [Some(loot)] = rewards.fields(["loot"])?
+                {
+                    visitor.loot(loot)?;
+                }
                 match criteria {
                     Some(criteria) => visitor.comparing(|visitor| visitor.predicate(criteria)),
                     None => Ok(()),
@@ -502,9 +534,32 @@ impl Piece<'_> {
             Kind::Loot => visitor.loot(root),
             Kind::Predicate => visitor.comparing(|visitor| visitor.predicate(root)),
             Kind::Dialog => visitor.dialog(root, Lane::Dialogs),
-            Kind::Described(field) => root.fields([field]).and_then(|[text]| {
+            Kind::ChatType => root.members(&mut |of, style| {
+                let [text] = style.fields(["translation_key"])?;
+                text.map_or(Ok(()), |text| {
+                    visitor.looked_up(text, Lane::Descriptions, of)
+                })
+            }),
+            Kind::Sounds => root.members(&mut |sound, about| {
+                let [subtitle] = about.fields(["subtitle"])?;
+                subtitle.map_or(Ok(()), |text| {
+                    visitor.within(&slug(sound), |visitor| {
+                        visitor.looked_up(text, Lane::Resources, "subtitle")
+                    })
+                })
+            }),
+            Kind::Generation => visitor.generation(root),
+            Kind::Described(field) => root.fields([field, "author", "effects"]).and_then(|read| {
+                let [text, author, effects] = read;
                 text.map_or(Ok(()), |text| {
                     visitor.described(text, Lane::Descriptions, field)
+                })?;
+                author.map_or(Ok(()), |author| {
+                    visitor.described(author, Lane::Descriptions, "author")
+                })?;
+                // What an enchantment asks of those it works on.
+                effects.map_or(Ok(()), |effects| {
+                    visitor.comparing(|visitor| visitor.predicate(effects))
                 })
             }),
             _ => visitor.tree(root, Around::Other, None),
@@ -529,7 +584,7 @@ impl Piece<'_> {
             Kind::Storage => (Lane::Storage, Role::Shown),
             _ => (Lane::Commands, Role::Shown),
         };
-        let mut visitor = Visitor::new(answers, version, lane, role);
+        let mut visitor = Visitor::new((answers, self.resources), version, lane, role);
         visitor.of_document(self.id);
         visitor.found.sketches = self.looks.sketches();
         visitor.commands_of(self.version);
@@ -556,6 +611,13 @@ impl Piece<'_> {
         .map_err(str::to_owned)?;
         Ok(visitor.finish())
     }
+}
+
+/// Whether a file on how a world is made has something to read in it.
+fn has_text(bytes: &[u8]) -> bool {
+    let source = String::from_utf8_lossy(bytes);
+    let mut named = ["error_message", "append_static", "output_nbt"].iter();
+    named.any(|name| source.contains(name))
 }
 
 type Unpacked<'b> = (Option<&'b [u8]>, Cow<'b, [u8]>);
@@ -661,6 +723,8 @@ impl Read {
                     | Kind::Predicate
                     | Kind::Dialog
                     | Kind::Described(_)
+                    | Kind::ChatType
+                    | Kind::Generation
                     | Kind::Items
             );
             self.found.push(FoundIn {
@@ -686,7 +750,7 @@ impl Read {
 /// A member name of an opened zip, by index.
 pub(super) type Packed = zip::ZipArchive<Cursor<Held>>;
 
-pub(super) fn open_pack(bytes: Vec<u8>) -> std::io::Result<Packed> {
+pub(super) fn open_pack(bytes: Vec<u8>) -> io::Result<Packed> {
     Ok(zip::ZipArchive::new(Cursor::new(Held::from(bytes)))?)
 }
 
@@ -792,7 +856,7 @@ pub(super) fn scan<O: Observer>(
         .map_init(
             || save.reader(),
             |reader, listed| {
-                let read = listed.read(save, reader, observer)?;
+                let read = listed.read((save, &resources), reader, observer)?;
                 observer.advance();
                 tally.add(size(listed));
                 Ok::<_, ControlledScanError>(read)
@@ -803,7 +867,6 @@ pub(super) fn scan<O: Observer>(
     for (read, listed) in reads.into_iter().zip(&documents) {
         if listed.off { &mut off } else { &mut all }.add(read);
     }
-    all.unreadable.files.append(&mut resources.unreadable);
     if let Some(file) = self::resources(save) {
         let path = &save.files[file].path;
         for member in &resources.texts {
@@ -813,13 +876,14 @@ pub(super) fn scan<O: Observer>(
                 kind: member.kind,
                 area: "resources".to_owned(),
             };
-            let version = save.version;
-            if !one(&mut all, &document, path, version, &member.bytes, observer) {
+            let around = (save, &resources);
+            if !one(&mut all, &document, path, around, &member.bytes, observer) {
                 let full = crate::archive::member_path(path, &member.name);
                 all.unreadable.files.push(full);
             }
         }
     }
+    all.unreadable.files.append(&mut resources.unreadable);
     observer.check()?;
     save.verify().map_err(ScanError)?;
     typed::settle(&mut all.found);
@@ -847,6 +911,9 @@ pub(super) fn scan<O: Observer>(
         documents: all.documents,
     })
 }
+
+/// A save and the resource pack in it.
+pub(super) type World<'s> = (&'s Save, &'s Resources);
 
 /// Looks only at what mentions a map item.
 struct MapItems;
@@ -877,7 +944,8 @@ pub(super) struct Met {
 
 pub(super) fn map_items(save: &Save) -> Result<Met, String> {
     let mut met = Met::default();
-    for read in again(save, &MapItems)? {
+    // What a text says is nothing to this.
+    for read in again((save, &Resources::default()), &MapItems)? {
         met.maps.extend(read.maps);
         met.framings.extend(read.framings);
     }
@@ -885,7 +953,7 @@ pub(super) fn map_items(save: &Save) -> Result<Met, String> {
 }
 
 /// Read once more what the map is made of, for what `observer` wants to know.
-fn again<O: Observer>(save: &Save, observer: &O) -> Result<Vec<Read>, String> {
+fn again<O: Observer>((save, resources): World<'_>, observer: &O) -> Result<Vec<Read>, String> {
     let mut documents = documents(save);
     documents.retain(|listed| match listed.kind {
         // Players may have made what they have on them.
@@ -896,7 +964,7 @@ fn again<O: Observer>(save: &Save, observer: &O) -> Result<Vec<Read>, String> {
         .par_iter()
         .map_init(
             || save.reader(),
-            |reader, listed| listed.read(save, reader, observer),
+            |reader, listed| listed.read((save, resources), reader, observer),
         )
         .collect::<Result<_, _>>()
         .map_err(|error: ControlledScanError| error.to_string())
@@ -918,9 +986,9 @@ impl Observer for Translations {
 
 /// Where the map asks for the lines of language files, and the documents that
 /// is in.
-pub(super) fn translations(save: &Save) -> Result<(Vec<Ask>, Vec<Document>), String> {
+pub(super) fn translations(world: World<'_>) -> Result<(Vec<Ask>, Vec<Document>), String> {
     let mut all = Read::default();
-    for read in again(save, &Translations)? {
+    for read in again(world, &Translations)? {
         all.asks.extend(read.asks);
         all.asking.extend(read.asking);
     }
@@ -930,7 +998,7 @@ pub(super) fn translations(save: &Save) -> Result<(Vec<Ask>, Vec<Document>), Str
 impl Listed {
     fn read<O: Observer>(
         &self,
-        save: &Save,
+        world: World<'_>,
         reader: &mut Reader<'_>,
         observer: &O,
     ) -> Result<Read, ControlledScanError> {
@@ -943,15 +1011,15 @@ impl Listed {
                     kind: *kind,
                     area: area.clone(),
                 };
-                file(save, reader, document, observer)
+                file(world, reader, document, observer)
             }
-            None => pack(save, reader, self.file, observer),
+            None => pack(world, reader, self.file, observer),
         }
     }
 }
 
 fn file<O: Observer>(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     document: Document,
     observer: &O,
@@ -965,11 +1033,17 @@ fn file<O: Observer>(
         }
     };
     if let Kind::Region { at } = document.kind {
-        return region_file(save, reader, document, at, &bytes, observer);
+        return region_file((save, resources), reader, document, at, &bytes, observer);
     }
     read.documents = 1;
-    let version = save.version;
-    if !one(&mut read, &document, path, version, &bytes, observer) {
+    if !one(
+        &mut read,
+        &document,
+        path,
+        (save, resources),
+        &bytes,
+        observer,
+    ) {
         read.unreadable.files.push(path.clone());
     }
     Ok(read)
@@ -980,7 +1054,7 @@ fn one<O: Observer>(
     read: &mut Read,
     document: &Document,
     path: &str,
-    version: i32,
+    (save, resources): World<'_>,
     bytes: &[u8],
     observer: &O,
 ) -> bool {
@@ -988,8 +1062,9 @@ fn one<O: Observer>(
     let piece = Piece {
         kind: document.kind,
         path: own.unwrap_or(path),
-        version,
+        version: save.version,
         id: document.id(),
+        resources,
         looks: Keeps::of::<O>(),
     };
     if document.kind == Kind::Function {
@@ -1014,7 +1089,7 @@ fn one<O: Observer>(
 }
 
 fn region_file<O: Observer>(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     document: Document,
     at: (i64, i64),
@@ -1033,6 +1108,7 @@ fn region_file<O: Observer>(
                 chunk,
                 ..document.id()
             },
+            resources,
             looks: Keeps::of::<O>(),
         };
         Ok::<_, ControlledScanError>(nbt.and_then(|nbt| {
@@ -1125,7 +1201,7 @@ pub(super) fn beside(path: &str, name: &str) -> String {
 
 /// A zipped data pack.
 fn pack<O: Observer>(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     index: usize,
     observer: &O,
@@ -1166,9 +1242,9 @@ fn pack<O: Observer>(
                     ..Read::default()
                 };
                 let full = crate::archive::member_path(path, name);
-                let version = save.version;
+                let world = (save, resources);
                 let read_one =
-                    |bytes: Vec<u8>| one(&mut read, document, path, version, &bytes, observer);
+                    |bytes: Vec<u8>| one(&mut read, document, path, world, &bytes, observer);
                 if !read_member(archive, *member).is_ok_and(read_one) {
                     read.unreadable.files.push(full);
                 }
@@ -1185,16 +1261,31 @@ fn pack<O: Observer>(
 /// No text file of a pack comes near this.
 const MAX_MEMBER: u64 = 256 * 1024 * 1024;
 
-pub(super) fn read_member(archive: &mut Packed, index: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
+pub(super) fn read_member<R: io::Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+) -> io::Result<Vec<u8>> {
+    use io::Read as _;
     let member = archive.by_index(index)?;
     if member.size() > MAX_MEMBER {
-        return Err(std::io::Error::other("the file is too large"));
+        return Err(io::Error::other("the file is too large"));
     }
     // The size is what the zip says, not what is there.
     let mut bytes = Vec::with_capacity(member.size().min(1 << 24) as usize);
     member.take(MAX_MEMBER + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Whether the file at `path` is in the world's own resource pack.
+#[cfg(feature = "native")]
+pub(crate) fn is_of_own_pack(path: &str) -> bool {
+    let pack = crate::archive::split_member(path).map(|(pack, _)| pack);
+    pack.is_some_and(|pack| RESOURCES.contains(&pack))
+}
+
+/// Where the world's own resource pack goes in a version.
+pub(super) fn resources_path(version: i32) -> &'static str {
+    RESOURCES[usize::from(version >= MOVED_RESOURCES)]
 }
 
 /// The world's own resource pack, when it has one.
@@ -1205,26 +1296,81 @@ pub(super) fn resources(save: &Save) -> Option<usize> {
 }
 
 /// Names the pack gives a look of their own, with OptiFine's or CIT
-/// Resewn's rules: a translated item would lose its texture.
-pub(super) fn textured_names(archive: &mut Packed) -> Vec<Regex> {
+/// Resewn's rules or since Java 1.21.5 with the game's: a translated item
+/// would lose its texture.
+pub(super) fn textured_names<R: io::Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<Regex> {
+    let rules = |name: &str| {
+        (name.ends_with(".properties") && name.contains("/cit/"))
+            || (name.ends_with(".json") && name.contains("/items/"))
+    };
     let members: Vec<usize> = (0..archive.len())
         .filter(|&index| {
-            archive
-                .name_for_index(index)
-                .and_then(Result::ok)
-                .is_some_and(|name| name.ends_with(".properties") && name.contains("/cit/"))
+            let name = archive.name_for_index(index).and_then(Result::ok);
+            name.is_some_and(|name| rules(&name))
         })
         .collect();
-    members
+    let mut names = Vec::new();
+    for bytes in members
         .into_iter()
         .filter_map(|index| read_member(archive, index).ok())
-        .flat_map(|bytes| {
-            String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter_map(name_rule)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    {
+        let source = String::from_utf8_lossy(&bytes);
+        if !source.trim_start().starts_with('{') {
+            names.extend(source.lines().filter_map(name_rule));
+        } else if NAMES.iter().any(|name| source.contains(name))
+            && let Ok(model) = value::parse_json(&source, 0)
+        {
+            let mut models = Vec::new();
+            // What a broken one says before its end still holds.
+            let _ = named_models(model, &mut models);
+            let exact = models.iter().map(|name| regex::escape(name));
+            names.extend(exact.filter_map(|name| Regex::new(&format!(r"\A{name}\z")).ok()));
+        }
+    }
+    names
+}
+
+/// The components an item is called by.
+const NAMES: [&str; 2] = ["custom_name", "item_name"];
+
+/// The names an item's model goes by: `{"property": "component", "component":
+/// "custom_name", "cases": [{"when": "Golden Key", "model": …}]}`, which may
+/// be inside another choice.
+fn named_models(node: value::Value<'_>, names: &mut Vec<String>) -> value::Parse<()> {
+    node.items(|item| named_models(item, names))?;
+    let [component, cases] = node.fields(["component", "cases"])?;
+    let component = component.map(value::Value::text).transpose()?.flatten();
+    let by_name = component.is_some_and(|id| NAMES.iter().any(|name| id.ends_with(name)));
+    node.members(|key, value| match key.as_ref() {
+        "cases" if by_name => Ok(()),
+        _ => named_models(value, names),
+    })?;
+    let Some(cases) = cases.filter(|_| by_name) else {
+        return Ok(());
+    };
+    cases.items(|case| {
+        let [when, model] = case.fields(["when", "model"])?;
+        if let Some(when) = when {
+            // A list is any of them, or one name in pieces.
+            let mut whole = String::new();
+            let mut add = |text: value::Value<'_>| {
+                let mut name = String::new();
+                component::visit(text, &mut |part| {
+                    name.push_str(&part.text()?.unwrap_or_default());
+                    Ok(())
+                })?;
+                whole.push_str(&name);
+                names.push(name);
+                Ok(())
+            };
+            match when.kind {
+                value::Kind::List => when.items(add)?,
+                _ => add(when)?,
+            }
+            names.push(whole);
+        }
+        model.map_or(Ok(()), |model| named_models(model, names))
+    })
 }
 
 /// `nbt.display.Name=ipattern:*Golden Key*`.
@@ -1276,7 +1422,10 @@ fn name_rule(line: &str) -> Option<Regex> {
 }
 
 /// Language files of the resource pack, as a scan lists them.
-pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
+pub(super) fn languages<R: io::Read + Seek>(
+    path: &str,
+    archive: &zip::ZipArchive<R>,
+) -> Vec<(usize, String)> {
     (0..archive.len())
         .filter_map(|index| {
             let name = archive.name_for_index(index)?.ok()?;
@@ -1291,26 +1440,31 @@ pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
 
 /// Take the game's own lines out of a language file of `locale`: a pack made
 /// to change a few names often carries every line there is, and players read
-/// the others in their language as it is. `games` has those of a language.
+/// the others in their language as it is. `games` has those of a language, as
+/// one version of the game says them.
 pub(crate) fn drop_games_lines(
     path: &str,
     locale: &str,
     lines: &mut Entries,
     games: &dyn Fn(&str) -> Option<Entries>,
 ) {
-    let games = path
-        .rsplit_once("/minecraft/lang/")
+    let games = ["/minecraft/lang/", "/realms/lang/"]
+        .iter()
+        .find_map(|folder| path.rsplit_once(folder))
         .and_then(|(_, name)| name.split_once('.'))
         .filter(|(name, _)| name.eq_ignore_ascii_case(locale))
         .and_then(|_| games(locale));
     let Some(games) = games else { return };
     let texts: HashSet<&str> = games.values().map(String::as_str).collect();
     let known = lines.values().filter(|text| texts.contains(text.as_str()));
-    // Other versions of the game call many lines otherwise.
+    // Other versions of the game call many lines otherwise, and say some.
     let copied = known.count() * 2 > lines.len().max(COPY_LINES);
-    lines.retain(|key, text| match games.get(key) {
-        Some(own) => own != text,
-        None => !(copied && texts.contains(text.as_str())),
+    lines.retain(|key, text| {
+        let same = match games.get(key) {
+            Some(own) => own == text,
+            None => copied && texts.contains(text.as_str()),
+        };
+        !same && !is_other_line(key, text)
     });
 }
 

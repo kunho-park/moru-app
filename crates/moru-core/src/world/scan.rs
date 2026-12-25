@@ -19,7 +19,7 @@ use super::pictures::Framings;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Slot, Unread};
-use super::resources::Resources;
+use super::resources::{Resources, is_other_line};
 use super::save::{Held, Reader, Save, SaveFile};
 use super::scenes;
 use super::scores::Sidebar;
@@ -1330,7 +1330,8 @@ pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
 
 /// Take the game's own lines out of a language file of `locale`: a pack made
 /// to change a few names often carries every line there is, and players read
-/// the others in their language as it is. `games` has those of a language.
+/// the others in their language as it is. `games` has those of a language, as
+/// one version of the game says them.
 pub(crate) fn drop_games_lines(
     path: &str,
     locale: &str,
@@ -1345,11 +1346,14 @@ pub(crate) fn drop_games_lines(
     let Some(games) = games else { return };
     let texts: HashSet<&str> = games.values().map(String::as_str).collect();
     let known = lines.values().filter(|text| texts.contains(text.as_str()));
-    // Other versions of the game call many lines otherwise.
+    // Other versions of the game call many lines otherwise, and say some.
     let copied = known.count() * 2 > lines.len().max(COPY_LINES);
-    lines.retain(|key, text| match games.get(key) {
-        Some(own) => own != text,
-        None => !(copied && texts.contains(text.as_str())),
+    lines.retain(|key, text| {
+        let same = match games.get(key) {
+            Some(own) => own == text,
+            None => copied && texts.contains(text.as_str()),
+        };
+        !same && !is_other_line(key, text)
     });
 }
 

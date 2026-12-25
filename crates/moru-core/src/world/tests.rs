@@ -2355,6 +2355,11 @@ fn a_pack_with_the_games_own_lines_is_only_work_where_it_changes_them() {
         serde_json::from_slice::<serde_json::Value>(&korean).unwrap(),
         serde_json::json!({"item.minecraft.carrot_on_a_stick": "갈고리"})
     );
+    // A line of another version of the game is the game's all the same.
+    let old = r#""tile.woolCarpet.name":"Carpet","gui.toMenu":"Back to server list""#;
+    let pack_of = |lines: &str| std::fs::write(world.root.join("resources.zip"), pack(lines));
+    pack_of(&format!("{lines},{old}")).unwrap();
+    assert_eq!(rows(&scan(&world.root)), read);
     // Every line of a version that called them otherwise.
     let games = crate::glossary::vanilla::lang_file("en_us").unwrap();
     let old = games.values().enumerate();

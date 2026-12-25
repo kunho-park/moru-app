@@ -132,18 +132,34 @@ fn kind(name: &str) -> Option<Kind> {
 
 /// Digests of the lines of the game's own ending and splashes, and of the
 /// headings of its credits, from Java 1.12.2 to 26.4.
-static GAMES: LazyLock<HashSet<u32>> = LazyLock::new(|| {
-    let digests = include_str!("../../assets/vanilla/texts.txt").split_whitespace();
+static GAMES: LazyLock<HashSet<u32>> =
+    LazyLock::new(|| digests(include_str!("../../assets/vanilla/texts.txt")));
+
+/// Digests of `key=text` for the lines of its English language files, from
+/// Java 1.8.9 to 26.4, that are not in the one moru has.
+static OTHER_LINES: LazyLock<HashSet<u32>> =
+    LazyLock::new(|| digests(include_str!("../../assets/vanilla/lines.txt")));
+
+fn digests(list: &str) -> HashSet<u32> {
+    let digests = list.split_whitespace();
     let digests = digests.filter_map(|digest| u32::from_str_radix(digest, 16).ok());
     digests.collect()
-});
+}
+
+fn digest(text: &str) -> u32 {
+    let digest = Sha256::digest(text.as_bytes());
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
 
 /// Whether a line is the game's own: a pack made to change one splash often
 /// has all the others too.
 pub(super) fn is_games(line: &str) -> bool {
-    let digest = Sha256::digest(line.trim().as_bytes());
-    let digest = [digest[0], digest[1], digest[2], digest[3]];
-    GAMES.contains(&u32::from_be_bytes(digest))
+    GAMES.contains(&digest(line.trim()))
+}
+
+/// Whether some version of the game says `text` by this key in English.
+pub(super) fn is_other_line(key: &str, text: &str) -> bool {
+    OTHER_LINES.contains(&digest(&format!("{key}={text}")))
 }
 
 // --- fonts -------------------------------------------------------------------------

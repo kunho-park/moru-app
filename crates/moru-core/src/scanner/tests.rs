@@ -1600,3 +1600,148 @@ fn guide_pages_already_in_the_target_language_are_not_work() {
     assert!(result.paired_files.is_empty());
     assert!(result.target_only_files.is_empty());
 }
+
+/// `lines` in letters of five by seven dots, each two pixels wide, on grey.
+fn sign(lines: &[&str]) -> Vec<u8> {
+    const LETTERS: [(char, [u8; 7]); 8] = [
+        ('E', [31, 16, 16, 30, 16, 16, 31]),
+        ('I', [14, 4, 4, 4, 4, 4, 14]),
+        ('N', [17, 25, 21, 21, 19, 17, 17]),
+        ('O', [14, 17, 17, 17, 17, 17, 14]),
+        ('P', [30, 17, 17, 30, 16, 16, 16]),
+        ('S', [15, 16, 16, 14, 1, 1, 30]),
+        ('T', [31, 4, 4, 4, 4, 4, 4]),
+        ('X', [17, 10, 4, 4, 4, 10, 17]),
+    ];
+    let (width, height) = (160u32, 24 * lines.len() as u32 + 16);
+    let mut pixels = vec![[90, 90, 90, 255]; (width * height) as usize];
+    for (line, words) in lines.iter().enumerate() {
+        for (at, letter) in words.chars().enumerate() {
+            let (_, rows) = LETTERS.iter().find(|(name, _)| *name == letter).unwrap();
+            for (y, row) in (0..14).map(|y| (y, rows[y / 2])) {
+                for x in (0..10).filter(|x| row >> (4 - x / 2) & 1 == 1) {
+                    let (x, y) = (12 + at * 13 + x, 12 + line * 24 + y);
+                    pixels[y * width as usize + x] = [250, 250, 250, 255];
+                }
+            }
+        }
+    }
+    let picture = textures::Rgba {
+        width,
+        height,
+        pixels,
+    };
+    picture.png()
+}
+
+/// Colour that runs from one side to the other.
+fn scenery(width: u32, height: u32) -> Vec<u8> {
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    let pixels = pixels.map(|(x, y)| [(x * 255 / width) as u8, (y * 255 / height) as u8, 60, 255]);
+    let picture = textures::Rgba {
+        width,
+        height,
+        pixels: pixels.collect(),
+    };
+    picture.png()
+}
+
+fn pack(path: &Path, members: &[(&str, &[u8])]) {
+    let members: Vec<NewMember<'_>> = members
+        .iter()
+        .map(|&(name, data)| NewMember {
+            name,
+            data,
+            deflate: false,
+        })
+        .collect();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, write_zip(&members).unwrap()).unwrap();
+}
+
+fn put(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn pictures(result: &ScanResult) -> Vec<&str> {
+    let pictures = result.textures.iter();
+    pictures.map(|picture| picture.path.as_str()).collect()
+}
+
+fn with_pictures() -> Scanner {
+    Scanner::new("en_us", "ko_kr", &[]).with_pictures(true)
+}
+
+#[test]
+fn pictures_a_player_reads_are_found_and_no_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    let (words, plain) = (sign(&["OPTIONS", "EXIT"]), scenery(320, 64));
+    let font = br#"{"providers": [{"type": "bitmap", "file": "a:gui/letters.png"}]}"#;
+    pack(
+        &modpack.join("mods/a.jar"),
+        &[
+            (
+                "META-INF/mods.toml",
+                b"[[mods]]\nmodId = \"a\"\ndisplayName = \"Anvil\"\n",
+            ),
+            ("assets/a/textures/gui/title.png", &words),
+            ("assets/a/textures/gui/plain.png", &plain),
+            ("assets/a/textures/gui/moving.png", &words),
+            ("assets/a/textures/gui/moving.png.mcmeta", b"{}"),
+            ("assets/a/textures/gui/letters.png", &words),
+            ("assets/a/font/default.json", font),
+            ("assets/a/textures/item/sword.png", &words),
+            ("assets/a/textures/gui/broken.png", b"PNG"),
+        ],
+    );
+    // The pack's own are few and drawn in every style: somebody looks at all
+    // that are no icons.
+    put(&modpack.join("config/fancymenu/assets/exit.png"), &plain);
+    put(
+        &modpack.join("config/fancymenu/assets/dot.png"),
+        &scenery(32, 32),
+    );
+    let options = ScanOptions {
+        cache_dir: Some(tmp.path().join("cache")),
+    };
+    // Kept from the first scan, the second finds the same.
+    for _ in 0..2 {
+        let (result, _) = with_pictures().scan_with(&modpack, &options).unwrap();
+        assert_eq!(
+            pictures(&result),
+            [
+                "mods/a.jar!/assets/a/textures/gui/title.png",
+                "config/fancymenu/assets/exit.png",
+            ]
+        );
+        let [title, exit] = &result.textures[..] else {
+            unreachable!()
+        };
+        assert_eq!((title.width, title.height), (160, 64));
+        assert!(title.coarse && !exit.coarse);
+        assert_eq!(result.mods[0].name.as_deref(), Some("Anvil"));
+    }
+    assert!(scan(&modpack, &[]).textures.is_empty());
+}
+
+#[test]
+fn of_one_picture_in_several_packs_the_one_the_game_shows_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    let title = "assets/a/textures/gui/title.png";
+    pack(&modpack.join("mods/a.jar"), &[(title, &sign(&["OPTIONS"]))]);
+    pack(
+        &modpack.join("resourcepacks/On.zip"),
+        &[(title, &sign(&["EXIT", "OPTIONS"]))],
+    );
+    pack(
+        &modpack.join("resourcepacks/Off.zip"),
+        &[(title, &sign(&["EXIT"]))],
+    );
+    options(&modpack.join("options.txt"), &["file/On.zip"]);
+    let result = with_pictures().scan(&modpack).unwrap();
+    let on = format!("resourcepacks/On.zip!/{title}");
+    assert_eq!(pictures(&result), [on.as_str()]);
+}

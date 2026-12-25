@@ -446,6 +446,7 @@ fn export_result(
         .ok_or("Non-Unicode export directory.")?
         .to_owned();
     Ok(ExportResult {
+        pictures: 0,
         directory,
         files,
         sizes,

@@ -391,6 +391,20 @@ fn mods_kinds_files_and_folders_leave_out_what_they_name() {
     // However the mod's name is spelled.
     assert_eq!(left(leaving_out(&["Twilight Forest"])), (1, 1));
     assert_eq!(left(leaving_out(&["create", "twilightforest"])), (3, 4));
+    let pictures = JobOptions {
+        scope: Some(Scope {
+            kinds: BTreeSet::from([TextKind::Pictures]),
+            ..Scope::default()
+        }),
+        ..JobOptions::default()
+    };
+    for path in [
+        "level.dat!/pictures",
+        "mods/a.jar!/assets/a/textures/gui/a.PNG",
+    ] {
+        assert!(pictures.leaves_out(path), "{path}");
+    }
+    assert!(!pictures.leaves_out("level.dat!/signs/overworld"));
     assert_eq!(
         left(Scope {
             kinds: BTreeSet::from([TextKind::Quests, TextKind::Books]),

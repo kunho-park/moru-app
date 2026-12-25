@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use moru_cli::desktop::ToolSpec;
-use moru_core::raster::Candidate;
 use moru_desktop::Job;
 use moru_desktop::ScopePreview;
 use moru_desktop::ToolReply;
@@ -25,12 +24,11 @@ use moru_desktop::{
 };
 use moru_desktop::{ClaudeAccount, CodexAccount, CodexStep};
 use moru_desktop::{Connections, PresetChoice, PresetResult, Role};
-use moru_desktop::{Draft, MapCopy, MapPicture, RowLook, SharedMap};
+use moru_desktop::{Draft, MapCopy, Picture, RowLook, SharedMap};
 use moru_desktop::{DropEvent, LauncherId, LauncherList};
 use moru_desktop::{
     FinishStep, JobAi, JobFacts, JobScope, JobsEvent, Order, Quote, ReviewPlaces, Sample, SeenPrice,
 };
-use moru_desktop::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
 use moru_desktop::{UpdateView, Updates};
 use moru_translate::Scope;
 use moru_translate::TermMessage;
@@ -189,15 +187,10 @@ commands! {
     list_launchers() -> LauncherList;
     choose_launcher_root(launcher: LauncherId, reset: bool) -> LauncherList;
     select_launcher_instance(id: String) -> String;
-    picture_list() -> Arc<Vec<Candidate>>;
-    picture_open(path:String) -> PictureOriginal;
-    picture_analyze(id:Uuid,model:String,source:String,target:String) -> Vec<PictureRegion>;
-    picture_preview(id:Uuid,regions:Vec<PictureRegion>,mode:PictureMode,model:String,target:String,overlay:Option<String>) -> PicturePreview;
-    picture_save(id:Uuid,token:Uuid) -> Option<String>;
     choose_map(zip:bool) -> Option<String>;
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
-    map_picture(id:String,picture:String) -> MapPicture;
+    picture(id:String,picture:String) -> Picture;
     map_look(id:String,file:String,key:String,texts:Vec<Draft>) -> RowLook;
     patch_settings(patch: serde_json::Map<String, serde_json::Value>) -> Settings;
     set_provider_key(provider: String, key: String) -> ();
@@ -639,15 +632,10 @@ fn main() -> std::process::ExitCode {
             toolbox_cancel,
             toolbox_save,
             open_tool_report_folder,
-            picture_list,
-            picture_open,
-            picture_analyze,
-            picture_preview,
-            picture_save,
             choose_map,
             open_dropped,
             export_map,
-            map_picture,
+            picture,
             map_look,
             model_catalog,
             selected_instance,

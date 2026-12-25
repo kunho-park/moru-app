@@ -20,7 +20,7 @@ use moru_web_client::{
 use serde::Serialize;
 
 use crate::deliver::{Names, PackName, PublishError, listed_cost, still_approved};
-use crate::pictures::{self, FontShelf, Gallery};
+use crate::pictures::{self, FontShelf, Gallery, Now};
 
 /// A translated copy of a job's map.
 #[derive(Debug, Serialize)]
@@ -449,8 +449,10 @@ impl Drawings {
         };
         let text = |key: &str| rows.fresh.get(key).map(String::as_str);
         for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
-            drawings.count += usize::from(!drawn.tiles.is_empty());
-            drawings.tiles.extend(drawn.tiles);
+            if let Now::OnMaps(_, tiles) = drawn.now {
+                drawings.count += usize::from(!tiles.is_empty());
+                drawings.tiles.extend(tiles);
+            }
             drawings.undrawn.extend(drawn.left);
         }
         Ok(drawings)

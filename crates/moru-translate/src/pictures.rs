@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use moru_core::entry::in_target_language;
 use moru_core::handlers::Handler;
@@ -54,6 +54,8 @@ pub struct Drawn {
     /// Where its rows go, and how their keys begin.
     pub file: String,
     pub key: String,
+    /// Other files that are the same picture.
+    pub also: Vec<String>,
     pub width: u32,
     pub height: u32,
     /// Its pixels, made when somebody looks: a map may have thousands.
@@ -71,6 +73,8 @@ pub struct Drawn {
 pub struct Read {
     pub file: String,
     pub key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -105,6 +109,7 @@ impl Read {
         Read {
             file: drawn.file.clone(),
             key: drawn.key.clone(),
+            also: drawn.also.clone(),
             width: drawn.width,
             height: drawn.height,
             coarse: drawn.coarse,
@@ -415,10 +420,13 @@ impl Reader<'_> {
     /// Which of `all` show nothing to read, as far as sheets of them can tell.
     async fn without_words<'d>(&self, all: &[&'d Drawn]) -> HashSet<&'d str> {
         let sheets = all.chunks(sheet::PICTURES).map(async |some| {
+            let drawn: Vec<_> = some.iter().map(|drawn| drawn.image.clone()).collect();
+            let picture = tokio::task::spawn_blocking(move || {
+                let images: Vec<Image> = drawn.iter().map(|image| image()).collect();
+                part(sheet::numbered(&images))
+            });
+            let picture = picture.await.ok()?;
             let messages = prompt::picking(some.len());
-            let images: Vec<Image> = some.iter().map(|drawn| (drawn.image)()).collect();
-            let picture = part(sheet::numbered(&images));
-            drop(images);
             let answer = self.caller.ask_about(&messages, &picture).await?.ok()?;
             let answer = prompt::parse_object(&answer).ok()?;
             let words: HashSet<u64> = answer
@@ -435,7 +443,13 @@ impl Reader<'_> {
                     .collect::<Vec<_>>(),
             )
         });
-        let plain = futures_util::future::join_all(sheets).await;
+        // A modpack may have a thousand: only the sheets asked about are in
+        // memory.
+        let at_once = self.caller.limiter.maximum();
+        let plain: Vec<_> = stream::iter(sheets)
+            .buffer_unordered(at_once)
+            .collect()
+            .await;
         // Pictures on a sheet nobody could read are looked at one by one.
         plain.into_iter().flatten().flatten().collect()
     }

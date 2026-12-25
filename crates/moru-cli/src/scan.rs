@@ -17,6 +17,7 @@ pub struct Args {
     pub cache_dir: Option<PathBuf>,
     pub timings: bool,
     pub hardcoded: bool,
+    pub pictures: bool,
 }
 
 /// The report, sorted so the same modpack always prints the same.
@@ -135,6 +136,17 @@ fn print_report(report: &Value) {
     if !map.is_null() {
         print_map(map);
     }
+    if let Some(pictures) = report["pictures"].as_array() {
+        println!("[pictures] ({})", pictures.len());
+        for picture in pictures {
+            println!(
+                "  {}x{} {}",
+                text(&picture["width"]),
+                text(&picture["height"]),
+                text(&picture["path"])
+            );
+        }
+    }
     if let Some(mods) = report["hardcoded"].as_array() {
         println!("[hardcoded] ({})", mods.len());
         for found in mods {
@@ -222,6 +234,7 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
     };
     let (result, timings) = Scanner::new(&args.source, &args.target, &[])
         .with_hardcoded_text(args.hardcoded)
+        .with_pictures(args.pictures)
         .scan_with(&args.modpack, &options)
         .map_err(|error| format!("scan failed: {error}"))?;
     let mut report = report(&result);
@@ -243,6 +256,19 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
                         "class": string.class_name,
                         "kind": string.kind,
                     })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+    }
+    if args.pictures {
+        report["pictures"] = result
+            .textures
+            .iter()
+            .map(|picture| {
+                json!({
+                    "path": picture.path,
+                    "width": picture.width,
+                    "height": picture.height,
                 })
             })
             .collect();

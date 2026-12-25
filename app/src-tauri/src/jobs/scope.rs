@@ -83,6 +83,11 @@ impl Scan {
         let parted =
             moru_translate::scope::part(&self.mods, &self.target, &mut options, files, unsupported);
         let left: HashSet<&str> = parted.left.iter().map(|file| file.path.as_str()).collect();
+        let mut pictures = mem::take(&mut self.pictures);
+        pictures.append(&mut self.left_pictures);
+        (self.left_pictures, self.pictures) = pictures
+            .into_iter()
+            .partition(|picture| options.leaves_out(&picture.file));
         let mut lines = Lines {
             all: parted.files.iter().map(|file| file.source.len()).sum(),
             ..Lines::default()

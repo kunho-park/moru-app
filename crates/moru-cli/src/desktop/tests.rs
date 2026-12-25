@@ -59,6 +59,7 @@ fn catalog_covers_every_procedure_the_apps_own_screens_do_not() {
         "llm chat",
         "map apply",
         "map fingerprint",
+        "map look",
         "map patch",
         "map pictures",
         "map scenes",

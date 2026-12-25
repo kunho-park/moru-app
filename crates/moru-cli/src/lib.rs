@@ -83,6 +83,10 @@ enum Command {
         /// reaches.
         #[arg(long)]
         hardcoded: bool,
+        /// Also list the pictures of menus, screens and guide books that may
+        /// have words in them.
+        #[arg(long)]
+        pictures: bool,
     },
     /// Write the resource pack (and lang overrides) for translated entries,
     /// or a map's translated copy.
@@ -215,6 +219,7 @@ fn dispatch(
             cache_dir,
             timings,
             hardcoded,
+            pictures,
         } => scan::run(&scan::Args {
             modpack: modpack_path,
             source,
@@ -223,6 +228,7 @@ fn dispatch(
             cache_dir,
             timings,
             hardcoded,
+            pictures,
         }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
         Command::Map { command } => map::run(command),

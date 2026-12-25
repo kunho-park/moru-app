@@ -5,6 +5,7 @@
 mod frames;
 mod gallery;
 mod palette;
+mod screens;
 mod walls;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,15 +20,16 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use super::nbt::{BYTES, Tag};
 use super::save::{Save, Storage};
-use super::scan;
+use super::scan::{self, Met};
 use crate::parallel::*;
 use crate::structured::datapack::structure;
 
 pub use frames::Facing;
-pub(super) use frames::is_map_item;
+pub(super) use frames::{Framed, Framing, Framings, is_frame, is_map_item};
 pub(super) use palette::COLORS;
 use palette::{DARKEST, LEVEL, WATER};
 pub use palette::{map_color, nearest_map_color};
+use walls::Shown;
 
 /// Cells along a side of a map item.
 const SIDE: usize = 128;
@@ -55,7 +57,8 @@ pub struct MapPicture {
     /// Other map items that show the same: each a list like `tiles`, with
     /// `None` where it has no other than that.
     pub copies: Vec<Vec<Option<(i32, u8)>>>,
-    /// Where it hangs, or pieces of it; empty for a map item in no frame.
+    /// Where it hangs, or pieces of it; empty for one that commands put up or
+    /// that is on an item.
     pub places: Vec<PicturePlace>,
 }
 
@@ -105,8 +108,9 @@ fn of(save: &Save) -> Result<Vec<(MapPicture, MapPixels)>, String> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let hung = frames::read(save)?;
-    let framed: BTreeSet<i32> = hung.values().flatten().map(|frame| frame.map).collect();
+    let frames = frames::read(save)?;
+    let framed = frames.values().flatten().filter_map(|framed| framed.map);
+    let framed: BTreeSet<i32> = framed.collect();
     let loose = files.keys().filter(|map| !framed.contains(map));
     let listed = |map: &i32| Some((*map, *files.get(map)?));
     let wanted: Vec<(i32, usize)> = framed
@@ -120,16 +124,37 @@ fn of(save: &Save) -> Result<Vec<(MapPicture, MapPixels)>, String> {
         let dull = || item.blank || is_view(data, cells);
         (framed.contains(&map) || !dull()).then_some(item)
     })?);
+    let mut screens = Vec::new();
     if items.0.keys().any(|map| !framed.contains(map)) {
-        let met = scan::map_items(save)?;
-        let any = met.contains(&None);
-        let is_met = |map: &i32| any || framed.contains(map) || met.contains(&Some(*map));
+        let Met { maps, framings } = scan::map_items(save)?;
+        let any = maps.contains(&None);
+        let is_met = |map: &i32| any || framed.contains(map) || maps.contains(&Some(*map));
         items.0.retain(|map, _| is_met(map));
+        screens = screens::of(&framings, frames.values().flatten());
+        // Whatever is on a screen belongs there, as on a wall.
+        let shown: BTreeSet<i32> = screens.iter().flatten().map(|hung| hung.map).collect();
+        let more = shown.iter().filter(|map| !items.0.contains_key(map));
+        let more = more.filter_map(listed).take(MAX_TILES - items.0.len());
+        let more = read(save, &more.collect::<Vec<_>>(), |_, _, cells| {
+            Some(Item::new(cells))
+        })?;
+        items.0.extend(more);
     }
     save.verify()?;
-    let mut shown = walls::shown(&hung, &items);
+    let hung = frames.iter().map(|(dimension, frames)| {
+        let hung = frames.iter().filter_map(Framed::hung);
+        (dimension.as_str(), hung.collect())
+    });
+    let mut shown = walls::shown(hung, &items);
+    for screen in screens {
+        let walls = walls::shown([("", screen)], &items).into_iter();
+        shown.extend(walls.map(|wall| Shown {
+            corner: None,
+            ..wall
+        }));
+    }
     let loose = items.0.keys().filter(|map| !framed.contains(map));
-    shown.extend(loose.map(|map| walls::Shown {
+    shown.extend(loose.map(|map| Shown {
         columns: 1,
         tiles: vec![Some((*map, 0))],
         corner: None,

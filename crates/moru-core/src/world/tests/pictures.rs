@@ -630,6 +630,139 @@ fn any_picture_counts_when_a_command_picks_them_by_a_score() {
     }
 }
 
+/// The map items of each picture of a map where none hangs.
+fn screens(world: &World) -> Vec<Vec<i32>> {
+    let found = pictures(&world.root).unwrap().into_iter();
+    let maps = found.map(|(picture, _)| {
+        assert!(picture.places.is_empty(), "{picture:?}");
+        let tiles = picture.tiles.iter();
+        tiles.map(|tile| tile.unwrap().0).collect()
+    });
+    maps.collect()
+}
+
+#[test]
+fn what_commands_show_in_frames_side_by_side_is_one_picture() {
+    // Who looks east at them sees the lower z on the left.
+    let up = |map: i32, y: i32, z: i32, tag: &str| {
+        format!(
+            r#"summon glow_item_frame 9 {y} {z} {{Facing:-4b,Fixed:true,Item:{{id:"minecraft:filled_map",Count:1b,tag:{{map:{map}}}}},Tags:[screen,{tag}]}}"#
+        )
+    };
+    let first = [
+        up(1, 5, 1, "a"),
+        up(2, 5, 2, "b"),
+        up(3, 4, 1, "c"),
+        up(4, 4, 2, "d"),
+    ];
+    let world = small(VERSION, "1.20.1", "", &first.join("\n"));
+    drawn(&world, 1..=17);
+    // One has nothing on it, and one would be no picture by itself.
+    world.file(&file(4), sample::gzip(&item(&[34; CELLS])));
+    let hills: Vec<u8> = (0..CELLS).map(|at| 4 + (at / 7 % 3) as u8).collect();
+    let view = item_with(&hills, "trackingPosition:1b,locked:0b");
+    world.file(&file(6), sample::gzip(&view));
+    let function = |name: &str, lines: &str| {
+        world.file(
+            &format!("datapacks/p/data/p/functions/{name}.mcfunction"),
+            lines,
+        );
+    };
+    function(
+        "next",
+        "\
+data modify entity @e[tag=a,limit=1] Item.tag.map set value 5
+data modify entity @e[tag=b,limit=1] Item.tag.map set value 6
+data modify entity @e[tag=c,limit=1] Item.tag.map set value 7
+data modify entity @e[tag=d,limit=1] Item.tag.map set value 8",
+    );
+    // Two pictures of one function, frame by frame and in other words.
+    function(
+        "last",
+        r#"
+item replace entity @e[type=glow_item_frame,tag=screen,tag=a] container.0 with filled_map{map:9}
+item replace entity @e[type=glow_item_frame,tag=screen,tag=a] container.0 with filled_map{map:13}
+execute as @e[tag=b] run data modify entity @s Item.tag set value {map:10}
+execute as @e[tag=b] if score show slide matches 2 run data modify entity @s Item.tag set value {map:14}
+data merge entity @e[tag="c",limit=1] {Item:{tag:{map:11}}}
+data merge entity @e[tag="c",limit=1] {Item:{tag:{map:15}}}
+data modify entity @e[tag=d,limit=1] Item set value {id:"minecraft:filled_map",Count:1b,tag:{map:12}}
+data modify entity @e[tag=d,limit=1] Item set value {id:"minecraft:filled_map",Count:1b,tag:{map:16}}
+# Any of the four.
+data modify entity @e[tag=screen,limit=1,sort=random] Item.tag.map set value 17"#,
+    );
+    assert_eq!(
+        screens(&world),
+        [
+            vec![1, 2, 3, 4],
+            vec![5, 6, 7, 8],
+            vec![9, 10, 11, 12],
+            vec![13, 14, 15, 16],
+            vec![17]
+        ]
+    );
+    let (first, _) = &pictures(&world.root).unwrap()[0];
+    assert_eq!((first.columns, first.rows), (2, 2));
+
+    // Command blocks fill frames that hang there empty. Which of them runs
+    // first is not said anywhere.
+    let command = |x: i32, command: &str| {
+        format!(r#"{{id:"minecraft:command_block",x:{x},y:1,z:1,Command:'{command}'}}"#)
+    };
+    let put = |x: i32, tag: &str, map: i32| {
+        let slot = format!("@e[tag={tag},limit=1] container.0");
+        command(
+            x,
+            &format!("item replace entity {slot} with filled_map{{map:{map}}}"),
+        )
+    };
+    let blocks = [
+        put(1, "left", 1),
+        put(2, "right", 2),
+        put(3, "top", 3),
+        put(4, "low", 4),
+        put(5, "top", 5),
+        put(6, "low", 6),
+    ];
+    let world = small(VERSION, "1.20.1", &blocks.join(","), "");
+    drawn(&world, 1..=6);
+    let empty = |[x, y]: [i32; 2], tag: &str| {
+        format!(
+            r#"{{id:"minecraft:item_frame",TileX:{x},TileY:{y},TileZ:9,Facing:3b,Tags:["{tag}"]}}"#
+        )
+    };
+    let frames = [
+        empty([4, 70], "left"),
+        empty([5, 70], "right"),
+        empty([9, 70], "top"),
+        empty([9, 69], "low"),
+    ];
+    hang(&world, &frames);
+    assert_eq!(
+        screens(&world),
+        [vec![1, 2], vec![3], vec![4], vec![5], vec![6]]
+    );
+
+    // Before Java 1.13 a frame had other numbers for its sides.
+    let world = World::new(1343, "1.12.2", "");
+    drawn(&world, 1..=4);
+    let item = |map: i32| format!(r#"Item:{{id:"minecraft:filled_map",Damage:{map}s,Count:1b}}"#);
+    let lines = [
+        format!(
+            r#"summon ItemFrame 5 70 4 {{Facing:3b,{},Tags:["a"]}}"#,
+            item(1)
+        ),
+        format!(
+            r#"summon item_frame 5 70 3 {{Facing:3b,{},Tags:["b"]}}"#,
+            item(2)
+        ),
+        format!("entitydata @e[type=ItemFrame,tag=a] {{{}}}", item(3)),
+        format!("entitydata @e[type=ItemFrame,tag=b] {{{}}}", item(4)),
+    ];
+    world.file("data/functions/p/f.mcfunction", lines.join("\n"));
+    assert_eq!(screens(&world), [[1, 2], [3, 4]]);
+}
+
 #[test]
 fn a_view_of_the_world_is_no_picture_unless_it_hangs() {
     // As the game draws hills, and as it draws a picture laid out in blocks.

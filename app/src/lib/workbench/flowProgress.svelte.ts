@@ -8,12 +8,12 @@ const shown = (text: string) => text.replace(/\{\{(?:ARG|VAR)\d*\}\}/g, '…').r
 
 const linesKept = 60;
 const termsKept = 24;
-const parts: StageId[] = ['brief', 'terms', 'translate', 'review', 'redo', 'place', 'share'];
+const parts: StageId[] = ['pictures', 'brief', 'terms', 'translate', 'review', 'redo', 'place', 'share'];
 type Batch = Extract<JobEvent, { event: 'batch_started' }>['stage'];
 /** The part of a job a batch belongs to. */
 export function partOf(batch: Batch): StageId {
   switch (batch) {
-    case 'brief': case 'terms': case 'review': case 'redo': return batch;
+    case 'pictures': case 'brief': case 'terms': case 'review': case 'redo': return batch;
     case 'merge': return 'review';
     default: return 'translate';
   }
@@ -56,9 +56,10 @@ export class JobProgress {
   }
 
   get crew(): Crew {
-    const crew: Crew = { terms: 0, translate: 0, review: 0, redo: 0 };
+    const crew: Crew = { pictures: 0, terms: 0, translate: 0, review: 0, redo: 0 };
     for (const { part } of this.open.values()) {
-      crew[part === 'review' || part === 'redo' || part === 'translate' ? part : 'terms']++;
+      if (part === 'pictures') crew.pictures = (crew.pictures ?? 0) + 1;
+      else crew[part === 'review' || part === 'redo' || part === 'translate' ? part : 'terms']++;
     }
     return crew;
   }

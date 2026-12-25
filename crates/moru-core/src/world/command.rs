@@ -276,9 +276,9 @@ impl Visitor<'_> {
             }
             "replaceitem" => {
                 self.order().name = "item";
-                self.carrier(&mut args)?;
+                let whom = self.carrier(&mut args)?;
                 args.skip(1)?;
-                self.stack(&mut args)
+                self.stack_for(whom, &mut args)
             }
             "item" => {
                 self.order().name = "item";
@@ -527,11 +527,15 @@ impl Visitor<'_> {
         }
     }
 
-    /// `block <x> <y> <z>` or `entity <selector>`.
-    fn carrier(&mut self, args: &mut Arguments<'_>) -> Parse<()> {
+    /// `block <x> <y> <z>` or `entity <selector>`: the selector, if any.
+    fn carrier<'t>(&mut self, args: &mut Arguments<'t>) -> Parse<&'t str> {
         match args.word()? {
-            "block" => args.skip(3),
-            "entity" => self.target(args),
+            "block" => args.skip(3).map(|()| ""),
+            "entity" => {
+                let whom = args.peek()?;
+                self.target(args)?;
+                Ok(whom)
+            }
             _ => Err("neither a block nor an entity"),
         }
     }
@@ -787,6 +791,16 @@ impl Visitor<'_> {
         Ok(())
     }
 
+    /// [`Self::stack`], for a slot of what `selector` finds.
+    fn stack_for(&mut self, selector: &str, args: &mut Arguments<'_>) -> Parse<()> {
+        let before = self.found.maps.len();
+        self.stack(args)?;
+        if let [Some(map)] = self.found.maps[before..] {
+            self.put_into(selector.to_owned(), map);
+        }
+        Ok(())
+    }
+
     /// `paper[custom_name='…']` or `paper{display:{…}}`: an item as commands
     /// write it, or the test for one. The answer is its ID.
     fn item_argument(&mut self, item: Text<'_>) -> Parse<String> {
@@ -839,11 +853,11 @@ impl Visitor<'_> {
             "replace" => false,
             _ => return Err("an unknown item argument"),
         };
-        self.carrier(&mut args)?;
+        let whom = self.carrier(&mut args)?;
         args.skip(1)?;
         if !modify {
             match args.word()? {
-                "with" => return self.stack(&mut args),
+                "with" => return self.stack_for(whom, &mut args),
                 "from" => {
                     self.carrier(&mut args)?;
                     args.skip(1)?;

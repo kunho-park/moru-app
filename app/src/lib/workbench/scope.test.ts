@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Scope, ScopeUnit } from './ipc';
-import { findUnits, kindRows, leavesOut, leftOut, pickKind, pickUnit, unitName, unitRows } from './scope';
+import { findUnits, kindRows, leavesOut, leftOut, MAP_PICTURES_FILE, pickKind, pickPictures, pickUnit, picturesLeftOut, unitName, unitRows } from './scope';
 
 const create: ScopeUnit = {
   ids: ['create', 'flywheel'], root: 'mods/create-6.0.jar!/', name: 'Create',
@@ -89,4 +89,16 @@ test('a map is left out list by list, each called what holds its rows', () => {
   const out = pickUnit(map, {}, names, true);
   expect(out).toEqual({ files: ['level.dat!/names'] });
   expect(leftOut(map, out)).toEqual({ files: 1, lines: 40 });
+});
+
+test('wall pictures of a map can be left out and put back through scope.files', () => {
+  expect(picturesLeftOut({})).toBe(false);
+  const out = pickPictures({}, true);
+  expect(out).toEqual({ files: [MAP_PICTURES_FILE] });
+  expect(picturesLeftOut(out)).toBe(true);
+  expect(pickPictures(out, false)).toEqual({});
+  // Other excluded files stay intact when toggling pictures.
+  const kept = pickPictures({ files: ['level.dat!/names'] }, true);
+  expect(kept).toEqual({ files: ['level.dat!/names', MAP_PICTURES_FILE] });
+  expect(pickPictures(kept, false)).toEqual({ files: ['level.dat!/names'] });
 });

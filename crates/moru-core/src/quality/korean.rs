@@ -137,6 +137,27 @@ pub(super) fn particles(text: &str) -> Vec<(Range<usize>, &'static str)> {
     edits
 }
 
+/// `text` with the particle behind each `mark` written for either, as it
+/// follows what the mark stands for.
+pub(super) fn either(text: &str, mark: char) -> String {
+    let mut parts = text.split(mark);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for rest in parts {
+        out.push(mark);
+        let forms = PAIRS
+            .iter()
+            .flat_map(|(consonant, vowel, either)| [(consonant, either), (vowel, either)]);
+        let particle = forms
+            .filter_map(|(form, either)| Some((*either, rest.strip_prefix(*form)?)))
+            .find(|(_, after)| ends(after, false));
+        match particle {
+            Some((either, after)) => out.extend([either, after]),
+            None => out.push_str(rest),
+        }
+    }
+    out
+}
+
 /// The length of the particle `rest` begins with and what it should be, when
 /// it should be something else.
 fn wrong(before: Before<'_>, rest: &str, joined: bool) -> Option<(usize, &'static str)> {

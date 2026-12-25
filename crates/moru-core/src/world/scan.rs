@@ -15,6 +15,7 @@ use super::document::{Edits, Text};
 use super::graph::{Graph, line};
 use super::nbt::Tag;
 use super::patch::mark;
+use super::pictures::Framings;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
 use super::region::{self, Slot, Unread};
@@ -549,8 +550,9 @@ struct Read {
     found: Vec<FoundIn>,
     /// Of the text play doesn't change: see [`Scanned::marks`].
     marks: BTreeSet<u128>,
-    /// See [`Found::maps`].
+    /// See [`Found::maps`] and [`Found::frames`].
     maps: BTreeSet<Option<i32>>,
+    framings: Vec<Framings>,
     touched: Vec<Touched>,
     unreadable: Unreadable,
     regions: usize,
@@ -563,6 +565,7 @@ impl Read {
         self.found.extend(other.found);
         self.marks.extend(other.marks);
         self.maps.extend(other.maps);
+        self.framings.extend(other.framings);
         self.touched.extend(other.touched);
         self.unreadable.add(other.unreadable);
         self.regions += other.regions;
@@ -570,8 +573,14 @@ impl Read {
         self.documents += other.documents;
     }
 
-    fn keep(&mut self, document: &Document, path: &str, found: Found, chunks: Vec<usize>) {
+    fn keep(&mut self, document: &Document, path: &str, mut found: Found, chunks: Vec<usize>) {
         self.maps.extend(&found.maps);
+        if !found.frames.is_empty() {
+            self.framings.push(Framings {
+                all: std::mem::take(&mut found.frames),
+                in_order: document.kind == Kind::Function,
+            });
+        }
         if matches!(document.kind, Kind::Region { .. }) {
             let commands = found.commands.iter();
             let commands = commands.filter(|command| !command.says.is_empty());
@@ -795,10 +804,17 @@ impl Observer for MapItems {
     }
 }
 
-/// The map items a player can come by in the save, by number: what lies in
-/// it, and what its commands and data packs show or give out. `None` stands
-/// for any, picked while the map is played.
-pub(super) fn map_items(save: &Save) -> Result<BTreeSet<Option<i32>>, String> {
+/// The map items a player can come by in a save: what lies in it, and what
+/// its commands and data packs show or give out.
+#[derive(Default)]
+pub(super) struct Met {
+    /// Their numbers. `None` stands for any, picked while the map is played.
+    pub maps: BTreeSet<Option<i32>>,
+    /// What the commands of each document do about frames.
+    pub framings: Vec<Framings>,
+}
+
+pub(super) fn map_items(save: &Save) -> Result<Met, String> {
     let mut documents = documents(save);
     documents.retain(|listed| match listed.kind {
         // Players may have made what they have on them.
@@ -813,7 +829,12 @@ pub(super) fn map_items(save: &Save) -> Result<BTreeSet<Option<i32>>, String> {
         )
         .collect::<Result<_, _>>()
         .map_err(|error: ControlledScanError| error.to_string())?;
-    Ok(reads.into_iter().flat_map(|read| read.maps).collect())
+    let mut met = Met::default();
+    for read in reads {
+        met.maps.extend(read.maps);
+        met.framings.extend(read.framings);
+    }
+    Ok(met)
 }
 
 impl Listed {

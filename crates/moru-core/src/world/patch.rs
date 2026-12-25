@@ -1,14 +1,14 @@
 //! A map's translation without the map, to share it: each row by where it
-//! stands and a digest of its source, and what it became. To someone without
-//! the map it says nothing about it, and it fits another version of the map
-//! wherever that says the same.
+//! stands and a digest of its source, and what it became, and so for the
+//! cells of its pictures. To someone without the map it says nothing about
+//! it, and it fits another version of the map wherever that says the same.
 //!
 //! The file is gzipped JSON. It comes from the internet, so its size and its
 //! shape are checked before anything in it is used; what a row says is
 //! checked again as any translation is, when it goes into the copy.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(feature = "native")]
 use std::io::Cursor;
 use std::io::{Read, Seek, Write};
@@ -17,14 +17,17 @@ use std::mem::discriminant;
 use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
-use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
+use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use flate2::write::{DeflateEncoder, GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::copy::{self, Copied};
-use super::plan::{holds, is_rows, place_key};
+use super::copy::{self, Changes, Copied};
+use super::pictures::{self, CELLS, COLORS, MapTile};
+use super::plan::{PICTURES, holds, is_rows, place_key};
 use super::resources::Resources;
 use super::save::{Save, Storage};
 use super::scan::{self, Scanned};
@@ -48,6 +51,12 @@ pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 200_000;
 const MAX_TEXT: usize = 65_535;
+const MAX_PICTURES: usize = 20_000;
+/// A bit for every cell of a map item.
+const MARKS: usize = CELLS / 8;
+/// Longer than any [`PatchPicture::cells`]: even what can't be packed takes
+/// four letters for three bytes and a few more.
+const MAX_CELLS: usize = 2 * (MARKS + CELLS);
 
 const INVALID: &str = "patch-invalid: This file is no map translation, or it is damaged.";
 const NEWER: &str =
@@ -71,6 +80,18 @@ pub struct PatchRow {
     pub text: Option<String>,
 }
 
+/// The new cells of one map item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchPicture {
+    /// Its number in the map the patch was made from.
+    pub map: i32,
+    /// Of all its cells there: 16 hex digits.
+    pub digest: String,
+    /// The cells that change: a bit for each of the map item's, set for
+    /// these, then the new colour of each; deflated, in Base64.
+    pub cells: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Patch {
     format: String,
@@ -91,6 +112,10 @@ pub struct Patch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub rows: Vec<PatchRow>,
+    /// Each map item once, by their numbers. Readers from before there were
+    /// any go without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<PatchPicture>,
 }
 
 /// Where a patch's rows stand in a map ([`Patch::fit`]).
@@ -121,15 +146,73 @@ pub struct Applied {
     pub unmatched: usize,
     /// Rows of the map the patch says nothing about.
     pub missing: usize,
+    /// Map items of the patch whose new picture is in the copy.
+    pub pictures: usize,
+    /// Those the map has no place for: none of its map items looks like what
+    /// the patch replaces, or too many do.
+    pub pictures_unmatched: usize,
 }
 
 /// Tells a changed source text, as in a job's checkpoint.
 pub fn digest(text: &str) -> String {
-    hex(&Sha256::digest(text.as_bytes())[..8])
+    digest_of(text.as_bytes())
 }
 
-fn hex(bytes: &[u8]) -> String {
+fn digest_of(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes)[..8])
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+impl PatchPicture {
+    /// `None` when nothing changes.
+    fn new(map: i32, old: &[u8], new: &[u8]) -> std::io::Result<Option<Self>> {
+        let mut marks = [0; MARKS];
+        let mut cells = Vec::new();
+        for (at, (old, new)) in old.iter().zip(new).enumerate() {
+            if old != new {
+                marks[at / 8] |= 1 << (at % 8);
+                cells.push(*new);
+            }
+        }
+        if cells.is_empty() {
+            return Ok(None);
+        }
+        let mut packed = DeflateEncoder::new(Vec::new(), Compression::best());
+        packed.write_all(&marks)?;
+        packed.write_all(&cells)?;
+        Ok(Some(PatchPicture {
+            map,
+            digest: digest_of(old),
+            cells: STANDARD.encode(packed.finish()?),
+        }))
+    }
+
+    /// Put its cells among those of a map item. `None` when they are nothing
+    /// moru writes.
+    fn paint(&self, item: &mut [u8]) -> Option<()> {
+        if self.cells.len() > MAX_CELLS {
+            return None;
+        }
+        let packed = STANDARD.decode(&self.cells).ok()?;
+        let mut cells = Vec::with_capacity(MARKS + CELLS);
+        DeflateDecoder::new(packed.as_slice())
+            .take((MARKS + CELLS) as u64 + 1)
+            .read_to_end(&mut cells)
+            .ok()?;
+        let (marks, cells) = cells.split_at_checked(MARKS)?;
+        let marked = (0..CELLS).filter(|at| marks[at / 8] >> (at % 8) & 1 == 1);
+        let real = cells.iter().all(|cell| usize::from(*cell) < COLORS);
+        if cells.is_empty() || cells.len() != marked.clone().count() || !real {
+            return None;
+        }
+        for (at, cell) in marked.zip(cells) {
+            item[at] = *cell;
+        }
+        Some(())
+    }
 }
 
 impl Patch {
@@ -168,11 +251,39 @@ impl Patch {
             target: target.to_lowercase(),
             model: model.map(crate::lock::public_model),
             rows,
+            pictures: Vec::new(),
         };
         if patch.translated() == 0 {
             return Err(EMPTY.into());
         }
         Ok(patch)
+    }
+
+    /// The patch with `tiles`, as [`super::translate`] puts them into a copy
+    /// of the map at `source`.
+    #[cfg(feature = "native")]
+    pub fn with_pictures(mut self, source: &Path, tiles: &[MapTile]) -> Result<Self> {
+        let save = Save::open(source)?;
+        let files = pictures::files(&save);
+        let new: BTreeMap<i32, &MapTile> = tiles.iter().map(|tile| (tile.map, tile)).collect();
+        let files = new.keys().filter_map(|map| Some((*map, *files.get(map)?)));
+        let files: Vec<(i32, usize)> = files.collect();
+        let old = pictures::read(&save, &files, |_, _, cells| Some(cells.to_vec()))?;
+        for (map, tile) in new {
+            let old = old.get(&map).ok_or_else(|| pictures::missing(map))?;
+            let picture = PatchPicture::new(map, old, &tile.colors);
+            let picture = picture.map_err(|error| format!("patch-invalid: {error}"))?;
+            self.pictures.extend(picture);
+        }
+        Ok(self)
+    }
+
+    /// The cells its pictures have for the map at `source`, for
+    /// [`super::translate`], and how many of them have no place there.
+    #[cfg(feature = "native")]
+    pub fn tiles(&self, source: &Path) -> Result<(Vec<MapTile>, usize)> {
+        let painted = Painted::new(&Save::open(source)?, &self.pictures)?;
+        Ok((painted.tiles, painted.unmatched))
     }
 
     /// Rows that say something else than their source.
@@ -185,7 +296,7 @@ impl Patch {
         let mut out = GzEncoder::new(Vec::new(), Compression::best());
         serde_json::to_writer(&mut out, self).map_err(|error| failed(error.into()))?;
         let bytes = out.finish().map_err(failed)?;
-        match bytes.len() > MAX_BYTES || self.rows.len() > MAX_ROWS {
+        match bytes.len() > MAX_BYTES || self.is_long() {
             true => Err(LARGE.into()),
             false => Ok(bytes),
         }
@@ -217,13 +328,17 @@ impl Patch {
             return Err(NEWER.into());
         }
         let patch: Patch = serde_json::from_slice(&json).map_err(|_| INVALID)?;
-        if patch.rows.len() > MAX_ROWS {
+        if patch.is_long() {
             return Err(LARGE.into());
         }
         match patch.sound() {
             true => Ok(patch),
             false => Err(INVALID.into()),
         }
+    }
+
+    fn is_long(&self) -> bool {
+        self.rows.len() > MAX_ROWS || self.pictures.len() > MAX_PICTURES
     }
 
     /// Where its rows stand in the `files` of a map with `fingerprint`, each
@@ -294,7 +409,14 @@ impl Patch {
                 false
             });
         }
-        let unmatched = used.iter().filter(|used| !**used).count();
+        // The words in pictures only have places among `files` for whoever
+        // translates them. A copy gets the cells.
+        let read = files.iter().any(|(path, _)| *path == PICTURES);
+        let unmatched = self.rows.iter().zip(&used).filter(|(row, used)| {
+            let painted = !read && row.file == PICTURES;
+            !**used && !painted
+        });
+        let unmatched = unmatched.count();
         let found = self.rows.iter().zip(&used).filter(|(_, used)| **used);
         Fit {
             rows,
@@ -323,18 +445,27 @@ impl Patch {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b":_.-".contains(&b))
         };
-        let row = |row: &PatchRow| {
-            let digest = row.digest.len() == 16
-                && row
-                    .digest
+        let digest = |digest: &str| {
+            digest.len() == 16
+                && digest
                     .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        let row = |row: &PatchRow| {
             let text = row.text.as_deref().is_none_or(|text| {
                 (1..=MAX_TEXT).contains(&text.len())
                     && !text.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t'))
             });
-            digest && text && line(&row.file, 1024) && of_a_map(&row.file) && line(&row.key, 1024)
+            digest(&row.digest)
+                && text
+                && line(&row.file, 1024)
+                && of_a_map(&row.file)
+                && line(&row.key, 1024)
         };
+        let mut item = [0; CELLS];
+        let mut picture =
+            |picture: &PatchPicture| digest(&picture.digest) && picture.paint(&mut item).is_some();
+        let in_order = |two: &[PatchPicture]| two[0].map < two[1].map;
         line(&self.map, 1024)
             && self.release.as_deref().is_none_or(|text| line(text, 128))
             && self.model.as_deref().is_none_or(|text| line(text, 256))
@@ -343,6 +474,66 @@ impl Patch {
             && locale(&self.target)
             && self.source != self.target
             && self.rows.iter().all(row)
+            && self.pictures.windows(2).all(in_order)
+            && self.pictures.iter().all(&mut picture)
+    }
+}
+
+/// The cells a map gets from a patch.
+#[derive(Default)]
+struct Painted {
+    tiles: Vec<MapTile>,
+    /// Pictures of the patch without a place.
+    unmatched: usize,
+}
+
+impl Painted {
+    fn new(save: &Save, patch: &[PatchPicture]) -> Result<Self> {
+        if patch.is_empty() {
+            return Ok(Self::default());
+        }
+        let digests: HashSet<&str> = patch.iter().map(|new| new.digest.as_str()).collect();
+        let files: Vec<(i32, usize)> = pictures::files(save).into_iter().collect();
+        let mut own = pictures::read(save, &files, |_, _, cells| {
+            let digest = digest_of(cells);
+            let known = digests.contains(digest.as_str());
+            known.then(|| (digest, cells.to_vec()))
+        })?;
+        let mut new: BTreeMap<i32, &PatchPicture> = BTreeMap::new();
+        let mut moved: BTreeMap<&str, Vec<&PatchPicture>> = BTreeMap::new();
+        for picture in patch {
+            let same = own.get(&picture.map);
+            if same.is_some_and(|(digest, _)| *digest == picture.digest) {
+                new.insert(picture.map, picture);
+            } else {
+                moved.entry(&picture.digest).or_default().push(picture);
+            }
+        }
+        // Another version of the map can have given them other numbers. What
+        // looks the same in more places than the patch knows may be a part of
+        // other pictures there.
+        let mut places: HashMap<&str, Vec<i32>> = HashMap::new();
+        for (map, (digest, _)) in own.iter().filter(|(map, _)| !new.contains_key(map)) {
+            places.entry(digest).or_default().push(*map);
+        }
+        let mut unmatched = 0;
+        for (digest, pictures) in moved {
+            let places = places.remove(digest).unwrap_or_default();
+            let alike = pictures.iter().all(|new| new.cells == pictures[0].cells);
+            if alike && (1..=pictures.len()).contains(&places.len()) {
+                new.extend(places.into_iter().map(|map| (map, pictures[0])));
+            } else {
+                unmatched += pictures.len();
+            }
+        }
+        let mut tiles = Vec::with_capacity(new.len());
+        for (map, picture) in new {
+            if let Some((_, mut colors)) = own.remove(&map) {
+                picture.paint(&mut colors).ok_or(INVALID)?;
+                tiles.push(MapTile { map, colors });
+            }
+        }
+        Ok(Painted { tiles, unmatched })
     }
 }
 
@@ -437,13 +628,24 @@ impl Open {
                 output.fresh.insert(key.clone(), text.clone());
             }
         }
-        if files.iter().all(|file| file.fresh.is_empty()) {
+        let painted = Painted::new(&self.save, &patch.pictures)?;
+        if painted.tiles.is_empty() && files.iter().all(|file| file.fresh.is_empty()) {
             return Err(MISMATCH.into());
         }
+        // Nothing tells which picture a word is in, only that all are there.
+        let words = match painted.tiles.is_empty() || painted.unmatched > 0 {
+            true => 0,
+            false => {
+                let words = patch.rows.iter().filter(|row| row.file == PICTURES);
+                words.filter(|row| row.text.is_some()).count()
+            }
+        };
         Ok(Fitted {
             files,
+            pictures: patch.pictures.len() - painted.unmatched,
+            painted,
             same,
-            translated,
+            translated: translated + words,
             unmatched,
             missing,
         })
@@ -455,6 +657,9 @@ type GameLines<'g> = dyn Fn(&str) -> Option<Entries> + 'g;
 /// A patch as the files an export of a map would have.
 struct Fitted {
     files: Vec<FileOutput>,
+    /// Those of the patch that have a place.
+    pictures: usize,
+    painted: Painted,
     same: bool,
     translated: usize,
     unmatched: usize,
@@ -462,12 +667,22 @@ struct Fitted {
 }
 
 impl Fitted {
+    fn changes<'f>(&'f self, patch: &'f Patch) -> Changes<'f> {
+        Changes {
+            files: &self.files,
+            tiles: &self.painted.tiles,
+            locales: (&patch.source, &patch.target),
+        }
+    }
+
     fn applied(self, copied: Copied) -> Applied {
         Applied {
             same: self.same,
             written: self.translated.saturating_sub(copied.refused.len()),
             unmatched: self.unmatched,
             missing: self.missing,
+            pictures: self.pictures,
+            pictures_unmatched: self.painted.unmatched,
             copied,
         }
     }
@@ -483,9 +698,8 @@ pub fn apply(source: &Path, patch: &Patch, destination: &Path) -> Result<Applied
     let open = Open::new(Save::open(source)?, &Inventory)?;
     let destination = copy::disk::place(&open.save, destination)?;
     let fit = open.fit(patch, &vanilla::lang_file)?;
-    let locales = (patch.source.as_str(), patch.target.as_str());
     let (save, scanned) = (&open.save, &open.scanned);
-    let copied = copy::disk::write(save, scanned, &fit.files, destination, locales, &|_| ())?;
+    let copied = copy::disk::write(save, scanned, fit.changes(patch), destination, &|_| ())?;
     Ok(fit.applied(copied))
 }
 
@@ -525,9 +739,8 @@ pub fn apply_to(
     let observer = Told(progress);
     let open = Open::new(Save::from_zip(map)?, &observer)?;
     let fit = open.fit(patch, games)?;
-    let locales = (patch.source.as_str(), patch.target.as_str());
     let (save, scanned) = (&open.save, &open.scanned);
-    let copied = copy::write_to(save, scanned, &fit.files, name, locales, out, &observer)?;
+    let copied = copy::write_to(save, scanned, fit.changes(patch), name, out, &observer)?;
     Ok(fit.applied(copied))
 }
 

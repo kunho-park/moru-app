@@ -27,6 +27,7 @@ getrandom = "0.4"
 httpdate = "1"
 indexmap = { version = "2", features = ["serde"] }
 keyring = "4"
+png = "0.18.1"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 reqwest = { version = "0.13", features = ["stream"] }

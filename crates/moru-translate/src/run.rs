@@ -1,6 +1,7 @@
-//! A job end to end, as one resumable run: getting to know the pack,
-//! settling its vocabulary, translating, and the review its options ask for
-//! ([`crate::finish`]). Every part holds to the same budget, is counted by
+//! A job end to end, as one resumable run: reading what is drawn into its
+//! pictures, getting to know the pack, settling its vocabulary, translating,
+//! and the review its options ask for ([`crate::finish`]). Every part holds
+//! to the same budget, is counted by
 //! the same meter and stops and resumes by the same control. What a part
 //! already settled or paid for is in the job's folder, so a run goes on
 //! where the last one ended, whatever ended it.
@@ -37,6 +38,7 @@ use crate::lane::{
 };
 use crate::model::TranslationModel;
 use crate::model::probe::Probe;
+use crate::pictures::{self, Drawn, PicturesRun, Readings};
 use crate::previous::Previous;
 use crate::result;
 use crate::review::{Held, Review, ReviewError};
@@ -173,6 +175,7 @@ pub async fn run_job_with_terms(
     let source = Source {
         files: run.files,
         scenes: &[],
+        pictures: Pictures::default(),
         pack: None,
         again: false,
         words: Words::Ready {
@@ -256,12 +259,22 @@ impl PackFacts {
     }
 }
 
+/// The pictures of a pack or map that may have words in them.
+#[derive(Clone, Copy, Default)]
+pub struct Pictures<'a> {
+    pub drawn: &'a [Drawn],
+    /// Where what was read in them is kept for the person's next jobs.
+    pub store: Option<&'a Path>,
+}
+
 /// What a whole run works on.
 pub struct WholeRun<'a> {
     /// What the job translates, its scope applied.
     pub files: &'a [LaneFile],
     /// What the scan knows of where a map's rows show; none for a pack.
     pub scenes: &'a [Scene],
+    /// Their words join the rows once a model read them.
+    pub pictures: Pictures<'a>,
     /// What the pack says about itself, for its brief.
     pub pack: Option<&'a PackFacts>,
     /// Have a job that was reviewed before read over once more. One that never
@@ -340,6 +353,7 @@ pub async fn run_whole_job(
     let source = Source {
         files: run.files,
         scenes: run.scenes,
+        pictures: run.pictures,
         pack: run.pack,
         again: run.again,
         words: Words::Job {
@@ -367,6 +381,7 @@ pub fn checkpoint_header(record: &JobRecord) -> serde_json::Value {
 struct Source<'a> {
     files: &'a [LaneFile],
     scenes: &'a [Scene],
+    pictures: Pictures<'a>,
     pack: Option<&'a PackFacts>,
     again: bool,
     words: Words<'a>,
@@ -634,6 +649,7 @@ impl Stages<'_> {
         let Source {
             files,
             scenes,
+            pictures,
             pack,
             words,
             ..
@@ -645,6 +661,27 @@ impl Stages<'_> {
             tokio::task::yield_now().await;
         }
         let mut replayed = self.replay()?;
+        let read = match self.pictures(pictures).await {
+            Ok(read) => read,
+            Err(pause) => {
+                let before = match replayed.state.completed {
+                    true => Before::Finished,
+                    false => Before::Unfinished,
+                };
+                return Ok(self.stopped(self.paused(pause), before));
+            }
+        };
+        let (source, target) = (&self.job.record.source, &self.job.record.target);
+        let drawn = read.files(source, target);
+        let (with_pictures, their_scenes);
+        let (files, scenes) = match drawn.is_empty() {
+            true => (files, scenes),
+            false => {
+                with_pictures = [files, &drawn].concat();
+                their_scenes = [scenes, &read.scenes(target)].concat();
+                (&*with_pictures, &*their_scenes)
+            }
+        };
         // A killed run may have left the whole translation behind, and a
         // finished one always does: nothing of it goes to a translator again.
         let settled = match self.fresh {
@@ -790,6 +827,28 @@ impl Stages<'_> {
             before: self.before,
         };
         Ok(ended(finishing.run(outcome, review).await?))
+    }
+
+    /// What is drawn into the job's pictures, read by an earlier run or now.
+    async fn pictures(&self, pictures: Pictures<'_>) -> Result<Readings, Pause> {
+        let options = &self.job.record.options;
+        let wanted = |drawn: &&Drawn| !options.leaves_out(&drawn.file);
+        let drawn: Vec<&Drawn> = pictures.drawn.iter().filter(wanted).collect();
+        let crew = &self.crew;
+        let models: Vec<&dyn TranslationModel> = [crew.terms, crew.reviewer, crew.merger]
+            .into_iter()
+            .flatten()
+            .chain([crew.translator])
+            .collect();
+        let run = PicturesRun {
+            drawn: &drawn,
+            store: pictures.store,
+            models: &models,
+            control: self.control,
+            events: self.events,
+            transport: &self.transport,
+        };
+        pictures::read(&self.job, run).await
     }
 
     /// `files` with the lines the memory answers under `terms` as installed;

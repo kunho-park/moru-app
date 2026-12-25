@@ -60,7 +60,7 @@ pub use jobs::{
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use maps::{MapCopy, SharedMap};
+pub use maps::{MapCopy, MapPicture, SharedMap};
 pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
@@ -434,6 +434,7 @@ struct Inner {
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
     map_patch: maps::KeptPatch,
+    gallery: maps::KeptGallery,
     keeper: jobs::Keeper,
     finishing: jobs::Finishing,
     logs: logs::Logs,
@@ -530,6 +531,7 @@ impl Workbench {
             selected: Mutex::new(None),
             scanned: Mutex::new(None),
             map_patch: Mutex::default(),
+            gallery: Mutex::default(),
             keeper: Default::default(),
             finishing: Default::default(),
             starting: Mutex::new(()),

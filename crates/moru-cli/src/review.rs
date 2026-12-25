@@ -8,9 +8,10 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use moru_core::scanner::Scanner;
+use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
 use moru_translate::review::{ManualEdit, Review, ReviewFilter, ReviewPreview, RowId};
-use moru_translate::{Quality, ReviewDepth, Stop, finished_files};
+use moru_translate::{Pictures, Quality, ReviewDepth, Stop, finished_files};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
@@ -127,6 +128,7 @@ fn read_over(
         data,
         files: &files,
         scenes: &scenes,
+        pictures: Pictures::default(),
         pack: None,
         again: true,
     };
@@ -161,7 +163,8 @@ pub(crate) fn run_selected(args: ReviewArgs, modpack_root: &Path) -> Result<Exit
 }
 
 fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, String> {
-    let root = data_dir(args.data_dir.as_deref())?.join("jobs");
+    let data = data_dir(args.data_dir.as_deref())?;
+    let root = data.join("jobs");
     if modpack_root.is_some() {
         if args.job.is_empty()
             || args.job.len() > 120
@@ -197,7 +200,6 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
     let err = |e: moru_translate::review::ReviewError| e.to_string();
     match args.command {
         ReviewCommand::All { review: depth, run } => {
-            let data = data_dir(args.data_dir.as_deref())?;
             let mut job = JobDir::open(&root, &args.job).map_err(|e| e.to_string())?;
             read_over(&data, &mut job, depth, &run)
         }
@@ -251,7 +253,7 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
         ReviewCommand::Batches => print(&review.batches().map_err(err)?),
         ReviewCommand::Undo { batch } => print(&review.undo(batch).map_err(err)?),
         ReviewCommand::Export { out } if job.record.options.map => {
-            let exported = moru_runtime::export_map(&job, &out, &|_| ())?;
+            let exported = moru_runtime::export_map(&job, FontShelf::of(&data), &out, &|_| ())?;
             crate::print_withheld(&exported.withheld);
             print(&exported)
         }

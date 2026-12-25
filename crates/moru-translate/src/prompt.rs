@@ -72,6 +72,8 @@ const NAMES: &str = include_str!("../prompts/names.md");
 const QUESTIONS: &str = include_str!("../prompts/questions.md");
 const BRIEF: &str = include_str!("../prompts/brief.md");
 const REVIEW: &str = include_str!("../prompts/review.md");
+const PICTURES: &str = include_str!("../prompts/pictures.md");
+const PICKING: &str = include_str!("../prompts/picking.md");
 
 fn filled(template: &str, source: &str, target: &str) -> String {
     template
@@ -615,6 +617,23 @@ pub fn brief(source: &str, target: &str, style: &str, sample: &str) -> Messages 
     Messages {
         system,
         user: sample.to_owned(),
+    }
+}
+
+/// Read the lettering of a picture that is found at `place`
+/// ([`crate::pictures`]).
+pub fn pictures(source: &str, target: &str, place: &str) -> Messages {
+    Messages {
+        system: filled(PICTURES, source, target),
+        user: format!("A picture {place}."),
+    }
+}
+
+/// Tell which of the `count` pictures on a sheet have words.
+pub fn picking(count: usize) -> Messages {
+    Messages {
+        system: PICKING.trim_end().to_owned(),
+        user: format!("{count} pictures."),
     }
 }
 

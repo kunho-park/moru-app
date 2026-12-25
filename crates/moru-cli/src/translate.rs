@@ -10,10 +10,11 @@ use clap::Args;
 use moru_core::glossary::store::is_locale;
 use moru_core::scanner::{Scanner, minecraft_version};
 use moru_core::world;
+use moru_runtime::pictures::{self, FontShelf};
 use moru_translate::job::now_ms;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::{
-    JobDir, JobOptions, JobRecord, JobState, PackFacts, Quality, ReviewDepth, Stop,
+    JobDir, JobOptions, JobRecord, JobState, PackFacts, Pictures, Quality, ReviewDepth, Stop,
 };
 use serde_json::json;
 
@@ -217,10 +218,18 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         unsupported,
     );
     let (files, unsupported) = (parted.files, parted.unsupported);
+    let drawn = match &scan.map {
+        Some(map) => pictures::drawn(Path::new(&job.record.modpack), &map.name)?,
+        None => Vec::new(),
+    };
     let inputs = Inputs {
         data: &data,
         files: &files,
         scenes: &scan.scenes,
+        pictures: Pictures {
+            drawn: &drawn,
+            store: Some(&pictures::readings_dir(&data)),
+        },
         pack: Some(&PackFacts::of(&scan)),
         again: false,
     };
@@ -238,7 +247,8 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
             if args.out.is_none() {
                 std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
             }
-            moru_runtime::export_map(&job, args.out.as_ref().unwrap_or(&own), &|_| ())
+            let out = args.out.as_ref().unwrap_or(&own);
+            moru_runtime::export_map(&job, FontShelf::of(&data), out, &|_| ())
         })
         .transpose()?;
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));

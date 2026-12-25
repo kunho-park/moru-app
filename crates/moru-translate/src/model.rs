@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use moru_llm::retry::{self, ErrorFacts};
 use moru_llm::{
-    AssistantMessage, Block, Message, Protocol, Request, StopReason, Usage, UserContent,
+    AssistantMessage, Block, Message, Part, Protocol, Request, StopReason, Usage, UserContent,
 };
 use serde::Deserialize;
 
@@ -48,6 +48,10 @@ pub trait TranslationModel: Send + Sync {
     fn batches(&self) -> Option<Arc<dyn crate::slow::RemoteBatches>> {
         None
     }
+    /// Whether it can be asked about a picture ([`crate::pictures`]).
+    fn sees(&self) -> bool {
+        false
+    }
 }
 
 impl TranslationModel for moru_llm::Client {
@@ -67,12 +71,20 @@ impl TranslationModel for moru_llm::Client {
         moru_llm::batch::BatchClient::for_client(self)
             .map(|client| Arc::new(client) as Arc<dyn crate::slow::RemoteBatches>)
     }
+
+    fn sees(&self) -> bool {
+        self.model().accepts_images()
+    }
 }
 
 /// A borrowed model, so a run can meter a model it does not own.
 impl<T: TranslationModel + ?Sized> TranslationModel for &T {
     fn id(&self) -> String {
         (**self).id()
+    }
+
+    fn sees(&self) -> bool {
+        (**self).sees()
     }
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
@@ -153,6 +165,10 @@ pub fn messages_of(request: &Request) -> Messages {
         .iter()
         .find_map(|message| match message {
             Message::User(UserContent::Text(text)) => Some(text.clone()),
+            Message::User(UserContent::Parts(parts)) => parts.iter().find_map(|part| match part {
+                Part::Text(text) => Some(text.clone()),
+                Part::Image { .. } => None,
+            }),
             _ => None,
         })
         .unwrap_or_default();
@@ -225,6 +241,7 @@ pub struct ScriptedModel {
     requests: Mutex<Vec<Request>>,
     /// What every call reserves from a job's budget.
     ceiling: f64,
+    sees: bool,
 }
 
 impl ScriptedModel {
@@ -237,7 +254,14 @@ impl ScriptedModel {
             respond: Box::new(respond),
             requests: Mutex::new(Vec::new()),
             ceiling: 0.0,
+            sees: false,
         }
+    }
+
+    /// One that can be asked about pictures.
+    pub fn seeing(mut self) -> Self {
+        self.sees = true;
+        self
     }
 
     /// Price every call like a paid route whose calls cost at most `usd`.
@@ -282,6 +306,10 @@ impl TranslationModel for ScriptedModel {
 
     fn ceiling_usd(&self, _request: &Request) -> f64 {
         self.ceiling
+    }
+
+    fn sees(&self) -> bool {
+        self.sees
     }
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
@@ -401,6 +429,10 @@ pub fn echo(messages: &Messages) -> Reply {
 impl<T: TranslationModel + ?Sized> TranslationModel for Arc<T> {
     fn id(&self) -> String {
         (**self).id()
+    }
+
+    fn sees(&self) -> bool {
+        (**self).sees()
     }
 
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {

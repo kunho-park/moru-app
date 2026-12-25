@@ -676,7 +676,8 @@ impl Workbench {
         .ok_or(Unshared::Unnamed)?;
         let web = self.web_client(self.web_token().await?)?;
         let held = stamp(job)?;
-        let done = moru_runtime::publish_map(job, name, &web, &CancellationToken::new()).await?;
+        let cancel = CancellationToken::new();
+        let done = moru_runtime::publish_map(job, self.fonts(), name, &web, &cancel).await?;
         let mut publication = Publication {
             url: self.map_page(&done.receipt.url)?.to_string(),
             pack_id: done.receipt.translation_id,

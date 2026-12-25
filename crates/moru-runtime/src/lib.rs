@@ -8,6 +8,7 @@ mod map;
 pub mod mods;
 mod mojang;
 pub mod originals;
+pub mod pictures;
 
 use std::path::{Path, PathBuf};
 

@@ -25,6 +25,11 @@ use crate::translated::RefusedRow;
 pub const ROWS_ROOT: &str = "level.dat!/";
 /// The list whose rows are judged together: see [`conflicts`].
 pub const NAMES: &str = "level.dat!/names";
+/// The list of the words in pictures, which no scan has: whoever reads them
+/// calls each `<picture>.<number>`, by [`MapPicture::id`].
+///
+/// [`MapPicture::id`]: super::pictures::MapPicture::id
+pub const PICTURES: &str = "level.dat!/pictures";
 
 /// Names the game itself gives a meaning to.
 const GAME_NAMES: [&str; 5] = ["Dinnerbone", "Grumm", "jeb_", "Toast", "Johnny"];

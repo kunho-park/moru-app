@@ -1,12 +1,15 @@
 //! `moru map`: what a map shows and where, and translations of maps to share
 //! without them.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
+use moru_core::cause::at;
 use moru_core::scanner::Scanner;
-use moru_core::world::patch;
+use moru_core::world::{patch, pictures};
+use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
 use serde_json::json;
 
@@ -25,6 +28,15 @@ pub enum MapCommand {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+    },
+    /// Write the pictures on the map's map items into a folder: each as
+    /// `<id>.png`, and where they hang as `pictures.json`.
+    Pictures {
+        /// A world folder, or the zip a map is shared as.
+        map: PathBuf,
+        /// The folder for them, made when it is not there.
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Write a job's translation without the map, for others who have it.
     Patch {
@@ -53,14 +65,15 @@ pub enum MapCommand {
 pub fn run(command: MapCommand) -> Result<ExitCode, String> {
     match command {
         MapCommand::Scenes { map, source, json } => scenes(&map, &source, json),
+        MapCommand::Pictures { map, out } => write_pictures(&map, &out),
         MapCommand::Patch {
             job,
             data_dir: data,
             out,
         } => {
-            let job = JobDir::open(&data_dir(data.as_deref())?.join("jobs"), &job)
-                .map_err(|error| error.to_string())?;
-            let written = moru_runtime::map_patch(&job, &out)?;
+            let data = data_dir(data.as_deref())?;
+            let job = JobDir::open(&data.join("jobs"), &job).map_err(|error| error.to_string())?;
+            let written = moru_runtime::map_patch(&job, FontShelf::of(&data), &out)?;
             crate::print_withheld(&written.withheld);
             crate::print_json(&json!(written));
             Ok(ExitCode::SUCCESS)
@@ -79,6 +92,27 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn write_pictures(map: &Path, out: &Path) -> Result<ExitCode, String> {
+    let found = pictures::pictures(map)?;
+    fs::create_dir_all(out).map_err(|error| at(out.display(), error).to_string())?;
+    let write = |name: String, bytes: &[u8]| {
+        let path = out.join(name);
+        fs::write(&path, bytes).map_err(|error| at(path.display(), error).to_string())
+    };
+    let mut listed = Vec::with_capacity(found.len());
+    for (picture, pixels) in &found {
+        write(format!("{}.png", picture.id), &pixels.png()?)?;
+        listed.push(json!(picture));
+    }
+    let listed = json!(listed);
+    write(
+        "pictures.json".to_owned(),
+        format!("{listed:#}\n").as_bytes(),
+    )?;
+    crate::print_json(&listed);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn scenes(map: &Path, source: &str, as_json: bool) -> Result<ExitCode, String> {

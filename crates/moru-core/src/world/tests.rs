@@ -3,6 +3,7 @@
 mod files;
 mod hostile;
 mod patch;
+mod pictures;
 mod pieces;
 mod resources;
 mod sample;
@@ -81,7 +82,8 @@ fn copy_to<F: Fn(&str, &str) -> Option<String>>(
     translation: F,
 ) -> Copied {
     let files = outputs(&scan(source), translation);
-    translate(source, &files, &out.join(name), "en_us", "ko_kr", &|_| ()).unwrap()
+    let destination = out.join(name);
+    translate(source, &files, &[], &destination, "en_us", "ko_kr", &|_| ()).unwrap()
 }
 
 /// The keys of the rows a copy refused, each with its one reason.
@@ -2489,8 +2491,16 @@ fn a_copy_never_replaces_anything_nor_goes_into_its_source() {
     let world = castle();
     let files = outputs(&scan(&world.root), |_, text| Some(loud(text)));
     let refused = |destination: &Path| {
-        let error =
-            translate(&world.root, &files, destination, "en_us", "ko_kr", &|_| ()).unwrap_err();
+        let error = translate(
+            &world.root,
+            &files,
+            &[],
+            destination,
+            "en_us",
+            "ko_kr",
+            &|_| (),
+        )
+        .unwrap_err();
         assert!(error.starts_with("world-destination:"), "{error}");
     };
     let taken = world.out.join("taken");
@@ -2825,6 +2835,7 @@ fn a_world_open_in_minecraft_is_neither_read_nor_copied() {
     let error = translate(
         &world.root,
         &files,
+        &[],
         &world.out.join("copy"),
         "en_us",
         "ko_kr",

@@ -1,10 +1,10 @@
-//! The calls a job makes before its rows, the brief and the settling of
-//! names: they wait for a slot, slow down, warm a cache and stop the way a
-//! lane's do.
+//! The calls a job makes before its rows, the reading of its pictures, the
+//! brief and the settling of names: they wait for a slot, slow down, warm a
+//! cache and stop the way a lane's do.
 
 use std::sync::{Mutex, PoisonError};
 
-use moru_llm::StopReason;
+use moru_llm::{Message, Part, Request, StopReason, UserContent};
 
 use crate::budget::{Role, RunModel};
 use crate::job::{JobControl, JobDir, Pause, UsageTotals};
@@ -89,9 +89,29 @@ impl<'a> Caller<'a> {
     /// One answer. `Err` when this call gave none and another may; `None`
     /// when the job stopped first.
     pub async fn ask(&self, messages: &Messages) -> Option<Result<String, String>> {
+        self.answered(&self.request(messages)).await
+    }
+
+    /// [`Self::ask`] about `picture`, for a model that sees.
+    pub async fn ask_about(
+        &self,
+        messages: &Messages,
+        picture: &Part,
+    ) -> Option<Result<String, String>> {
+        let mut request = self.request(messages);
+        let parts = vec![Part::Text(messages.user.clone()), picture.clone()];
+        request.messages = vec![Message::User(UserContent::Parts(parts))];
+        self.answered(&request).await
+    }
+
+    fn request(&self, messages: &Messages) -> Request {
+        model::request(&self.model_id, messages, &self.job.record.id)
+    }
+
+    async fn answered(&self, request: &Request) -> Option<Result<String, String>> {
         let mut passed = self.limiter.passed();
         loop {
-            match self.sent(messages).await? {
+            match self.sent(request).await? {
                 Ok(text) => return Some(Ok(text)),
                 Err(CallError::Transport {
                     message, reached, ..
@@ -125,7 +145,7 @@ impl<'a> Caller<'a> {
     }
 
     /// The call once, in its turn and at the pace a busy provider asks for.
-    async fn sent(&self, messages: &Messages) -> Option<Result<String, CallError>> {
+    async fn sent(&self, request: &Request) -> Option<Result<String, CallError>> {
         if self.control.is_stopping() {
             return None;
         }
@@ -145,7 +165,7 @@ impl<'a> Caller<'a> {
             let answer = tokio::select! {
                 biased;
                 () = self.control.cancelled() => Err(CallError::Aborted),
-                answer = self.call(messages) => answer,
+                answer = self.call(request) => answer,
             };
             let Err(CallError::Transport {
                 rate_limited: true,
@@ -175,9 +195,8 @@ impl<'a> Caller<'a> {
         }
     }
 
-    async fn call(&self, messages: &Messages) -> Result<String, CallError> {
-        let request = model::request(&self.model_id, messages, &self.job.record.id);
-        let message = self.model.get().complete(&request).await;
+    async fn call(&self, request: &Request) -> Result<String, CallError> {
+        let message = self.model.get().complete(request).await;
         self.warmup.open();
         // The meter journaled the call's attempts; show the total.
         (self.events)(&LaneEvent::Usage {

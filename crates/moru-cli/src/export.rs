@@ -395,6 +395,7 @@ fn run_manifest(
         let copied = world::translate(
             Path::new(&config.modpack_root),
             &files,
+            &[],
             &desktop_inputs::save_path(requested_out)?,
             &config.source_locale,
             &config.target_locale,

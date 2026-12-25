@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use moru_runtime::PackName;
+use moru_runtime::pictures::FontShelf;
 use moru_translate::JobDir;
 use moru_web_client::{CancellationToken, DesktopToken, PackMetadata, WebClient};
 
@@ -31,7 +32,8 @@ pub struct PublishArgs {
 }
 
 pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
-    let root = crate::glossary::data_dir(args.data_dir.as_deref())?.join("jobs");
+    let data = crate::glossary::data_dir(args.data_dir.as_deref())?;
+    let root = data.join("jobs");
     let job = JobDir::open(&root, &args.job).map_err(|e| e.to_string())?;
     let token = if args.token_stdin {
         let mut value = String::new();
@@ -56,7 +58,13 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
             version: args.modpack_version,
         };
         let done = rt
-            .block_on(moru_runtime::publish_map(&job, map, &web, &cancel))
+            .block_on(moru_runtime::publish_map(
+                &job,
+                FontShelf::of(&data),
+                map,
+                &web,
+                &cancel,
+            ))
             .map_err(|error| error.to_string())?;
         (serde_json::json!(done.receipt), done.withheld)
     } else {

@@ -815,6 +815,15 @@ impl TranslationModel for ApprovedClient {
         }
     }
 
+    fn sees(&self) -> bool {
+        match self {
+            Self::Http { client, .. } => client.model().accepts_images(),
+            Self::Codex(client) => client.model().accepts_images(),
+            // These connections take only text.
+            Self::ChatGpt(_) | Self::ClaudeCode(_) => false,
+        }
+    }
+
     /// Slow mode's endpoint: an API key on Anthropic's or OpenAI's own route.
     fn batches(&self) -> Option<Arc<dyn moru_translate::RemoteBatches>> {
         match self {

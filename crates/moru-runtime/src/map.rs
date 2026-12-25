@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use moru_core::output::{FileOutput, RefusedRow};
 use moru_core::scanner::Scanner;
 use moru_core::world::patch::{self, Applied, Patch};
-use moru_core::world::{self, Copied, Left, MapInfo};
+use moru_core::world::pictures::MapTile;
+use moru_core::world::{self, Copied, Left, MapInfo, PICTURES};
+use moru_translate::pictures::Readings;
 use moru_translate::review::{Review, ReviewFilter, ReviewRow, Withheld};
 use moru_translate::{JobDir, LaneFile, lane_files, scope};
 use moru_web_client::{
@@ -18,6 +20,7 @@ use moru_web_client::{
 use serde::Serialize;
 
 use crate::deliver::{Names, PackName, PublishError, listed_cost, still_approved};
+use crate::pictures::{self, FontShelf, Gallery};
 
 /// A translated copy of a job's map.
 #[derive(Debug, Serialize)]
@@ -27,6 +30,8 @@ pub struct MapExport {
     pub changed: usize,
     /// Texts that differ, each counted once.
     pub translated: usize,
+    /// Pictures with their words translated.
+    pub pictures: usize,
     /// Rows the copy goes without, to fix in review.
     pub withheld: Withheld,
     /// Texts the map keeps whatever is translated.
@@ -43,6 +48,8 @@ pub struct MapPatch {
     pub fingerprint: String,
     /// Translated rows in it.
     pub rows: usize,
+    /// Pictures with their words translated.
+    pub pictures: usize,
     pub bytes: u64,
     /// Rows it goes without, to fix in review.
     pub withheld: Withheld,
@@ -60,6 +67,10 @@ pub struct MapPatched {
     pub unmatched: usize,
     /// Rows of the map the patch says nothing about.
     pub missing: usize,
+    /// Map items that got a new picture.
+    pub pictures: usize,
+    /// Pictures of the patch the map has no place for.
+    pub pictures_unmatched: usize,
     /// Rows whose translation the map can't take.
     pub refused: Vec<RefusedRow>,
     /// Texts the map keeps whatever is translated.
@@ -93,9 +104,10 @@ fn placed(destination: &Path, target: &str, map: &PackName, zip: bool) -> PathBu
 /// Write the job's map with its reviewed translation to `destination`, a zip
 /// when its name ends in `.zip` and a world folder otherwise. Nothing may be
 /// there yet, except a folder that is no world: that gets the copy in it. The
-/// map itself is only read.
+/// map itself is only read. `fonts` are for the words in its pictures.
 pub fn export_map(
     job: &JobDir,
+    fonts: FontShelf<'_>,
     destination: &Path,
     wrote: &(dyn Fn(&str) + Sync),
 ) -> Result<MapExport, String> {
@@ -103,10 +115,17 @@ pub fn export_map(
     let source = Path::new(&record.modpack);
     let name = PackName::folder(job);
     let destination = placed(destination, &record.target, &name, source.is_file());
-    let (files, mut withheld) = {
-        let read = Translated::read(job)?;
-        (read.files, read.withheld)
-    };
+    let Translated {
+        files,
+        mut withheld,
+        readings,
+        ..
+    } = Translated::read(job)?;
+    let Drawings {
+        tiles,
+        count,
+        undrawn,
+    } = Drawings::of(job, readings, &files, fonts)?;
     let Copied {
         path,
         changed,
@@ -117,16 +136,18 @@ pub fn export_map(
     } = world::translate(
         source,
         &files,
+        &tiles,
         &destination,
         &record.source,
         &record.target,
         wrote,
     )?;
-    withheld.extend(&files, refused, Vec::new());
+    withheld.extend(&files, [refused, undrawn].concat(), Vec::new());
     Ok(MapExport {
         path,
         changed,
         translated,
+        pictures: count,
         withheld,
         left,
         dropped,
@@ -147,6 +168,7 @@ pub struct MapPublication {
 /// never the map or a text of it.
 pub async fn publish_map(
     job: &JobDir,
+    fonts: FontShelf<'_>,
     map: PackName,
     web: &WebClient,
     cancel: &CancellationToken,
@@ -157,14 +179,19 @@ pub async fn publish_map(
         .ok_or_else(|| "invalid job directory".to_owned())?
         .to_owned();
     let approved = job.record.clone();
+    let (data, offline) = (fonts.data.to_owned(), fonts.offline);
     let staging = tokio::task::spawn_blocking(move || {
+        let fonts = FontShelf {
+            data: &data,
+            offline,
+        };
         let job = still_approved(&root, &approved)?;
         // Read first: a change made meanwhile makes the receipt look older,
         // never newer than what went up.
         let revision = Review::new(&job).revision().map_err(|e| e.to_string())?;
         let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = folder.path().join("map.moru-map");
-        let patch = write_patch(&job, Some(&map.name), &path)?;
+        let patch = write_patch(&job, fonts, Some(&map.name), &path)?;
         let record = &job.record;
         let metadata = MapMetadata {
             map_name: map.name,
@@ -199,32 +226,56 @@ pub async fn publish_map(
 
 /// Write the reviewed translation of the job's map to the new file
 /// `destination`, usually a `.moru-map`: see [`moru_core::world::patch`].
-pub fn map_patch(job: &JobDir, destination: &Path) -> Result<MapPatch, String> {
-    write_patch(job, None, destination)
+pub fn map_patch(
+    job: &JobDir,
+    fonts: FontShelf<'_>,
+    destination: &Path,
+) -> Result<MapPatch, String> {
+    write_patch(job, fonts, None, destination)
 }
 
 /// [`map_patch`] for a map called `name`, or else by its folder.
-fn write_patch(job: &JobDir, name: Option<&str>, destination: &Path) -> Result<MapPatch, String> {
+fn write_patch(
+    job: &JobDir,
+    fonts: FontShelf<'_>,
+    name: Option<&str>,
+    destination: &Path,
+) -> Result<MapPatch, String> {
     let record = &job.record;
     let Translated {
         info,
         mut files,
         mut withheld,
+        readings,
     } = Translated::read(job)?;
     let refused = take_refused(&mut files);
-    withheld.extend(&files, refused, Vec::new());
+    let Drawings {
+        tiles,
+        mut count,
+        undrawn,
+    } = Drawings::of(job, readings, &files, fonts)?;
+    withheld.extend(&files, [refused, undrawn].concat(), Vec::new());
     // Whoever takes the patch reads it: a server or a file of this computer
     // that translated stays unnamed.
     let model = PublicModel::new(&record.model).ok();
-    let patch = Patch::new(
+    let mut patch = Patch::new(
         name.unwrap_or(&info.name),
         info.release.as_deref(),
         &info.fingerprint,
         (&record.source, &record.target),
         model.as_ref().map(PublicModel::as_str),
         &files,
-    )?;
-    let bytes = patch.write()?;
+    )?
+    .with_pictures(Path::new(&record.modpack), &tiles)?;
+    let bytes = match patch.write() {
+        // The text matters more than what hangs on the walls.
+        Err(error) if !patch.pictures.is_empty() && error.starts_with("patch-large") => {
+            patch.pictures.clear();
+            count = 0;
+            patch.write()?
+        }
+        bytes => bytes?,
+    };
     let failed = |error| format!("world-destination: {}: {error}", destination.display());
     let folder = match destination.parent() {
         Some(folder) if !folder.as_os_str().is_empty() => folder,
@@ -242,6 +293,7 @@ fn write_patch(job: &JobDir, name: Option<&str>, destination: &Path) -> Result<M
     Ok(MapPatch {
         path: destination.to_owned(),
         rows: patch.translated(),
+        pictures: count,
         fingerprint: info.fingerprint,
         bytes: bytes.len() as u64,
         withheld,
@@ -310,6 +362,8 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
         copied,
         unmatched,
         missing,
+        pictures,
+        pictures_unmatched,
         ..
     } = patch::apply(map, &patch, &destination)?;
     Ok(MapPatched {
@@ -318,6 +372,8 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
         translated: copied.translated,
         unmatched,
         missing,
+        pictures,
+        pictures_unmatched,
         refused: copied.refused,
         left: copied.left,
         dropped: copied.dropped,
@@ -329,6 +385,7 @@ struct Translated {
     info: MapInfo,
     files: Vec<FileOutput>,
     withheld: Withheld,
+    readings: Readings,
 }
 
 impl Translated {
@@ -337,7 +394,10 @@ impl Translated {
         let scan = Scanner::new(&record.source, &record.target, &[])
             .scan(Path::new(&record.modpack))
             .map_err(|error| error.to_string())?;
-        let (lanes, unsupported) = lane_files(&scan, record.options.minecraft_version.as_deref());
+        let (mut lanes, unsupported) =
+            lane_files(&scan, record.options.minecraft_version.as_deref());
+        let readings = Readings::load(job).map_err(|error| error.to_string())?;
+        lanes.extend(readings.files(&record.source, &record.target));
         let mut parted = scope::part(
             &scan.mods,
             &record.target,
@@ -356,7 +416,44 @@ impl Translated {
             info,
             files,
             withheld,
+            readings,
         })
+    }
+}
+
+/// A job's pictures with their translation in them.
+#[derive(Default)]
+struct Drawings {
+    tiles: Vec<MapTile>,
+    /// How many pictures these are.
+    count: usize,
+    /// Rows whose words are not in their picture.
+    undrawn: Vec<RefusedRow>,
+}
+
+impl Drawings {
+    fn of(
+        job: &JobDir,
+        readings: Readings,
+        files: &[FileOutput],
+        fonts: FontShelf<'_>,
+    ) -> Result<Self, String> {
+        let mut drawings = Self::default();
+        if let Some(patch) = pictures::shared_patch(job)? {
+            (drawings.tiles, _) = patch.tiles(Path::new(&job.record.modpack))?;
+            drawings.count = pictures::painted(job)?.len();
+        }
+        let rows = files.iter().find(|file| file.source_path == PICTURES);
+        let Some(rows) = rows.filter(|rows| !rows.fresh.is_empty()) else {
+            return Ok(drawings);
+        };
+        let text = |key: &str| rows.fresh.get(key).map(String::as_str);
+        for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
+            drawings.count += usize::from(!drawn.tiles.is_empty());
+            drawings.tiles.extend(drawn.tiles);
+            drawings.undrawn.extend(drawn.left);
+        }
+        Ok(drawings)
     }
 }
 

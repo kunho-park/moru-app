@@ -248,6 +248,11 @@ impl TranslationModel for FallbackModel {
         self.ids[0].clone()
     }
 
+    /// Every member: any of them may be the one that answers.
+    fn sees(&self) -> bool {
+        self.members.iter().all(|member| member.sees())
+    }
+
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
         Box::pin(async move {
             let mut index = self.active.load(Ordering::Acquire);

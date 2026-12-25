@@ -89,6 +89,10 @@ impl Node for At<'_> {
         self.value.is_true()
     }
 
+    fn number(self) -> Option<i64> {
+        self.value.number()
+    }
+
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()> {
         let map = self.map;
         Node::members(self.value, &mut |key, value| visit(key, At { value, map }))

@@ -12,6 +12,7 @@ use moru_core::scene::Scene;
 use moru_core::world::MapInfo;
 use moru_translate::job::now_ms;
 use moru_translate::model::fallback::ModelSwitch;
+use moru_translate::pictures::Drawn;
 use moru_translate::review::{
     ManualEdit, RetranslateFailure, Review, ReviewBatch, ReviewFilter, ReviewPreview, ReviewRow,
     RowId, Withheld,
@@ -91,6 +92,9 @@ pub struct ScanSummary {
     left_out: LeftView,
     /// What a map holds, when one was scanned.
     map: Option<MapInfo>,
+    /// Pictures on its walls; which of them have words shows once a model
+    /// looked at them.
+    pictures: usize,
 }
 
 /// How far a scan is, and the files with text it found so far.
@@ -179,6 +183,8 @@ pub(crate) struct Scan {
     pub(crate) map: Option<MapInfo>,
     /// Where a map's rows show.
     scenes: Vec<Scene>,
+    /// What hangs on a map's walls and may have words in it.
+    pictures: Vec<Drawn>,
     lines: Lines,
 }
 
@@ -213,8 +219,17 @@ impl Scan {
             .manual_review()
             .map(|(path, note)| format!("{path}: {note}"))
             .collect();
+        // A map is worth translating without them.
+        let pictures = scan.map.as_ref().map(|map| {
+            let drawn = moru_runtime::pictures::drawn(Path::new(&scan.modpack_path), &map.name);
+            drawn.unwrap_or_else(|error| {
+                moru_core::warn!("looking for the pictures of a map: {error}");
+                Vec::new()
+            })
+        });
         let mut scanned = Self {
             files,
+            pictures: pictures.unwrap_or_default(),
             unsupported,
             manual_review,
             version,
@@ -292,6 +307,7 @@ impl Workbench {
                 left_out: (&scan.left_out).into(),
                 scope: scanned.scope.clone(),
                 map: scan.map.clone(),
+                pictures: scan.pictures.len(),
             };
             *lock(&this.0.scanned) = Some(scanned);
             Ok(summary)
@@ -693,7 +709,7 @@ pub(crate) fn pair(source: String, target: String) -> Result<LangPair, String> {
 }
 
 fn require_files(scan: &Scan) -> Result<(), String> {
-    if !scan.files.iter().any(|file| !file.source.is_empty()) {
+    if !scan.files.iter().any(|file| !file.source.is_empty()) && scan.pictures.is_empty() {
         return Err(if scan.left.is_empty() {
             "nothing-to-translate: Nothing in this pack is in the source language."
         } else {

@@ -40,6 +40,10 @@ impl<M: TranslationModel> TranslationModel for Probe<M> {
         self.member.id()
     }
 
+    fn sees(&self) -> bool {
+        self.member.sees()
+    }
+
     fn complete<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, AssistantMessage> {
         Box::pin(async move {
             if !self.control.is_trying() {

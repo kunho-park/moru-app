@@ -262,6 +262,8 @@ pub enum WorkerStage {
     Unchanged,
     /// The job's label rules, settled before the first wave.
     Rules,
+    /// Reading a picture; the call's key is how its rows begin.
+    Pictures,
     /// Getting to know the pack before the first row.
     Brief,
     /// Settling the vocabulary.
@@ -455,6 +457,8 @@ pub enum LaneEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    /// Reading what is drawn into pictures: [`crate::pictures`].
+    Pictures,
     /// Getting to know the pack: [`crate::brief`].
     Brief,
     /// Settling the vocabulary.

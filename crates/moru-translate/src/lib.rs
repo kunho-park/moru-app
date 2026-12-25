@@ -29,6 +29,7 @@ pub mod lane;
 pub mod limiter;
 mod limits;
 pub mod model;
+pub mod pictures;
 pub mod previous;
 pub mod prompt;
 mod result;
@@ -57,8 +58,8 @@ pub use lane::{
 pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use result::finished_files;
 pub use run::{
-    Crew, JobGlossary, JobRun, PackFacts, TermsRun, WholeRun, export, file_outputs, lane_files,
-    run_job, run_job_with_terms, run_whole_job,
+    Crew, JobGlossary, JobRun, PackFacts, Pictures, TermsRun, WholeRun, export, file_outputs,
+    lane_files, run_job, run_job_with_terms, run_whole_job,
 };
 pub use scope::{LeftOut, Scope, TextKind};
 pub use slow::{Item, RemoteBatches};

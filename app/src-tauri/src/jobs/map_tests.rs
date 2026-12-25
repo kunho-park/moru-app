@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use moru_runtime::pictures::FontShelf;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -171,7 +172,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         assert_eq!(
             after["copy"],
             json!({"directory": path_text(&beside), "path": path_text(&beside), "zip": false,
-                "behind": false})
+                "pictures": 0, "behind": false})
         );
         assert_eq!(
             (&after["files"]["state"], &after["share"]["state"]),
@@ -293,7 +294,9 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
         assert_eq!(done.state, JobState::Completed);
         assert!(!server.take_lines().contains("Open the map"));
         let job = wb.open_job(&id).unwrap();
-        let copy = moru_runtime::export_map(&job, &root.join("before"), &|_| ()).unwrap();
+        let copy =
+            moru_runtime::export_map(&job, FontShelf::of(&root), &root.join("before"), &|_| ())
+                .unwrap();
         assert_eq!(copy.withheld.rows.len(), 1);
         assert_eq!(
             copy.withheld.rows[0].reasons[0],
@@ -314,7 +317,9 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
         assert_eq!(behind(&id), true);
         let placed = wb.take_step(id.clone(), FinishStep::Place, false).await;
         assert_eq!(json!(placed.unwrap().after)["copy"]["behind"], false);
-        let copy = moru_runtime::export_map(&job, &root.join("after"), &|_| ()).unwrap();
+        let copy =
+            moru_runtime::export_map(&job, FontShelf::of(&root), &root.join("after"), &|_| ())
+                .unwrap();
         assert!(copy.withheld.is_empty(), "{:?}", copy.withheld);
         assert_eq!(
             fs::read_to_string(copy.path.join(FUNCTION)).unwrap(),

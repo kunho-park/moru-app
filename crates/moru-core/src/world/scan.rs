@@ -6,8 +6,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
+use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, bytes};
 use serde::Serialize;
 
 use super::document::{Edits, Text};
@@ -16,7 +17,7 @@ use super::nbt::Tag;
 use super::patch::mark;
 use super::place::{Started, Step};
 use super::plan::{FoundIn, Left, Plan, Reason, Settings, SiteRef, Source};
-use super::region::{self, Unread};
+use super::region::{self, Slot, Unread};
 use super::resources::Resources;
 use super::save::{Held, Reader, Save, SaveFile};
 use super::scenes;
@@ -138,7 +139,7 @@ pub(super) struct Scanned {
 }
 
 /// The dimension a region file belongs to, as its rows are listed.
-fn dimension(path: &str) -> Option<(String, (i64, i64))> {
+pub(super) fn dimension(path: &str) -> Option<(String, (i64, i64))> {
     let (folder, name) = path.rsplit_once('/')?;
     let at = region::region_at(name)?;
     let (parent, kind) = folder.rsplit_once('/').unwrap_or(("", folder));
@@ -548,6 +549,8 @@ struct Read {
     found: Vec<FoundIn>,
     /// Of the text play doesn't change: see [`Scanned::marks`].
     marks: BTreeSet<u128>,
+    /// See [`Found::maps`].
+    maps: BTreeSet<Option<i32>>,
     touched: Vec<Touched>,
     unreadable: Unreadable,
     regions: usize,
@@ -559,6 +562,7 @@ impl Read {
     fn add(&mut self, other: Read) {
         self.found.extend(other.found);
         self.marks.extend(other.marks);
+        self.maps.extend(other.maps);
         self.touched.extend(other.touched);
         self.unreadable.add(other.unreadable);
         self.regions += other.regions;
@@ -567,6 +571,7 @@ impl Read {
     }
 
     fn keep(&mut self, document: &Document, path: &str, found: Found, chunks: Vec<usize>) {
+        self.maps.extend(&found.maps);
         if matches!(document.kind, Kind::Region { .. }) {
             let commands = found.commands.iter();
             let commands = commands.filter(|command| !command.says.is_empty());
@@ -723,19 +728,7 @@ pub(super) fn scan<O: Observer>(
         .map_init(
             || save.reader(),
             |reader, listed| {
-                observer.check()?;
-                let read = match &listed.kind {
-                    Some((kind, area)) => {
-                        let document = Document {
-                            file: listed.file,
-                            member: None,
-                            kind: *kind,
-                            area: area.clone(),
-                        };
-                        file(save, reader, document, observer)?
-                    }
-                    None => pack(save, reader, listed.file, observer)?,
-                };
+                let read = listed.read(save, reader, observer)?;
                 observer.advance();
                 tally.add(size(listed));
                 Ok::<_, ControlledScanError>(read)
@@ -756,7 +749,8 @@ pub(super) fn scan<O: Observer>(
                 kind: member.kind,
                 area: "resources".to_owned(),
             };
-            if !one(&mut all, &document, path, save.version, &member.bytes) {
+            let version = save.version;
+            if !one(&mut all, &document, path, version, &member.bytes, observer) {
                 let full = crate::archive::member_path(path, &member.name);
                 all.unreadable.files.push(full);
             }
@@ -784,6 +778,67 @@ pub(super) fn scan<O: Observer>(
     })
 }
 
+/// Looks only at what mentions a map item.
+struct MapItems;
+
+impl Observer for MapItems {
+    const PAIR_ONLY: bool = false;
+
+    fn wants(&self, bytes: &[u8]) -> bool {
+        // By its ID, which was the number 358 before Java 1.8, or by the
+        // number it has among map items, where an item is there already.
+        static MENTION: LazyLock<bytes::Regex> = LazyLock::new(|| {
+            let mention = r#"(?-u)filled_map|map_id|\bmap\\*["']?\s*:|\.map\b|\x02\x00\x02id\x01\x66|\b358\b"#;
+            bytes::Regex::new(mention).expect("a valid regex")
+        });
+        MENTION.is_match(bytes)
+    }
+}
+
+/// The map items a player can come by in the save, by number: what lies in
+/// it, and what its commands and data packs show or give out. `None` stands
+/// for any, picked while the map is played.
+pub(super) fn map_items(save: &Save) -> Result<BTreeSet<Option<i32>>, String> {
+    let mut documents = documents(save);
+    documents.retain(|listed| match listed.kind {
+        // Players may have made what they have on them.
+        Some((Kind::Level | Kind::Player | Kind::Map, _)) => false,
+        _ => !listed.off,
+    });
+    let reads: Vec<Read> = documents
+        .par_iter()
+        .map_init(
+            || save.reader(),
+            |reader, listed| listed.read(save, reader, &MapItems),
+        )
+        .collect::<Result<_, _>>()
+        .map_err(|error: ControlledScanError| error.to_string())?;
+    Ok(reads.into_iter().flat_map(|read| read.maps).collect())
+}
+
+impl Listed {
+    fn read<O: Observer>(
+        &self,
+        save: &Save,
+        reader: &mut Reader<'_>,
+        observer: &O,
+    ) -> Result<Read, ControlledScanError> {
+        observer.check()?;
+        match &self.kind {
+            Some((kind, area)) => {
+                let document = Document {
+                    file: self.file,
+                    member: None,
+                    kind: *kind,
+                    area: area.clone(),
+                };
+                file(save, reader, document, observer)
+            }
+            None => pack(save, reader, self.file, observer),
+        }
+    }
+}
+
 fn file<O: Observer>(
     save: &Save,
     reader: &mut Reader<'_>,
@@ -802,14 +857,22 @@ fn file<O: Observer>(
         return region_file(save, reader, document, at, &bytes, observer);
     }
     read.documents = 1;
-    if !one(&mut read, &document, path, save.version, &bytes) {
+    let version = save.version;
+    if !one(&mut read, &document, path, version, &bytes, observer) {
         read.unreadable.files.push(path.clone());
     }
     Ok(read)
 }
 
 /// Read a document that isn't a region file; `false` when it can't be.
-fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[u8]) -> bool {
+fn one(
+    read: &mut Read,
+    document: &Document,
+    path: &str,
+    version: i32,
+    bytes: &[u8],
+    observer: &impl Observer,
+) -> bool {
     let own = document.member.as_ref().map(|(_, member)| member.as_str());
     let piece = Piece {
         kind: document.kind,
@@ -820,13 +883,17 @@ fn one(read: &mut Read, document: &Document, path: &str, version: i32, bytes: &[
     if document.kind == Kind::Function {
         read.marks.insert(mark(b"func", bytes));
     }
+    let visit = |bytes: &[u8]| match observer.wants(bytes) {
+        true => piece.visit(bytes, None).map(|(found, _)| found),
+        false => Ok(Found::default()),
+    };
     let visited = if is_nbt(document.kind) {
-        unpack(bytes).and_then(|(_, nbt)| piece.visit(&nbt, None))
+        unpack(bytes).and_then(|(_, nbt)| visit(&nbt))
     } else {
-        piece.visit(bytes, None)
+        visit(bytes)
     };
     match visited {
-        Ok((found, _)) => {
+        Ok(found) => {
             read.keep(document, path, found, Vec::new());
             true
         }
@@ -844,50 +911,33 @@ fn region_file<O: Observer>(
 ) -> Result<Read, ControlledScanError> {
     let path = &save.files[document.file].path;
     let slots = region::slots(bytes);
+    let chunks = chunks(reader, path, at, bytes, &slots, |chunk, nbt| {
+        observer.check()?;
+        let piece = Piece {
+            kind: document.kind,
+            path,
+            version: save.version,
+            id: SiteId {
+                chunk,
+                ..document.id()
+            },
+        };
+        Ok::<_, ControlledScanError>(nbt.and_then(|nbt| {
+            if !observer.wants(nbt) {
+                return Ok((chunk, Found::default()));
+            }
+            match piece.visit(nbt, None) {
+                Ok((found, _)) => Ok((chunk, found)),
+                Err(_) => Err(Unread::Damaged),
+            }
+        }))
+    })?;
     let mut read = Read {
         regions: 1,
-        chunks: slots.len(),
+        chunks: chunks.len(),
         documents: 1,
         ..Read::default()
     };
-    // Chunks too large for a record have files of their own.
-    let mut external = BTreeMap::new();
-    for slot in &slots {
-        if slot.record(bytes).is_ok_and(|record| record.external) {
-            let index = external_file(save, path, at, slot.index);
-            if let Some(data) = index.and_then(|index| reader.read(index).ok()) {
-                external.insert(slot.index, data);
-            }
-        }
-    }
-    let chunks: Vec<Result<(usize, Found), Unread>> = slots
-        .par_iter()
-        .with_min_len(16)
-        .map_init(Vec::new, |buffer, slot| {
-            observer.check()?;
-            let nbt = slot.record(bytes).and_then(|record| {
-                if record.external {
-                    let data = external.get(&slot.index).ok_or(Unread::Damaged)?;
-                    region::inflate(record.compression, data, buffer)
-                } else {
-                    record.nbt(buffer)
-                }
-            });
-            let piece = Piece {
-                kind: document.kind,
-                path,
-                version: save.version,
-                id: SiteId {
-                    chunk: slot.index,
-                    ..document.id()
-                },
-            };
-            Ok::<_, ControlledScanError>(nbt.and_then(|nbt| match piece.visit(nbt, None) {
-                Ok((found, _)) => Ok((slot.index, found)),
-                Err(_) => Err(Unread::Damaged),
-            }))
-        })
-        .collect::<Result<_, _>>()?;
     let mut all = Found::default();
     let mut touched = Vec::new();
     for chunk in chunks {
@@ -906,6 +956,43 @@ fn region_file<O: Observer>(
     }
     read.keep(&document, path, all, touched);
     Ok(read)
+}
+
+/// What `look` makes of each of these chunks of the region file at `path`: it
+/// gets the chunk's number and its NBT, or why that can't be read.
+pub(super) fn chunks<T: Send, E: Send>(
+    reader: &mut Reader<'_>,
+    path: &str,
+    at: (i64, i64),
+    bytes: &[u8],
+    slots: &[Slot],
+    look: impl Fn(usize, Result<&[u8], Unread>) -> Result<T, E> + Sync + Send,
+) -> Result<Vec<T>, E> {
+    // Chunks too large for a record have files of their own.
+    let mut external = BTreeMap::new();
+    for slot in slots {
+        if slot.record(bytes).is_ok_and(|record| record.external) {
+            let index = external_file(reader.save(), path, at, slot.index);
+            if let Some(data) = index.and_then(|index| reader.read(index).ok()) {
+                external.insert(slot.index, data);
+            }
+        }
+    }
+    slots
+        .par_iter()
+        .with_min_len(16)
+        .map_init(Vec::new, |buffer, slot| {
+            let nbt = slot.record(bytes).and_then(|record| {
+                if record.external {
+                    let data = external.get(&slot.index).ok_or(Unread::Damaged)?;
+                    region::inflate(record.compression, data, buffer)
+                } else {
+                    record.nbt(buffer)
+                }
+            });
+            look(slot.index, nbt)
+        })
+        .collect()
 }
 
 /// The `.mcc` file beside the region at `path`.
@@ -966,8 +1053,10 @@ fn pack<O: Observer>(
                     ..Read::default()
                 };
                 let full = crate::archive::member_path(path, name);
-                let bytes = read_member(archive, *member);
-                if !bytes.is_ok_and(|bytes| one(&mut read, document, path, save.version, &bytes)) {
+                let version = save.version;
+                let read_one =
+                    |bytes: Vec<u8>| one(&mut read, document, path, version, &bytes, observer);
+                if !read_member(archive, *member).is_ok_and(read_one) {
                     read.unreadable.files.push(full);
                 }
                 Ok::<_, ControlledScanError>(read)

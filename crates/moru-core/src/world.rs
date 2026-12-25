@@ -9,6 +9,7 @@ mod copy;
 mod document;
 mod flow;
 mod graph;
+mod lines;
 pub mod look;
 pub(crate) mod nbt;
 pub mod patch;
@@ -47,13 +48,15 @@ use crate::{
 use {copy::Changes, pictures::MapTile, resources::Resources, save::Save, scan::Asked};
 
 pub use copy::Copied;
+#[cfg(feature = "native")]
+pub use lines::{LinePack, pack};
 pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
 #[cfg(feature = "native")]
 pub use save::disk::{Cover, cover, holds_save, release};
 pub use save::{Storage, Stream};
 pub use scan::Unreadable;
 #[cfg(feature = "native")]
-pub(crate) use scan::drop_games_lines;
+pub(crate) use scan::{drop_games_lines, is_of_own_pack};
 pub use text::Refusal;
 
 /// What a scan tells about a map besides its rows.
@@ -67,6 +70,10 @@ pub struct MapInfo {
     pub chunks: usize,
     /// Places with text, by what holds it.
     pub sources: BTreeMap<&'static str, usize>,
+    /// Rows whose translation a resource pack alone shows: lines of the map's
+    /// language files. All others need a copy of the map, and so do lines the
+    /// map's own pack has untranslated in the language itself.
+    pub pack_rows: usize,
     pub unreadable: Unreadable,
     /// Text that stays in the source language whatever is translated.
     pub left: Vec<Left>,
@@ -96,6 +103,8 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             regions: scanned.regions,
             chunks: scanned.chunks,
             sources: scanned.plan.counts.clone(),
+            // Which of the lines are the game's own is up to the scanner.
+            pack_rows: 0,
             fingerprint: scanned.fingerprint(),
             unreadable: scanned.unreadable,
             left: scanned.plan.left,
@@ -106,7 +115,7 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             .into_iter()
             .map(|lane| (lane.path, lane.rows))
             .collect(),
-        languages: scanned.resources.languages,
+        languages: [scanned.resources.languages, scanned.resources.beside].concat(),
         scenes: scanned.scenes,
         documents: scanned.documents,
     })

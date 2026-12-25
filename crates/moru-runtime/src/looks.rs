@@ -28,8 +28,9 @@ pub struct MapLooks {
 
 impl MapLooks {
     pub fn open(job: &JobDir) -> Result<Self, String> {
+        let record = &job.record;
         Ok(MapLooks {
-            looks: Looks::open(Path::new(&job.record.modpack))?,
+            looks: Looks::open(Path::new(&record.modpack), &record.source, &record.target)?,
             texts: HashMap::new(),
             stamp: None,
         })

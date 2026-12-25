@@ -868,6 +868,11 @@ impl Plan {
         self.rows.iter().position(|row| *row == (lane, index))
     }
 
+    /// The row of a name on the sidebar.
+    pub fn scored(&self, name: &str) -> Option<RowId> {
+        self.scores.0.get(name).copied()
+    }
+
     /// The row each piece of `unit` is from where it stands at `place`, line
     /// by line and in the order `answer` gives them. `loose` as in
     /// [`Answers::of`].
@@ -1271,7 +1276,7 @@ pub(super) fn holds(path: &str, key: &str) -> Option<Holds> {
         ("signs", side) => Class::Sign(Board::of_key(side)),
         (_, "old_name") => Class::Title,
         (_, "old_prefix" | "old_suffix") => Class::Affix,
-        (_, "say" | "me" | "tell" | "teammsg" | "tm") => Class::Chat,
+        (_, "say" | "me" | "tell" | "teammsg" | "tm" | "kick") => Class::Chat,
         (_, "words") => Class::Kept,
         (_, "typed") => Class::Typed,
         (_, "line") => Class::Line,

@@ -11,20 +11,22 @@ use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use super::lines::{self, Shown};
 use super::pictures::{self, MapTile};
 use super::plan::{self, Left};
 use super::region;
-use super::resources::{is_own_font, with_letters};
+use super::resources::{is_own_font, letters_behind, with_letters};
 use super::save::{Reader, Save};
-use super::scan::{self, Kind, Piece, Scanned, Touched, beside, external_file, is_nbt};
+use super::scan::{
+    self, Keeps, Kind, Piece, Scanned, Touched, World, beside, external_file, is_nbt,
+};
 use super::text::{Answers, Unit};
 use super::visit::Found;
-use crate::archive;
+use crate::archive::{self, NewMember};
 use crate::parallel::*;
-use crate::parsers::json;
 use crate::progress::{CopyStep, Observer, Tally};
 use crate::structured::datapack::structure;
-use crate::translated::{FileOutput, RefusedRow, language_file, replace_locale_in_path};
+use crate::translated::{FileOutput, RefusedRow, replace_locale_in_path};
 
 #[cfg(feature = "native")]
 pub(super) mod disk;
@@ -169,10 +171,11 @@ fn translated(
             stage.clear()?;
             continue;
         }
-        let language = resource_pack(save, changes, texts, stage, &mut written.dropped)?;
+        let lines = resource_pack(save, changes, texts, stage, &mut written.dropped)?;
+        let (pack, lines) = lines.unzip();
         return Ok(Done {
-            changed: written.changed.into_iter().chain(language).collect(),
-            translated: scanned.plan.used(&translated, &refused),
+            changed: written.changed.into_iter().chain(pack).collect(),
+            translated: scanned.plan.used(&translated, &refused) + lines.unwrap_or(0),
             refused,
             dropped: written.dropped,
         });
@@ -235,10 +238,11 @@ fn rewrite(
                     None => None,
                 };
                 let mut refuse = |found: Found| lock(&refused).extend(found.refused);
+                let world = (save, &scanned.resources);
                 let kind = touched.first().map(|touched| touched.document.kind);
                 let written = match (touched.as_slice(), kind) {
                     (documents @ [first, ..], _) if first.document.member.is_some() => {
-                        pack(save, path, bytes, documents, answers, &mut refuse)?.map(
+                        pack(world, path, bytes, documents, answers, &mut refuse)?.map(
                             |(bytes, names)| {
                                 lock(&dropped).extend(names);
                                 vec![(path.clone(), bytes)]
@@ -246,7 +250,7 @@ fn rewrite(
                         )
                     }
                     ([region], Some(Kind::Region { at })) => {
-                        region_file(save, reader, region, at, bytes, answers, &mut refuse)?
+                        region_file(world, reader, region, at, bytes, answers, &mut refuse)?
                     }
                     (documents, _) => {
                         // A map item can have both, a picture and the names
@@ -254,7 +258,7 @@ fn rewrite(
                         let bytes = painted.as_deref().unwrap_or(&bytes);
                         let named = match documents {
                             [first, ..] => {
-                                document(save, path, bytes, first, answers, &mut refuse)?
+                                document(world, path, bytes, first, answers, &mut refuse)?
                             }
                             [] => None,
                         };
@@ -298,7 +302,8 @@ fn texts(
             continue;
         };
         let mut refuse = |found: Found| refused.extend(found.refused);
-        let new = document(save, name, &member.bytes, touched, answers, &mut refuse)?;
+        let world = (save, &scanned.resources);
+        let new = document(world, name, &member.bytes, touched, answers, &mut refuse)?;
         texts.extend(new.map(|new| (name.clone(), new)));
     }
     Ok(texts)
@@ -340,7 +345,7 @@ pub(super) fn visit(
 }
 
 fn document(
-    save: &Save,
+    (save, resources): World<'_>,
     path: &str,
     bytes: &[u8],
     touched: &Touched,
@@ -352,7 +357,8 @@ fn document(
         path,
         version: save.version,
         id: touched.document.id(),
-        looks: false,
+        resources,
+        looks: Keeps::Nothing,
     };
     if !is_nbt(piece.kind) {
         return visit(&piece, bytes, answers, refuse);
@@ -368,7 +374,7 @@ fn document(
 }
 
 fn region_file(
-    save: &Save,
+    (save, resources): World<'_>,
     reader: &mut Reader<'_>,
     touched: &Touched,
     at: (i64, i64),
@@ -382,7 +388,8 @@ fn region_file(
         path,
         version: save.version,
         id: touched.document.id(),
-        looks: false,
+        resources,
+        looks: Keeps::Nothing,
     };
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut files = Vec::new();
@@ -434,7 +441,7 @@ fn region_file(
 /// A zipped data pack with its changed members in their places, and the
 /// members it can't keep.
 fn pack(
-    save: &Save,
+    world: World<'_>,
     path: &str,
     bytes: Vec<u8>,
     documents: &[&Touched],
@@ -451,7 +458,7 @@ fn pack(
         };
         let (index, name) = (*index, name.as_str());
         let bytes = scan::read_member(&mut archive, index).map_err(unreadable)?;
-        if let Some(new) = document(save, name, &bytes, touched, answers, refuse)? {
+        if let Some(new) = document(world, name, &bytes, touched, answers, refuse)? {
             members.insert(name.to_owned(), new);
         }
     }
@@ -690,24 +697,31 @@ impl Fresh {
 }
 
 /// The world's resource pack with the target language's files in it, next to
-/// everything it had, and `texts` in place of its own. The answer is its path
-/// in the save.
+/// everything it had, and `texts` in place of its own. What a pack beside the
+/// map has goes into it too, or into a new one: the game puts the world's
+/// above all others. The answer is its path in the save, and how many lines
+/// of the language files are translated in it.
 fn resource_pack(
     save: &Save,
     changes: Changes<'_>,
     texts: BTreeMap<String, Vec<u8>>,
     stage: &dyn Stage,
     dropped: &mut BTreeSet<String>,
-) -> Result<Option<String>> {
-    let Changes {
-        files,
-        locales: (source, target),
-        ..
-    } = changes;
-    let Some(index) = scan::resources(save) else {
-        return Ok(None);
+) -> Result<Option<(String, usize)>> {
+    let Changes { files, locales, .. } = changes;
+    let (source, target) = locales;
+    let letters = letters(files.iter());
+    let mut shown = Shown::default();
+    let mut added = Vec::new();
+    for (path, mut pack) in save.beside() {
+        added.extend(shown.add(save, (&path, &mut pack), files, locales, &letters));
+    }
+
+    let own = scan::resources(save);
+    let path = match own {
+        Some(index) => save.files[index].path.as_str(),
+        None => scan::resources_path(save.version),
     };
-    let path = &save.files[index].path;
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let outputs: Vec<(&FileOutput, &str)> = files
         .iter()
@@ -717,17 +731,38 @@ fn resource_pack(
             (archive == path).then_some((file, member))
         })
         .collect();
-    let letters = letters(files);
-    if outputs.is_empty() && texts.is_empty() && letters.is_empty() {
-        return Ok(None);
-    }
-    let bytes = save.reader().read(index).map_err(unreadable)?;
+    let bytes = match own {
+        Some(_) if outputs.is_empty() && texts.is_empty() && letters.is_empty() => {
+            return Ok(None);
+        }
+        Some(index) => save.reader().read(index).map_err(unreadable)?,
+        None if shown.is_empty() => return Ok(None),
+        None => archive::write_zip(&[NewMember {
+            name: "pack.mcmeta",
+            data: &lines::about(save, target),
+            deflate: true,
+        }])
+        .map_err(unreadable)?,
+    };
     let size = bytes.len() as u64;
     // The game goes on without a pack it can't open.
     let Ok(mut pack) = scan::open_pack(bytes) else {
         return Ok(None);
     };
+    shown.go_below(&mut pack, lines::format_of(save));
+    let is_new = |file: &FileOutput, key: &str| file.source.get(key) != file.fresh.get(key);
+    let new = added.iter().flat_map(|(name, file)| {
+        let keys = file.fresh.keys();
+        keys.filter(|key| is_new(file, key) && shown.has(name, key))
+    });
+    let mut count = new.count();
+    let Shown { mut lines, fonts } = shown;
     let mut contents = texts;
+    if let Some(behind) = letters_behind(save.version) {
+        let fonts = fonts.into_iter();
+        let fonts = fonts.filter(|name| pack.index_for_name(name).is_none());
+        contents.extend(fonts.map(|name| (name, behind.clone().into_bytes())));
+    }
     let fonts: Vec<(usize, String)> = (0..pack.len())
         .filter_map(|index| {
             let name = pack.name_for_index(index)?.ok()?;
@@ -741,27 +776,25 @@ fn resource_pack(
         let new = font.and_then(|font| with_letters(&font, &letters, save.version));
         contents.extend(new.map(|new| (name, new.into_bytes())));
     }
+    let mut text = |name: &str| {
+        let index = pack.index_for_name(name)?;
+        let bytes = scan::read_member(&mut pack, index).ok()?;
+        Some(crate::text::decode(&bytes))
+    };
     for (file, member) in outputs {
-        let mut text = |name: &str| {
-            let index = pack.index_for_name(name)?;
-            let bytes = scan::read_member(&mut pack, index).ok()?;
-            Some(crate::text::decode(&bytes))
-        };
-        let original = text(member).ok_or_else(|| format!("world-changed: {member}"))?;
         let name = replace_locale_in_path(member, source, target, true);
-        let existing = text(&name);
-        let written = if name.ends_with(".json") {
-            // Only what is translated: a line in the source language would
-            // cover the game's own in the target's.
-            let lines = existing.and_then(|text| json::load_json_content(&text).ok());
-            let mut lines = lines.unwrap_or_default();
-            let translated = file.full.iter();
-            lines.extend(translated.map(|(key, text)| (key.clone(), text.as_str().into())));
-            json::to_pretty(&lines.into(), 4)
-        } else {
-            language_file(&name, &original, existing.as_deref(), &file.full)
-                .ok_or_else(|| format!("{member}: not a language file"))?
-        };
+        let (original, lines) = lines.entry(name).or_default();
+        *original = text(member).ok_or_else(|| format!("world-changed: {member}"))?;
+        let new = file.full.iter();
+        lines.extend(new.map(|(key, text)| (key.clone(), text.clone())));
+        count += file.fresh.keys().filter(|key| is_new(file, key)).count();
+    }
+    for (name, (original, lines)) in lines {
+        if lines.is_empty() {
+            continue;
+        }
+        let written = lines::written(&name, &original, &lines, text(&name).as_deref())
+            .ok_or_else(|| format!("{name}: not a language file"))?;
         contents.insert(name, written.into_bytes());
     }
     if contents.is_empty() {
@@ -770,13 +803,13 @@ fn resource_pack(
     let (bytes, names) = with_members(pack, size, contents).map_err(unreadable)?;
     dropped.extend(names.iter().map(|name| archive::member_path(path, name)));
     stage.store(path, bytes)?;
-    Ok(Some(path.clone()))
+    Ok(Some((path.to_owned(), count)))
 }
 
 /// The letters of everything that is translated and written, not painted.
-fn letters(files: &[FileOutput]) -> HashSet<char> {
+pub(super) fn letters<'f>(files: impl Iterator<Item = &'f FileOutput>) -> HashSet<char> {
     let written = |file: &&FileOutput| file.source_path != plan::PICTURES;
-    let new = files.iter().filter(written).flat_map(|file| {
+    let new = files.filter(written).flat_map(|file| {
         let new = file.full.iter();
         new.filter(|(key, text)| file.source.get(*key) != Some(text))
     });

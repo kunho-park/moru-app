@@ -279,6 +279,10 @@ impl Teller<'_, '_> {
             "tooltip" => "tooltip",
             "text" => "floating text",
             "score" => "shown for a score",
+            "author" => "who made it",
+            "subtitle" => "subtitle of a sound",
+            "chat" | "narration" => "around what somebody says in the chat",
+            "error_message" => "why a bed can't be used",
             _ => "",
         };
         if matches!(last, "prefix" | "old_prefix" | "suffix" | "old_suffix")
@@ -293,6 +297,7 @@ impl Teller<'_, '_> {
             "subtitle" => "subtitle",
             "actionbar" => "action bar",
             "bossbar" => "boss bar",
+            "kick" => "why a player has to leave",
             "scoreboard" => "scoreboard title",
             "team" => or("team name"),
             "summon" | "data" => "floating text",
@@ -567,6 +572,7 @@ impl Teller<'_, '_> {
                         return "Lines of which one stands across the title screen.".to_owned();
                     }
                     Kind::Credits => return "Headings of the credits.".to_owned(),
+                    Kind::Sounds => return "What the subtitles call the map's sounds.".to_owned(),
                     Kind::Structure => "Texts of the building",
                     Kind::Described(_) => "Descriptions in",
                     _ => "Texts in",

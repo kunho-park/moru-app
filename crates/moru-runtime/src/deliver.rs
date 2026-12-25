@@ -113,18 +113,19 @@ pub(crate) struct Names {
     language: String,
     overrides: &'static str,
     bilingual: &'static str,
+    lines: &'static str,
 }
 
 impl Names {
     pub(crate) fn new(target: &str, pack: &PackName) -> Self {
         let locale = target.to_lowercase();
         let language = locale.split('_').next().unwrap_or_default();
-        let (overrides, bilingual) = match language {
-            "ko" => ("덮어쓰기", "원문 병기"),
-            "ja" => ("上書き", "原文併記"),
-            "zh" if matches!(locale.as_str(), "zh_tw" | "zh_hk") => ("覆蓋", "雙語"),
-            "zh" => ("覆盖", "双语"),
-            _ => ("Overrides", "Bilingual"),
+        let (overrides, bilingual, lines) = match language {
+            "ko" => ("덮어쓰기", "원문 병기", "리소스팩"),
+            "ja" => ("上書き", "原文併記", "リソースパック"),
+            "zh" if matches!(locale.as_str(), "zh_tw" | "zh_hk") => ("覆蓋", "雙語", "資源包"),
+            "zh" => ("覆盖", "双语", "资源包"),
+            _ => ("Overrides", "Bilingual", "Resource Pack"),
         };
         let language = if language == "ko" {
             "한글패치".to_owned()
@@ -152,6 +153,7 @@ impl Names {
             language,
             overrides,
             bilingual,
+            lines,
         }
     }
 
@@ -185,6 +187,11 @@ impl Names {
 
     pub(crate) fn folder(&self, n: usize) -> String {
         numbered(&self.folder, n)
+    }
+
+    /// `<folder> 리소스팩.zip`: what of a map needs no copy of it.
+    pub(crate) fn line_pack(&self, n: usize) -> String {
+        numbered(&joined(&self.folder, self.lines), n) + ".zip"
     }
 }
 

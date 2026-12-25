@@ -301,6 +301,8 @@ export type MapInfo = {
   name: string; release: string | null; regions: number; chunks: number;
   /** Places with text by what holds it: `signs`, `book_pages`, `functions`… */
   sources: Record<string, number>;
+  /** Rows a resource pack alone translates; the others need a copy of the map. */
+  pack_rows?: number;
   /** `compressions`: chunks by a compression only a mod or a server knows. */
   unreadable: { compressions: Record<string, number>; damaged_chunks: number; files: string[] };
   /** Names and texts that stay whatever is translated. */
@@ -315,7 +317,7 @@ export type MapInfo = {
 export type MapCopy = {
   directory: string; path: string; zip: boolean; translated: number; pictures?: number; withheld: Withheld; left: MapLeft[]; open_error: string | null;
 };
-/** A resource pack alone for a map whose text stands behind language keys. */
+/** The lines of a map that a resource pack alone translates, as one: `translated` of `of`. `withheld`: those of them to fix in review. */
 export type MapPack = {
   directory: string; path: string; translated: number; of: number; withheld: Withheld; open_error: string | null;
 };

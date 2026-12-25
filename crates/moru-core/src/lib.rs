@@ -26,6 +26,7 @@ pub mod languages;
 pub mod lines;
 pub mod literal;
 pub mod lock;
+pub mod mcmeta;
 pub mod notes;
 #[cfg(feature = "native")]
 pub mod output;

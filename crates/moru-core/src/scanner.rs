@@ -1211,11 +1211,26 @@ impl Scanner {
                 .translation_files
                 .push(file(path, Handler::Language, xxh3_64(&bytes), read));
         }
-        result.map = Some(scan.info);
         result.scenes = scan.scenes;
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));
         self.build_file_pairs(&mut result, &overrides::EnabledPacks::new(), observer)?;
+        let files = result.all_translation_pairs();
+        let files = files.filter(|pair| !world::is_rows(&pair.source_path));
+        let pack_rows = files.map(|pair| {
+            let own = result.paired_target(pair);
+            let own = own.filter(|_| world::is_of_own_pack(&pair.source_path));
+            let own = |key: &String| own.and_then(|own| own.get(key));
+            let lines = result.source_file(pair).entries.iter().flatten();
+            let stays = |own: &String, text: &String| own == text || own.is_empty();
+            lines
+                .filter(|(key, text)| !own(key).is_some_and(|own| stays(own, text)))
+                .count()
+        });
+        result.map = Some(world::MapInfo {
+            pack_rows: pack_rows.sum(),
+            ..scan.info
+        });
         timings.pairing = mark.elapsed();
         timings.total = started.elapsed();
         Ok((result, timings))

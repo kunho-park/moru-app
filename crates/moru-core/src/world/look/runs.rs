@@ -87,15 +87,27 @@ impl Runs {
         }
     }
 
+    /// What the map puts there by functions of its own.
+    pub fn filled(name: &str) -> Self {
+        Runs {
+            shown: vec![Run {
+                said: value(ValueKind::Argument, name),
+                style: Style::default(),
+                at: 0,
+            }],
+            hovers: Vec::new(),
+        }
+    }
+
     /// Those of a component that has no more than `room` others around the
-    /// innermost.
-    pub fn of<N: Node>(component: N, room: usize) -> Parse<Self> {
+    /// innermost. `says`: whether the game shows a key as it is.
+    pub fn of<N: Node>(component: N, room: usize, says: &dyn Fn(&str) -> bool) -> Parse<Self> {
         let mut runs = Runs::default();
         let mut shown = Vec::new();
         walk(
             component,
             &Style::default(),
-            room,
+            (room, says),
             &mut shown,
             &mut runs.hovers,
         )?;
@@ -104,14 +116,17 @@ impl Runs {
     }
 }
 
+/// How deep it still goes, and whether the game shows a key as it is.
+type Reach<'s> = (usize, &'s dyn Fn(&str) -> bool);
+
 fn walk<N: Node>(
     node: N,
     around: &Style,
-    room: usize,
+    (room, says): Reach<'_>,
     runs: &mut Vec<Run>,
     hovers: &mut Vec<Vec<Run>>,
 ) -> Parse<()> {
-    let inside = room.checked_sub(1).ok_or(TOO_DEEP)?;
+    let inside = (room.checked_sub(1).ok_or(TOO_DEEP)?, says);
     match node.kind() {
         Kind::String | Kind::Other => {
             runs.push(Run {
@@ -177,7 +192,7 @@ fn content<N: Node>(
     node: N,
     parts: &component::Parts<N>,
     style: &Style,
-    room: usize,
+    (room, says): Reach<'_>,
     runs: &mut Vec<Run>,
     hovers: &mut Vec<Vec<Run>>,
 ) -> Parse<()> {
@@ -209,8 +224,7 @@ fn content<N: Node>(
     if let Some(translate) = translate
         && let Some(key) = translate.string()?.map(|key| key.into_owned())
     {
-        // A key with spaces is a text of the map's own.
-        if parts.text.is_none() && key.trim().contains(' ') {
+        if parts.text.is_none() && says(&key) {
             push(Said::Words(key), translate.start());
             return Ok(());
         }
@@ -218,7 +232,7 @@ fn content<N: Node>(
         if let Some(arguments) = parts.with {
             arguments.items(&mut |argument| {
                 let mut shown = Vec::new();
-                walk(argument, style, room, &mut shown, hovers)?;
+                walk(argument, style, (room, says), &mut shown, hovers)?;
                 with.push(shown);
                 Ok(())
             })?;
@@ -262,6 +276,11 @@ fn content<N: Node>(
 }
 
 impl Style {
+    /// What `object` says itself.
+    pub fn of<N: Node>(object: N) -> Parse<Self> {
+        Style::default().within(object)
+    }
+
     /// Of what is in `object`, which is in something of this style.
     fn within<N: Node>(&self, object: N) -> Parse<Self> {
         let [
@@ -346,7 +365,7 @@ pub(super) const COLORS: [(&str, u32); 16] = [
     ("white", 0xff_ffff),
 ];
 
-fn color_of(name: &str) -> Option<u32> {
+pub(super) fn color_of(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
         return u32::from_str_radix(hex, 16)
             .ok()

@@ -1,5 +1,6 @@
-//! A map's delivery: a translated copy of the whole save, never a pack, and
-//! the translation alone for whoever has the map themselves.
+//! A map's delivery: a translated copy of the whole save, a resource pack of
+//! the lines that need none, and the translation alone for whoever has the map
+//! themselves.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -38,6 +39,18 @@ pub struct MapExport {
     pub left: Vec<Left>,
     /// Files of the map's zip whose names lead out of it; the copy has none.
     pub dropped: Vec<String>,
+}
+
+/// The lines of a job's map that a resource pack alone translates, as one.
+#[derive(Debug, Serialize)]
+pub struct MapPackExport {
+    pub path: PathBuf,
+    /// How many of those lines are translated with it.
+    pub translated: usize,
+    /// [`MapInfo::pack_rows`]: how many there are.
+    pub of: usize,
+    /// Those it goes without, to fix in review.
+    pub withheld: Withheld,
 }
 
 /// A job's translation of a map, to share without the map.
@@ -85,8 +98,19 @@ pub struct MapPatched {
 pub fn map_copy_path(target: &str, map: &PackName, folder: &Path, zip: bool) -> PathBuf {
     let names = Names::new(target, map);
     let extension = if zip { ".zip" } else { "" };
+    free(folder, |n| names.folder(n) + extension)
+}
+
+/// [`map_copy_path`] for the resource pack of a map's lines.
+pub fn map_pack_path(target: &str, map: &PackName, folder: &Path) -> PathBuf {
+    let names = Names::new(target, map);
+    free(folder, |n| names.line_pack(n))
+}
+
+/// The first of these names that `folder` has nothing by.
+fn free(folder: &Path, name: impl Fn(usize) -> String) -> PathBuf {
     (1..)
-        .map(|n| folder.join(names.folder(n) + extension))
+        .map(|n| folder.join(name(n)))
         .find(|path| path.symlink_metadata().is_err())
         .expect("a free name")
 }
@@ -152,6 +176,54 @@ pub fn export_map(
         left,
         dropped,
     })
+}
+
+/// Write what a resource pack alone can translate of the job's map to the new
+/// zip `destination`, or into that folder. The map stays as it is, and so does
+/// every text that stands in the map itself.
+pub fn export_map_pack(job: &JobDir, destination: &Path) -> Result<MapPackExport, String> {
+    let record = &job.record;
+    let Translated {
+        info,
+        files,
+        mut withheld,
+        ..
+    } = Translated::read(job)?;
+    let source = Path::new(&record.modpack);
+    let pack = world::pack(source, &files, (&record.source, &record.target))?;
+    let path = if destination.is_dir() {
+        map_pack_path(&record.target, &PackName::folder(job), destination)
+    } else {
+        destination.to_owned()
+    };
+    write_new(&path, &pack.bytes)?;
+    withheld.rows.retain(|row| !world::is_rows(&row.id.file));
+    withheld.files.retain(|file| !world::is_rows(&file.file));
+    Ok(MapPackExport {
+        path,
+        translated: pack.translated,
+        of: info.pack_rows,
+        withheld,
+    })
+}
+
+/// Put `bytes` where nothing is yet, whole or not at all.
+fn write_new(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |error| format!("world-destination: {}: {error}", destination.display());
+    let folder = match destination.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix(".moru-map-")
+        .tempfile_in(folder)
+        .map_err(failed)?;
+    file.write_all(bytes)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(failed)?;
+    file.persist_noclobber(destination)
+        .map_err(|error| failed(error.error))?;
+    Ok(())
 }
 
 /// What moru.gg made of a map's translation.
@@ -276,20 +348,7 @@ fn write_patch(
         }
         bytes => bytes?,
     };
-    let failed = |error| format!("world-destination: {}: {error}", destination.display());
-    let folder = match destination.parent() {
-        Some(folder) if !folder.as_os_str().is_empty() => folder,
-        _ => Path::new("."),
-    };
-    let mut file = tempfile::Builder::new()
-        .prefix(".moru-map-")
-        .tempfile_in(folder)
-        .map_err(failed)?;
-    file.write_all(&bytes)
-        .and_then(|()| file.as_file().sync_all())
-        .map_err(failed)?;
-    file.persist_noclobber(destination)
-        .map_err(|error| failed(error.error))?;
+    write_new(destination, &bytes)?;
     Ok(MapPatch {
         path: destination.to_owned(),
         rows: patch.translated(),

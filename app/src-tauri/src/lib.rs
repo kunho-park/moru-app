@@ -59,7 +59,7 @@ pub use jobs::{
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use maps::{MapCopy, SharedMap};
+pub use maps::{MapCopy, MapPack, SharedMap};
 pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
@@ -110,6 +110,8 @@ pub enum FolderPurpose {
     Export,
     /// Where the translated copy of a map goes.
     MapCopy,
+    /// Where the resource pack of its lines goes.
+    MapPack,
     LauncherRoot(LauncherId),
 }
 
@@ -1264,6 +1266,12 @@ impl Workbench {
                 "Choose where to save the translated map",
                 "翻訳したマップの保存先を選択",
                 "选择译后地图的保存位置",
+            ],
+            FolderPurpose::MapPack => [
+                "리소스팩을 저장할 폴더 선택",
+                "Choose where to save the resource pack",
+                "リソースパックの保存先を選択",
+                "选择资源包的保存位置",
             ],
             FolderPurpose::LauncherRoot(_) => [
                 "런처의 인스턴스 폴더 선택",

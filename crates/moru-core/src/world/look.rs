@@ -6,13 +6,19 @@
 //! All lengths are pixels of the game's interface, and a place on a line is
 //! counted from the left end of its room.
 
+pub(super) mod advancement;
+pub(super) mod board;
+pub(super) mod dialog;
 mod draw;
 mod fonts;
 mod layout;
+mod messages;
+mod places;
 pub(super) mod runs;
+mod said;
 pub(super) mod sketch;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "native")]
 use std::path::Path;
 use std::sync::Arc;
@@ -21,14 +27,17 @@ use serde::Serialize;
 
 pub use runs::{Value, ValueKind};
 
+use draw::{Drawing, WHITE};
+use layout::{Letters, Origin, Paint};
+use places::Rarity;
+use said::Languages;
+use sketch::{Asked, Sketches};
+
 use super::copy;
-use super::graph::line;
-use super::place::Step;
-use super::plan::RowId;
 use super::region::{self, Unread};
 use super::resources::Resources;
 use super::save::{Resting, Save, Storage};
-use super::scan::{self, Asked, Kind, Piece, Scanned, Touched, is_nbt};
+use super::scan::{self, FIRST, Keeps, Kind, Piece, Scanned, is_nbt};
 use super::text::Answers;
 use super::visit::{Found, Role, Site, SiteId};
 use crate::progress::Inventory;
@@ -73,6 +82,12 @@ pub struct Line {
     /// What the game leaves out for want of room, going on after the spans.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<Span>,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look::Text { lines: Vec::new() }
+    }
 }
 
 /// What a text is on, and what it looks like there.
@@ -145,7 +160,7 @@ pub enum Look {
         see_through: bool,
         lines: Vec<Line>,
     },
-    /// The name above an entity, or in the window of a container.
+    /// The name above an entity, in the window of a container or on a map.
     Name {
         of: Named,
         /// Without `minecraft:`; the selector that finds it, or `None`.
@@ -177,6 +192,8 @@ pub enum Look {
     Sidebar {
         title: Option<Line>,
         entries: Vec<Entry>,
+        /// What the title and the names have room for.
+        width: Option<f32>,
         line_height: u32,
     },
     Dialog {
@@ -196,14 +213,21 @@ pub enum Look {
         /// `task`, `goal` or `challenge`.
         frame: String,
         icon: Option<String>,
-        /// Broken where the note breaks it.
+        /// Broken where the note breaks it, with room for `width`.
         title: Vec<Line>,
-        description: Vec<Line>,
-        /// What a line of the title has room for.
         width: u32,
+        /// The same in the box of that screen, which is as wide as its title
+        /// makes it.
+        description: Vec<Line>,
+        description_width: u32,
     },
     /// What shows when the pointer is on words.
-    Tooltip { line_height: u32, lines: Vec<Line> },
+    Tooltip {
+        /// What a line has room for, which is half of the screen.
+        width: u32,
+        line_height: u32,
+        lines: Vec<Line>,
+    },
     /// A text whose place says nothing of its looks.
     Text { lines: Vec<Line> },
 }
@@ -221,6 +245,8 @@ pub enum Align {
 pub enum Named {
     Entity,
     Container,
+    /// A place on a map item, below its mark.
+    Map,
 }
 
 /// One line of the scoreboard.
@@ -262,7 +288,7 @@ pub struct Button {
 }
 
 /// One place of a row, as it is and with the translations.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PlaceLook {
     /// `overworld`, for what is in the world.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -314,16 +340,25 @@ pub struct Looks {
     /// Of the game the map is played in.
     version: i32,
     scanned: Scanned,
+    languages: Languages,
     fonts: fonts::Fonts,
+    /// Once someone looks at a line of a language file.
+    asks: Option<Asks>,
     /// The last first.
     open: VecDeque<Arc<Document>>,
+}
+
+/// Where the map asks for the lines of its language files, by their keys, and
+/// the documents that is in.
+struct Asks {
+    places: HashMap<String, Vec<(SiteId, Asked)>>,
+    documents: Vec<scan::Document>,
 }
 
 /// A document of the map, or a chunk of one, with its places.
 struct Document {
     id: SiteId,
-    /// Among the scan's touched ones.
-    touched: usize,
+    about: scan::Document,
     /// The file of the save it is in.
     path: String,
     /// Text, or NBT without its compression.
@@ -343,29 +378,50 @@ impl Document {
         let at = sites.binary_search_by_key(&number, |site| site.id.number);
         at.ok().map(|at| &sites[at])
     }
+
+    fn sketches(&self) -> &Sketches {
+        let sketches = self.found.sketches.as_ref();
+        sketches.expect("it is read to be looked at")
+    }
+
+    /// Whether someone calls line `number` of a function with words to put
+    /// in it.
+    fn is_macro(&self, number: Option<u32>) -> bool {
+        let Some(number) = number.filter(|_| self.about.kind == Kind::Function) else {
+            return false;
+        };
+        let source = String::from_utf8_lossy(&self.bytes);
+        let line = source.lines().nth(number as usize - 1);
+        line.is_some_and(|line| line.trim_start().starts_with('$'))
+    }
 }
 
 impl Looks {
-    /// Read the map at `path`, a world folder or a zip.
+    /// Read the map at `path`, a world folder or a zip. `source` is its
+    /// language and `target` the one it is translated into: the game has
+    /// words of its own in both.
     #[cfg(feature = "native")]
-    pub fn open(path: &Path) -> Result<Self, String> {
-        Self::of_save(Save::open(path)?)
+    pub fn open(path: &Path, source: &str, target: &str) -> Result<Self, String> {
+        Self::of_save(Save::open(path)?, source, target)
     }
 
     /// [`Self::open`] for a zip, wherever that is.
-    pub fn open_zip(map: Arc<dyn Storage>) -> Result<Self, String> {
-        Self::of_save(Save::from_zip(map)?)
+    pub fn open_zip(map: Arc<dyn Storage>, source: &str, target: &str) -> Result<Self, String> {
+        Self::of_save(Save::from_zip(map)?, source, target)
     }
 
-    fn of_save(save: Save) -> Result<Self, String> {
+    fn of_save(save: Save, source: &str, target: &str) -> Result<Self, String> {
         let resources = Resources::of(&save).map_err(|error| error.0)?;
-        let scanned = scan::scan(&save, resources, Asked::Places, &Inventory)
+        let scanned = scan::scan(&save, resources, scan::Asked::Places, &Inventory)
             .map_err(|error| error.to_string())?;
+        let fonts = fonts::Fonts::of(&save);
         Ok(Looks {
             version: save.version,
             save: Resting::new(save),
+            languages: Languages::of(scanned.resources.all_languages(), source, target),
             scanned,
-            fonts: fonts::Fonts,
+            fonts,
+            asks: None,
             open: VecDeque::new(),
         })
     }
@@ -379,24 +435,45 @@ impl Looks {
         key: &str,
         translated: &dyn Fn(&str, &str) -> Option<&'t str>,
     ) -> Result<Option<RowLook>, String> {
-        let Some(row) = self.scanned.plan.row_of(file, key) else {
+        let (row, places, count) = if let Some(row) = self.scanned.plan.row_of(file, key) {
+            let places = self.scanned.places[row].iter().map(|id| (*id, None));
+            let count = self.scanned.plan.places[row].len();
+            (Origin::Row(row), places.collect::<Vec<_>>(), count)
+        } else if let Some(line) = self.languages.at(file, key) {
+            let places = self.asked_for(key)?;
+            let first = places.iter().take(FIRST);
+            let first = first.map(|(id, asked)| (*id, Some(*asked)));
+            (Origin::Line(line), first.collect(), places.len())
+        } else {
             return Ok(None);
         };
         let plan = &self.scanned.plan;
         let (answers, refused) = plan.answers(translated, &HashSet::new(), true);
-        let mut looks = RowLook {
-            places: Vec::new(),
-            count: plan.places[row].len(),
-        };
-        let places = self.scanned.places[row].clone();
-        self.read(&places)?;
-        for id in places {
+        self.read(places.iter().map(|(id, _)| *id))?;
+        let mut looks = Vec::with_capacity(places.len());
+        // One that is typed out a letter at a time is whole nowhere.
+        let mut whole = None;
+        for (id, asked) in places {
             let open = self.open.iter().find(|open| open.is(id));
             let document = open.expect("it was read just now").clone();
-            let place = self.place(&document, id.number, row, translated, &answers)?;
-            let Some((mut place, unspelled)) = place else {
+            let number = asked.is_none().then_some(id.number);
+            let asked = asked.or_else(|| document.sketches().find(id.number));
+            let Some(asked) = asked else {
+                whole.get_or_insert_with(|| {
+                    let site = document.site(id.number);
+                    let line = site.and_then(|site| super::graph::line(&site.trail));
+                    self.whereabouts(&document, site.and_then(|site| site.at), line)
+                });
                 continue;
             };
+            let place = self.place(&document, (asked, number), row, translated, &answers)?;
+            looks.push(place);
+        }
+        if looks.is_empty() {
+            let place = whole.unwrap_or_default();
+            looks.push((self.alone(row, place, translated), false));
+        }
+        let places = looks.into_iter().map(|(mut place, unspelled)| {
             for (at, row) in place.rows.iter().enumerate() {
                 let same = |refused: &&crate::translated::RefusedRow| {
                     refused.source_path == row.file && refused.key == row.key
@@ -408,144 +485,206 @@ impl Looks {
                     .refused
                     .extend(why.map(|why| Refused { row: at, why }));
             }
-            looks.places.push(place);
-        }
-        Ok(Some(looks))
+            place
+        });
+        Ok(Some(RowLook {
+            places: places.collect(),
+            count,
+        }))
     }
 
-    /// The rows of the map, by list and key.
+    /// The rows of the map, by list and key, with their texts: those of its
+    /// lists, then the lines of its language files.
     pub fn rows(&self) -> impl Iterator<Item = (&str, &str, &str)> {
         let plan = &self.scanned.plan;
-        (0..plan.places.len()).map(|row| plan.source(row))
+        let rows = (0..plan.places.len()).map(|row| plan.source(row));
+        rows.chain(self.languages.lines())
     }
 
-    /// The place of the text met by `number`, and whether a translation has no
-    /// valid spelling there.
+    /// The file, the key and the text of a row.
+    fn source(&self, row: Origin) -> (&str, &str, &str) {
+        match row {
+            Origin::Row(row) => self.scanned.plan.source(row),
+            Origin::Line(line) => self.languages.line(line),
+        }
+    }
+
+    /// Where the map asks for the line `key` of a language file.
+    fn asked_for(&mut self, key: &str) -> Result<&[(SiteId, Asked)], String> {
+        let asks = match &mut self.asks {
+            Some(asks) => asks,
+            none => {
+                let save = self.save.open()?;
+                let world = (&save, &self.scanned.resources);
+                let (asks, documents) = scan::translations(world)?;
+                let mut places: HashMap<String, Vec<_>> = HashMap::new();
+                for ask in asks {
+                    let of = places.entry(ask.key).or_default();
+                    of.push((ask.id, ask.asked));
+                }
+                none.insert(Asks { places, documents })
+            }
+        };
+        Ok(asks.places.get(key).map_or(&[], Vec::as_slice))
+    }
+
+    /// The place of a text, by the number it was met by when it has one, and
+    /// whether a translation has no valid spelling there.
     fn place<'t>(
         &self,
         document: &Document,
-        number: usize,
-        row: RowId,
+        (asked, number): (Asked, Option<usize>),
+        row: Origin,
         translated: &dyn Fn(&str, &str) -> Option<&'t str>,
         answers: &Answers,
-    ) -> Result<Option<(PlaceLook, bool)>, String> {
-        let sketches = document.found.sketches.as_ref();
-        let Some((place, _)) = sketches.and_then(|sketches| sketches.find(number)) else {
-            return Ok(None);
-        };
-        let Some(site) = document.site(number) else {
-            return Ok(None);
-        };
-        let touched = &self.scanned.touched[document.touched];
-        let mut drawing = draw::Drawing {
+    ) -> Result<(PlaceLook, bool), String> {
+        let sketches = document.sketches();
+        let sketch = &sketches.all[asked.place];
+        let mut drawing = Drawing {
             plan: &self.scanned.plan,
+            languages: &self.languages,
             fonts: &self.fonts,
             document,
             version: self.version,
-            region: matches!(touched.document.kind, Kind::Region { .. }),
-            in_macro: self.in_macro(document, touched, site),
+            region: matches!(document.about.kind, Kind::Region { .. }),
+            in_macro: document.is_macro(sketch.line),
+            asked,
             number,
+            locale: match row {
+                Origin::Row(_) => &self.languages.source,
+                Origin::Line(line) => self.languages.locale(line),
+            },
+            lines: Vec::new(),
             rows: vec![row],
         };
-        let before = drawing.look(&document.found, &document.bytes, place, None);
-        let plan = &self.scanned.plan;
-        let given = |row: &RowId| {
-            let (path, key, _) = plan.source(*row);
-            translated(path, key).is_some()
-        };
+        let before = drawing.look(sketches, &document.bytes, None);
+        let mut given = false;
+        for row in &drawing.rows {
+            let (file, key, _) = self.source(*row);
+            let text = translated(file, key);
+            given |= text.is_some();
+            if let (Origin::Line(line), Some(text)) = (row, text) {
+                drawing.lines.push((*line, text.to_owned()));
+            }
+        }
         let mut unspelled = false;
-        let after = if drawing.rows.iter().any(given) {
+        let after = if given {
             let mut refuse = |found: Found| unspelled |= !found.refused.is_empty();
-            let piece = self.piece(document.id, touched, &document.path);
+            let piece = self.piece(document.id, &document.about, &document.path);
             let new = copy::visit(&piece, &document.bytes, answers, &mut refuse)?;
             Some(match new {
                 Some(new) => {
                     let (found, _) = piece.visit(&new, None)?;
-                    drawing.look(&found, &new, place, Some(answers))
+                    let sketches = found.sketches.expect("it is read to be looked at");
+                    drawing.look(&sketches, &new, Some(answers))
                 }
-                None => before.clone(),
+                None => drawing.look(sketches, &document.bytes, Some(answers)),
             })
         } else {
             None
         };
-        let refs = drawing.rows.iter().map(|row| {
-            let (file, key, _) = plan.source(*row);
-            RowRef {
-                file: file.to_owned(),
-                key: key.to_owned(),
-            }
-        });
+        let rows = drawing.rows.iter().map(|row| self.reference(*row));
         let look = PlaceLook {
-            rows: refs.collect(),
+            rows: rows.collect(),
             before,
             after,
-            refused: Vec::new(),
-            ..self.whereabouts(touched, site, &document.path)
+            ..self.whereabouts(document, sketch.at, sketch.line)
         };
-        Ok(Some((look, unspelled)))
+        Ok((look, unspelled))
     }
 
-    fn whereabouts(&self, touched: &Touched, site: &Site, path: &str) -> PlaceLook {
-        let document = &touched.document;
-        let region = matches!(document.kind, Kind::Region { .. });
-        let made = site.trail.iter().rev().find_map(|step| match step {
-            Step::Thing(thing) => Some(thing),
-            _ => None,
-        });
-        PlaceLook {
-            dimension: region.then(|| document.area.clone()),
-            at: made.and_then(|thing| thing.at).or(site.at),
-            file: (!region).then(|| match &document.member {
-                Some((_, member)) => crate::archive::member_path(path, member),
-                None => path.to_owned(),
-            }),
-            line: line(&site.trail),
-            rows: Vec::new(),
-            before: Look::Text { lines: Vec::new() },
-            after: None,
-            refused: Vec::new(),
+    fn reference(&self, row: Origin) -> RowRef {
+        let (file, key, _) = self.source(row);
+        RowRef {
+            file: file.to_owned(),
+            key: key.to_owned(),
         }
     }
 
-    /// Whether someone calls the line of a function `site` is on with words to
-    /// put in it.
-    fn in_macro(&self, document: &Document, touched: &Touched, site: &Site) -> bool {
-        touched.document.kind == Kind::Function
-            && line(&site.trail).is_some_and(|number| {
-                let source = String::from_utf8_lossy(&document.bytes);
-                let line = source.lines().nth(number as usize - 1);
-                line.is_some_and(|line| line.trim_start().starts_with('$'))
-            })
+    fn whereabouts(
+        &self,
+        document: &Document,
+        at: Option<[i32; 3]>,
+        line: Option<u32>,
+    ) -> PlaceLook {
+        let about = &document.about;
+        let region = matches!(about.kind, Kind::Region { .. });
+        PlaceLook {
+            dimension: region.then(|| about.area.clone()),
+            at,
+            file: (!region).then(|| match &about.member {
+                Some((_, member)) => crate::archive::member_path(&document.path, member),
+                None => document.path.clone(),
+            }),
+            line,
+            ..PlaceLook::default()
+        }
     }
 
-    fn piece<'s>(&'s self, id: SiteId, touched: &'s Touched, path: &'s str) -> Piece<'s> {
-        let member = touched.document.member.as_ref();
+    /// The words of a row by themselves, or the item it names: no text of the
+    /// map asks for such a line, only the game.
+    fn alone<'t>(
+        &self,
+        row: Origin,
+        place: PlaceLook,
+        translated: &dyn Fn(&str, &str) -> Option<&'t str>,
+    ) -> PlaceLook {
+        let (file, key, source) = self.source(row);
+        let kinds = ["item.minecraft.", "block.minecraft."];
+        let mut items = kinds.iter().filter_map(|kind| key.strip_prefix(kind));
+        let item = items.next().filter(|id| !id.contains('.'));
+        let look = |text: &str| {
+            let color = item.map_or(WHITE, |id| Rarity::of(id, None).color());
+            let mut letters = Letters::new(&self.fonts);
+            letters.words(text, &Paint::plain(color), Some(row), false);
+            let lines = letters.split(f32::INFINITY).into_iter();
+            let mut lines = lines.map(|(line, _)| letters.line(line, Some(0.0), &mut |_| 0));
+            match item {
+                Some(id) => Look::Item {
+                    id: Some(id.to_owned()),
+                    name: lines.next(),
+                    lore: Vec::new(),
+                    line_height: draw::TOOLTIP_LINE,
+                },
+                None => Look::Text {
+                    lines: lines.collect(),
+                },
+            }
+        };
+        PlaceLook {
+            rows: vec![self.reference(row)],
+            before: look(source),
+            after: translated(file, key).map(look),
+            ..place
+        }
+    }
+
+    fn piece<'s>(&'s self, id: SiteId, about: &'s scan::Document, path: &'s str) -> Piece<'s> {
+        let member = about.member.as_ref();
         Piece {
-            kind: touched.document.kind,
+            kind: about.kind,
             path: member.map_or(path, |(_, member)| member),
             version: self.version,
             id: SiteId { number: 0, ..id },
-            looks: true,
+            resources: &self.scanned.resources,
+            looks: Keeps::Sketches,
         }
     }
 
     /// Open the documents these are in, unless they are, and close those
     /// nobody asked for in a while.
-    fn read(&mut self, places: &[SiteId]) -> Result<(), String> {
-        let asked = |open: &Arc<Document>| places.iter().any(|id| open.is(*id));
-        self.open.make_contiguous().sort_by_key(|open| !asked(open));
-        let mut new: Vec<SiteId> = places
-            .iter()
-            .map(|id| SiteId { number: 0, ..*id })
-            .collect();
-        new.retain(|id| !self.open.iter().any(|open| open.id == *id));
-        new.sort_unstable();
-        new.dedup();
-        if new.is_empty() {
+    fn read(&mut self, places: impl Iterator<Item = SiteId>) -> Result<(), String> {
+        let mut asked: Vec<SiteId> = places.map(|id| SiteId { number: 0, ..id }).collect();
+        asked.sort_unstable();
+        asked.dedup();
+        let open = self.open.make_contiguous();
+        open.sort_by_key(|open| !asked.contains(&open.id));
+        asked.retain(|id| !self.open.iter().any(|open| open.id == *id));
+        if asked.is_empty() {
             return Ok(());
         }
         let save = self.save.open()?;
-        for id in new {
+        for id in asked {
             let document = self.document(&save, id)?;
             self.open.push_front(Arc::new(document));
         }
@@ -556,31 +695,37 @@ impl Looks {
     fn document(&self, save: &Save, id: SiteId) -> Result<Document, String> {
         let path = &save.files[id.file].path;
         let gone = || format!("world-changed: {path}");
-        let own = |touched: &Touched| SiteId {
-            chunk: id.chunk,
-            ..touched.document.id()
-        };
-        let mut touched = self.scanned.touched.iter();
-        let at = touched
-            .position(|touched| own(touched) == id)
-            .ok_or_else(gone)?;
-        let touched = &self.scanned.touched[at];
-        let bytes = self.bytes(save, id, touched)?.ok_or_else(gone)?;
-        let (found, _) = self.piece(id, touched, path).visit(&bytes, None)?;
+        let touched = self.scanned.touched.iter();
+        let touched = touched.map(|touched| &touched.document);
+        let asking = self.asks.iter().flat_map(|asks| &asks.documents);
+        let about = touched.chain(asking).find(|about| {
+            let own = SiteId {
+                chunk: id.chunk,
+                ..about.id()
+            };
+            own == id
+        });
+        let about = about.ok_or_else(gone)?;
+        let bytes = self.bytes(save, id, about)?.ok_or_else(gone)?;
+        let (found, _) = self.piece(id, about, path).visit(&bytes, None)?;
         Ok(Document {
             id,
-            touched: at,
+            about: about.clone(),
             path: path.clone(),
             bytes,
             found,
         })
     }
 
-    fn bytes(&self, save: &Save, id: SiteId, touched: &Touched) -> Result<Option<Vec<u8>>, String> {
-        let document = &touched.document;
+    fn bytes(
+        &self,
+        save: &Save,
+        id: SiteId,
+        about: &scan::Document,
+    ) -> Result<Option<Vec<u8>>, String> {
         let path = &save.files[id.file].path;
         let unreadable = |error: std::io::Error| format!("world-changed: {path}: {error}");
-        if let Some((index, _)) = &document.member
+        if let Some((index, _)) = &about.member
             && scan::resources(save) == Some(id.file)
         {
             let mut texts = self.scanned.resources.texts.iter();
@@ -589,7 +734,7 @@ impl Looks {
         }
         let mut reader = save.reader();
         let mut bytes = reader.read(id.file).map_err(unreadable)?;
-        if let Kind::Region { at } = document.kind {
+        if let Kind::Region { at } = about.kind {
             let slots = region::slots(&bytes).into_iter();
             let slots: Vec<_> = slots.filter(|slot| slot.index == id.chunk).collect();
             let chunks = scan::chunks(&mut reader, path, at, &bytes, &slots, |_, nbt| {
@@ -600,11 +745,11 @@ impl Looks {
                 Err(Unread::Damaged | Unread::Compression(_)) => Ok(None),
             };
         }
-        if let Some((index, _)) = &document.member {
+        if let Some((index, _)) = &about.member {
             let mut pack = scan::open_pack(bytes).map_err(unreadable)?;
             bytes = scan::read_member(&mut pack, *index).map_err(unreadable)?;
         }
-        if is_nbt(document.kind) {
+        if is_nbt(about.kind) {
             bytes = scan::unpack(&bytes)?.1.into_owned();
         }
         Ok(Some(bytes))

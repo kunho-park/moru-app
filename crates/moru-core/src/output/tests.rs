@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use serde_json::Value;
+
 use super::*;
 use crate::archive::{Archive, NewMember};
 
@@ -119,9 +121,11 @@ fn pack_formats_follow_the_release_table() {
         ("26.1", 84),
         ("26.1.2", 84),
         ("26.2", 88),
+        ("26.3", 97),
+        ("26.4", 104),
         ("Minecraft 1.11.2 Forge", 3),
         ("v1.20.1", 15),
-        ("27.1", 88),
+        ("27.1", 104),
         ("1.5.2", 15),
         ("not-a-version", 15),
         ("", 15),

@@ -75,6 +75,8 @@ pub(crate) trait Observer: Sync {
     fn wants(&self, _bytes: &[u8]) -> bool {
         true
     }
+    /// Whether it asks which translations the map's texts have in them.
+    const TRANSLATIONS: bool = false;
     #[cfg(feature = "native")]
     fn found(&self, _read: &[crate::scanner::TranslationFile]) {}
     fn advance(&self) {}

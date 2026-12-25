@@ -86,7 +86,7 @@ fn offered(id: &str) -> Option<bool> {
     Some(match id {
         "auth login" | "auth logout" | "auth status" | "llm chat" | "translate" | "review all"
         | "review retranslate" | "publish" | "map scenes" | "map pictures" | "map look"
-        | "map patch" | "map apply" | "map fingerprint" => false,
+        | "map pack" | "map patch" | "map apply" | "map fingerprint" => false,
         "golden check"
         | "placeholder protect"
         | "placeholder restore"

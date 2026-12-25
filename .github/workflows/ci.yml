@@ -26,6 +26,26 @@ jobs:
       - name: Golden check
         run: cargo run -p moru-cli -- golden check
 
+  # Files and folders behave differently there, and most people run moru on it.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            app/src-tauri
+      - name: Test the engine
+        run: cargo test
+      - name: Test the desktop app
+        working-directory: app/src-tauri
+        run: cargo test
+
   app:
     runs-on: ubuntu-latest
     defaults:

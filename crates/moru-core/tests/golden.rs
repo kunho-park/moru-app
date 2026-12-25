@@ -5,6 +5,7 @@ use std::path::Path;
 use moru_core::golden;
 
 #[test]
+#[cfg_attr(windows, ignore = "one case has files whose names differ only in case")]
 fn every_golden_case_matches() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden");
     let reports = golden::check_dir(&dir).expect("golden files load");

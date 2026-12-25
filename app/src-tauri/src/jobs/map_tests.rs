@@ -166,7 +166,7 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         // The copy is beside the map by itself, and nothing else is made.
         wb.finish_due(now_ms()).await;
         let after = json!(now(&wb, &id).after);
-        let beside = root.join("Old Castle 한글패치");
+        let beside = dunce::simplified(&root).join("Old Castle 한글패치");
         assert_eq!(after["place"]["state"], "done");
         assert_eq!(
             after["copy"],
@@ -183,7 +183,12 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         );
         assert!(lock(&shell.opened).is_empty(), "nothing opens by itself");
         wb.open_export_folder(id.clone()).await.unwrap();
-        assert_eq!(lock(&shell.opened).pop(), Some(beside));
+        // Windows spells one folder in two ways.
+        let opened = |folder: &Path| {
+            let path = lock(&shell.opened).pop().unwrap();
+            assert_eq!(dunce::simplified(&path), dunce::simplified(folder));
+        };
+        opened(&beside);
         for (zip, name) in [
             (false, "Old Castle 한글패치"),
             (true, "Old Castle 한글패치.zip"),
@@ -191,31 +196,21 @@ async fn a_map_is_translated_like_a_pack_and_saved_as_a_copy() {
         ] {
             let copy = wb.export_map(id.clone(), zip).await.unwrap().unwrap();
             let copy = json!(copy);
-            assert_eq!(copy["path"], path_text(&exports.join(name)));
+            let path = exports.join(name);
+            assert_eq!(copy["path"], path_text(dunce::simplified(&path)));
             assert_eq!(copy["translated"], 2);
             assert_eq!(
                 (&copy["left"], &copy["open_error"]),
                 (&json!([]), &Value::Null)
             );
             assert_eq!(copy["withheld"], json!({"rows": [], "files": []}));
-            let folder = if zip {
-                exports.clone()
-            } else {
-                exports.join(name)
-            };
-            assert_eq!(lock(&shell.opened).pop(), Some(folder));
+            opened(if zip { &exports } else { &path });
             if !zip {
-                assert_eq!(
-                    fs::read_to_string(exports.join(name).join(FUNCTION)).unwrap(),
-                    translated
-                );
+                assert_eq!(fs::read_to_string(path.join(FUNCTION)).unwrap(), translated);
             }
         }
         wb.open_export_folder(id.clone()).await.unwrap();
-        assert_eq!(
-            lock(&shell.opened).pop(),
-            Some(exports.join("Old Castle 한글패치 (2)"))
-        );
+        opened(&exports.join("Old Castle 한글패치 (2)"));
         assert_eq!(fs::read_to_string(map.join(FUNCTION)).unwrap(), INTRO);
 
         // Nobody gave this world a name, and its folder's is the person's.

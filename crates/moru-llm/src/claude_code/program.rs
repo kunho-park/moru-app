@@ -451,6 +451,7 @@ mod tests {
             .collect();
         given.sort();
         let pairs: Vec<(&str, &str)> = given.iter().map(|(n, v)| (&**n, &**v)).collect();
+        let path = std::env::join_paths(["/opt/claude/bin", "/bin"]).unwrap();
         assert_eq!(
             pairs,
             [
@@ -459,7 +460,7 @@ mod tests {
                 ("CLAUDE_CONFIG_DIR", "/config"),
                 ("HOME", "/home/person"),
                 ("HTTPS_PROXY", "http://proxy"),
-                ("PATH", "/opt/claude/bin:/bin"),
+                ("PATH", path.to_str().unwrap()),
             ]
         );
         assert_eq!(

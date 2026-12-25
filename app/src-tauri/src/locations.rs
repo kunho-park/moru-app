@@ -1268,7 +1268,7 @@ mod tests {
         *lock(&f.shell.folder) = Some(gone.clone());
         assert_eq!(
             wb.export_job("manual".into(), None).await.err().unwrap(),
-            format!("{}: not found", gone.display())
+            format!("{}: not found", dunce::simplified(&gone).display())
         );
     }
 

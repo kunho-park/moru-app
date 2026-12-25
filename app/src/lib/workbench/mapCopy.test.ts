@@ -35,6 +35,9 @@ test('counts read from the most common source, unknown ones by their own name', 
 test('a map error says its cause in the person’s language, any other stays raw', () => {
   expect(mapCause('world-several: There is more than one world here. Choose one: A, B', 'ko')).toStartWith('월드가 여러 개');
   expect(mapCause('world-open: /saves/A/session.lock: denied', 'en')).toStartWith('Minecraft has this world open');
+  expect(mapCause('map-pack-invalid: no pack.mcmeta', 'ko')).toContain('pack.mcmeta');
+  expect(mapCause('map-pack-gone: missing', 'en')).toStartWith('The chosen resource pack could not be found');
+  expect(mapCause('map-pack-large: 2GB', 'ja')).toContain('リソースパック');
   expect(mapCause('world-new: something else', 'ko')).toBeNull();
   expect(mapCause('The folder moved or was replaced.', 'ko')).toBeNull();
   expect(mapReason('texture', 'zh-CN')).toBe('资源包使用此名称');

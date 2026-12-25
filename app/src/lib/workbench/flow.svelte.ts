@@ -18,7 +18,7 @@ import { openReason } from './reviewText';
 import { readPreference, writePreference, type WorkbenchState } from './state.svelte';
 
 const fixes: Record<JobNeed, NeedView['fix']> = {
-  approval: 'see_price', budget: 'see_price', credit: 'top_up', sign_in: 'sign_in', model: 'choose_ai', folder: 'find_folder',
+  approval: 'see_price', budget: 'see_price', credit: 'top_up', sign_in: 'sign_in', model: 'choose_ai', folder: 'find_folder', map_pack: 'find_pack',
   version: 'other_pack', nothing: 'other_pack', batch: 'resume', disk: 'check_again', trouble: 'resume',
 };
 
@@ -81,6 +81,7 @@ export class LiveFlow implements Flow {
   /** What the person switched on the first screen, good while the settings say what they said then. */
   #switched = $state.raw<Partial<Record<Switch, { on: boolean; usual: boolean }>>>({});
   #counting = $state(false);
+  #mapPackBusy = $state(false);
   #beginning = $state(false);
   #job = $state<string | null>(null);
   #progress = new SvelteMap<string, JobProgress>();
@@ -679,13 +680,13 @@ export class LiveFlow implements Flow {
     return {
       pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
       kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
-      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, ways: scan.ways ?? [], pictures, units: scan.units ?? [], scope,
+      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, ways: scan.ways ?? [], mapPackBusy: this.#mapPackBusy, pictures, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: slow && Boolean(offer?.slow),
       apply: look.pack.zip ? null : look.pack.map || this.#on('apply'),
       share: this.wb.example || !this.wb.webOrigin || look.pack.zip?.missingMods ? null : this.#on('share'),
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
-      blocked: !this.#offers?.length ? 'no_ai' : !scan.pending && !picturesIncluded ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
+      blocked: !this.#offers?.length ? 'no_ai' : this.#counting || this.#mapPackBusy ? 'counting' : !scan.pending && !picturesIncluded ? 'nothing' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
       limitUsd: settings.translation.budget_usd, behind: first, problem: this.#problem,
     };
@@ -728,6 +729,37 @@ export class LiveFlow implements Flow {
       if (turn === this.#turn) this.#count(numbers);
     } catch (error) { this.#look = look; this.#problem = problemOf(error); }
     finally { this.#counting = false; }
+  }
+  async chooseMapPack(zip: boolean): Promise<void> {
+    if (!this.#look?.pack.map || this.#mapPackBusy) return;
+    this.#problem = null;
+    this.#mapPackBusy = true;
+    try {
+      const picked = await this.wb.client.call('choose_map_pack', { zip });
+      if (!picked) return;
+      await this.#rescanMapPack();
+    } catch (error) { this.#problem = problemOf(error); }
+    finally { this.#mapPackBusy = false; }
+  }
+  async clearMapPack(): Promise<void> {
+    if (!this.#look?.pack.map || this.#mapPackBusy) return;
+    this.#problem = null;
+    this.#mapPackBusy = true;
+    try {
+      await this.wb.client.call('clear_map_pack', {});
+      await this.#rescanMapPack();
+    } catch (error) { this.#problem = problemOf(error); }
+    finally { this.#mapPackBusy = false; }
+  }
+  async #rescanMapPack(): Promise<void> {
+    const look = this.#look;
+    if (!look) return;
+    if (this.step === 'check') { await this.#check(look.pack); return; }
+    const turn = ++this.#turn;
+    const scan = await this.wb.client.call('scan_selected', this.wb.pair);
+    if (turn !== this.#turn || !this.#look) return;
+    this.wb.scan = scan;
+    this.#look = { ...this.#look, scan };
   }
   async setTone(speech: SpeechLevel, terms: TermStyle): Promise<void> {
     await this.wb.saveSettingsPatch({ translation: { speech_level: speech, term_style: terms } });
@@ -853,7 +885,9 @@ export class LiveFlow implements Flow {
       case 'top_up': await this.wb.openBilling(job.crew.translate); break;
       case 'choose_ai': this.#chooseAi(job); break;
       case 'other_pack': this.go('packs'); break;
-      case 'find_folder': await this.findFolder(); break;
+      case 'find_folder':
+      case 'find_pack':
+        await this.findFolder(); break;
       default: await this.resume();
     }
   }

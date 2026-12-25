@@ -845,3 +845,59 @@ test('a map exposes pack-vs-copy ways on start, updates prices on switch, and of
   await doneFlow.flow.expandToCopy();
   expect(doneFlow.orders('resume_job')).toEqual([{ id: packDone.id, order: { scope: {}, capUsd: 0.006, unpriced: false } }]);
 });
+
+test('choosing or clearing a map resource pack rescans the map, surfaces errors, and relocates a missing pack on a job', async () => {
+  const instance = { name: 'Permafrost', version: null, minecraft_version: '1.21.4', loader: null, icon: null, map: true };
+  let pack: { name: string; chosen: boolean; fits: boolean } | null = null;
+  let scanCount = 0;
+  const { flow, orders } = await opened([], {
+    choose_map: () => folder,
+    selected_instance: () => instance,
+    scan_selected: () => {
+      scanCount++;
+      const ways = pack
+        ? [{ way: 'pack' as const, lines: 871, stays: {}, blocked: null }, { way: 'copy' as const, lines: 871, stays: {}, blocked: null }]
+        : [{ way: 'pack' as const, lines: 0, stays: { signs: 10 }, blocked: 'pack-empty' as const }, { way: 'copy' as const, lines: 10, stays: {}, blocked: null }];
+      return {
+        ...scan, entries: pack ? 871 : 10, existing: 0, pending: pack ? 871 : 10,
+        scope: pack ? { way: 'pack' } : {}, ways,
+        map: { name: 'Permafrost', release: '1.21.4', regions: 1, chunks: 4, sources: {}, unreadable: { compressions: {}, damaged_chunks: 0, files: [] }, left: [], pack },
+      };
+    },
+    choose_map_pack: ({ zip }: Record<string, unknown>) => {
+      if (zip === false) throw new Error('map-pack-invalid: missing pack.mcmeta');
+      pack = { name: 'Permafrost-RP.zip', chosen: true, fits: false };
+      return pack;
+    },
+    clear_map_pack: () => { pack = null; return null; },
+  });
+
+  await flow.pickMap(true);
+  expect([scanCount, flow.start?.map?.pack, flow.start?.lines]).toEqual([1, null, 10]);
+
+  await flow.chooseMapPack(false);
+  expect([scanCount, flow.start?.problem?.code]).toEqual([1, 'map-pack-invalid']);
+
+  await flow.chooseMapPack(true);
+  expect([scanCount, flow.start?.problem, flow.start?.map?.pack, flow.start?.lines, flow.start?.scope.way]).toEqual([
+    2, null, { name: 'Permafrost-RP.zip', chosen: true, fits: false }, 871, 'pack',
+  ]);
+  expect(orders('choose_map_pack')).toEqual([{ zip: false }, { zip: true }]);
+
+  await flow.clearMapPack();
+  expect([scanCount, flow.start?.map?.pack, flow.start?.lines]).toEqual([3, null, 10]);
+  expect(orders('clear_map_pack')).toEqual([{}]);
+
+  // A job standing still on a missing chosen resource pack relocates via relocate_job.
+  const stuckPackJob: Job = {
+    ...job, id: 'job-pack-gone', is_map: true, state: 'paused',
+    now: { state: 'needs', what: 'map_pack', error: 'map-pack-gone: missing' },
+  };
+  const stuck = await opened([stuckPackJob], {
+    relocate_job: () => ({ ...running, id: stuckPackJob.id, is_map: true }),
+  });
+  stuck.flow.openJob(stuckPackJob.id);
+  expect(stuck.flow.work?.need).toMatchObject({ what: 'map_pack', fix: 'find_pack' });
+  await stuck.flow.fix();
+  expect(stuck.orders('relocate_job')).toEqual([{ id: stuckPackJob.id }]);
+});

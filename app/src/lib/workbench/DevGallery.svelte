@@ -76,6 +76,7 @@
   let applyChoice = $state<boolean | null>(null);
   let shareChoice = $state<boolean | null>(null);
   let scopeChoice = $state<Scope | null>(null);
+  let mapPackOverride = $state<import('./ipc').MapResourcePack | null | undefined>(undefined);
   let v20Dismissed = $state(false);
   let shell = $state<AppShell>();
   let overlayState = $state<PageOverlay | null>(null);
@@ -554,6 +555,7 @@
     applyChoice = null;
     shareChoice = null;
     scopeChoice = null;
+    mapPackOverride = undefined;
     overlayState = null;
     chatState = null;
     historyState = null;
@@ -671,6 +673,7 @@
 
     const start = base.start ? {
       ...base.start,
+      map: base.start.map && mapPackOverride !== undefined ? { ...base.start.map, pack: mapPackOverride } : base.start.map,
       lines: selectedWay ? wayLines : base.start.lines,
       offers: scaledOffers,
       scope: activeScope ?? base.start.scope,
@@ -704,6 +707,8 @@
       setApply(on) { applyChoice = on; },
       setShare(on) { shareChoice = on; },
       async setScope(scope) { scopeChoice = scope; },
+      async chooseMapPack(zip) { mapPackOverride = { name: zip ? 'Custom-Map-Pack.zip' : 'Custom-Map-Pack', chosen: true, fits: true }; },
+      async clearMapPack() { mapPackOverride = null; },
       async begin() { switchSample('4-working'); },
       async pause() { switchSample('4-paused'); },
       async resume() { switchSample('4-working'); },

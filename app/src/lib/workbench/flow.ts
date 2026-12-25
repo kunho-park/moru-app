@@ -171,6 +171,8 @@ export type StartView = {
   map: MapInfo | null;
   /** Available translation ways for a map (resource pack only vs. translated map copy); empty for a modpack. */
   ways?: MapWayOption[];
+  /** Picking or removing a separate resource pack for this map and rescanning it. */
+  mapPackBusy?: boolean;
   /** Pictures that may have words (wall pictures on a map, menu/guide pictures in a modpack). */
   pictures?: number;
   /** The pack by mod and kind, and what is left out of it (`scope.ts` edits it). */
@@ -226,7 +228,7 @@ export type Crew = { pictures?: number; terms: number; translate: number; review
 /** What only the person can put right, and the one thing that does. */
 export type NeedView = {
   what: JobNeed;
-  fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' | 'find_folder' | 'check_again' | 'resume' | 'other_pack';
+  fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' | 'find_folder' | 'find_pack' | 'check_again' | 'resume' | 'other_pack';
   problem: Problem | null;
 };
 /** An AI that can go on with the job from here, and what is left at its price. */
@@ -425,6 +427,10 @@ export interface Flow {
   setApply(on: boolean): void;
   setShare(on: boolean): void;
   setScope(scope: Scope): Promise<void>;
+  /** Choose a separate resource pack (ZIP or folder) for the open map and re-scan it. */
+  chooseMapPack?(zip: boolean): Promise<void>;
+  /** Take off the separately chosen resource pack for the open map and re-scan it. */
+  clearMapPack?(): Promise<void>;
   /** For this and later translations. */
   setTone(speech: SpeechLevel, terms: TermStyle): Promise<void>;
   /** The one click: translate, review, put into the game and share, up to the cap that shows. */

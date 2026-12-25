@@ -157,6 +157,7 @@ describe('Step 4 working progress and recovery buttons', () => {
     expect(workRecoveryAction(flowSamples['4-wait-limit'].work!, 'ko', ko).kind).toBe('resume-other');
     expect(workRecoveryAction(flowSamples['4-wait-network'].work!, 'ko', ko).kind).toBe('check-now');
     expect(workRecoveryAction(flowSamples['4-need-credit'].work!, 'ko', ko)).toMatchObject({ kind: 'fix', label: ko.fix_top_up });
+    expect(workRecoveryAction(flowSamples['4-need-map-pack'].work!, 'ko', ko)).toMatchObject({ kind: 'fix', tone: 'danger', label: ko.fix_find_pack });
     expect(workRecoveryAction(flowSamples['4-paused'].work!, 'ko', ko).kind).toBe('resume');
   });
 });

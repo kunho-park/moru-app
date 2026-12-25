@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, CircleAlert, Download, ExternalLink, Globe, LoaderCircle } from '@lucide/svelte';
+  import { Check, CircleAlert, Download, ExternalLink, Globe, LoaderCircle, Package } from '@lucide/svelte';
   import { copy as baseCopy } from './copy';
   import type { Flow, Problem } from './flow';
   import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
@@ -18,6 +18,7 @@
   let base = $derived(baseCopy(locale));
   let check = $derived(flow.check);
   let num = $derived(new Intl.NumberFormat(locale));
+  let packMenuOpen = $state(false);
 
   let packMeta = $derived.by(() => {
     if (!check) return '';
@@ -130,7 +131,28 @@
                   <button type="button" class="btn btn-ghost" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
                 {/if}
               {:else}
-                <button type="button" class="btn btn-lg btn-primary" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
+                {#if check.pack.map && check.why === 'empty'}
+                  <div class="pack-menu-wrap">
+                    <button type="button" class="btn btn-lg btn-primary" aria-expanded={packMenuOpen} onclick={() => (packMenuOpen = !packMenuOpen)}>
+                      <Package size={17} aria-hidden="true" />{t.mapPackPickCta}
+                    </button>
+                    {#if packMenuOpen}
+                      <div class="pack-popover" role="dialog" aria-label={t.mapPackPickTitle}>
+                        <button type="button" class="pack-option" onclick={() => { packMenuOpen = false; void flow.chooseMapPack?.(true); }}>
+                          <strong>ZIP</strong>
+                          <span>{t.mapPackZipDesc}</span>
+                        </button>
+                        <button type="button" class="pack-option" onclick={() => { packMenuOpen = false; void flow.chooseMapPack?.(false); }}>
+                          <strong>{t.mapPackFolder}</strong>
+                          <span>{t.mapPackFolderDesc}</span>
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                  <button type="button" class="btn btn-ghost" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
+                {:else}
+                  <button type="button" class="btn btn-lg btn-primary" onclick={() => flow.go('packs')}>{t.pickOtherPack}</button>
+                {/if}
               {/if}
             </div>
             {#if fresh}<p class="action-note">{priceNote(fresh.cost, locale, t)}</p>{/if}
@@ -244,4 +266,23 @@
   .shared-card { display: flex; flex-direction: column; gap: 12px; }
   .shared-head { display: flex; align-items: center; gap: 8px; }
   .shared-strong { margin: 0; font-size: var(--fs-md); font-weight: 650; color: var(--fg); }
+  .pack-menu-wrap { position: relative; }
+  .pack-popover {
+    position: absolute;
+    inset: calc(100% + 6px) auto auto 0;
+    z-index: 20;
+    width: 240px;
+    padding: 6px;
+    border-radius: var(--radius-pop);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .pack-option { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: var(--radius-control); min-height: 44px; }
+  .pack-option:hover { background: var(--surface-2); }
+  .pack-option strong { font-size: var(--fs-sm); color: var(--fg); }
+  .pack-option span { font-size: var(--fs-xs); color: var(--fg-muted); }
 </style>

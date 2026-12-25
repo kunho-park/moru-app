@@ -223,7 +223,7 @@ export function workRecoveryAction(work: WorkView, locale: Locale, t: FlowCopy):
   if (work.need) {
     const { title, sub } = needCopy(work.need.what, t);
     const lines = work.rest ? new Intl.NumberFormat(locale).format(work.rest.lines) : '';
-    const danger = work.need.what === 'folder' || work.need.what === 'disk' || work.need.what === 'trouble';
+    const danger = work.need.what === 'folder' || work.need.what === 'map_pack' || work.need.what === 'disk' || work.need.what === 'trouble';
     return {
       kind: 'fix',
       label: fixLabel(work.need.fix, t),

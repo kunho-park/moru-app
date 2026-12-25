@@ -27,6 +27,8 @@
 
   let detailOpen = $state(false);
   const details = modal(() => (detailOpen = false));
+  let packMenuOpen = $state(false);
+  let packMenuEl = $state<HTMLElement | null>(null);
   let scopeTab = $state<'mods' | 'kinds'>('mods');
   let modQuery = $state('');
   let modPage = $state(0);
@@ -53,6 +55,8 @@
   let kinds = $derived(start ? kindRows(start.units, start.scope) : []);
   let ways = $derived(start?.ways ?? []);
   let activeWay = $derived<MapWay>(start ? mapWayOf(start.scope) : 'copy');
+  let mapPack = $derived(start?.map?.pack ?? null);
+  let mapPackBusy = $derived(Boolean(start?.mapPackBusy));
   let pictureCount = $derived(start?.pictures ?? 0);
   let picturesOn = $derived(start ? !picturesLeftOut(start.scope) : true);
   let picturesLabel = $derived(start?.map ? t.switchPicturesLabel : t.switchPackPicturesLabel);
@@ -81,24 +85,108 @@
     void flow.begin();
   }
 
+  function onWindowPointerDown(event: PointerEvent) {
+    if (!packMenuOpen) return;
+    if (packMenuEl && event.target instanceof Node && !packMenuEl.contains(event.target)) {
+      packMenuOpen = false;
+    }
+  }
+
+  function onWindowKeydown(event: KeyboardEvent) {
+    if (packMenuOpen && event.key === 'Escape') {
+      event.stopPropagation();
+      packMenuOpen = false;
+    }
+  }
+
+  function pickMapPack(zip: boolean) {
+    packMenuOpen = false;
+    void flow.chooseMapPack?.(zip);
+  }
+
   const speechLevels: SpeechLevel[] = ['auto', 'polite', 'banmal', 'hage'];
   const termStyles: TermStyle[] = ['auto', 'translate', 'transliterate'];
 </script>
 
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
+
 {#if start && actionInfo}
   <main class="stage-wrap is-centered">
     <div class="split-stage stage-enter">
-      <!-- Left column: pack identity (once), headline with fact, scan facts, single sage CTA, exact USD cap -->
+      <!-- Left column: pack identity (once), quiet map pack line, headline with fact, scan facts, single sage CTA, exact USD cap -->
       <section class="split-left">
-        <div class="pack-anchor">
-          <PackAvatar name={start.pack.name} icon={start.pack.icon} map={start.pack.map} size="lg" />
-          <div class="pack-anchor-text">
-            <span class="pack-anchor-name name-original" title={start.pack.name}>{start.pack.name}</span>
-            <span class="fact-line">
-              {#if packMeta}<span>{packMeta}</span><span class="fact-dot" aria-hidden="true"></span>{/if}
-              <span>{langLabel(start.source)} → {langLabel(start.target)}</span>
-            </span>
+        <div class="pack-head-group">
+          <div class="pack-anchor">
+            <PackAvatar name={start.pack.name} icon={start.pack.icon} map={start.pack.map} size="lg" />
+            <div class="pack-anchor-text">
+              <span class="pack-anchor-name name-original" title={start.pack.name}>{start.pack.name}</span>
+              <span class="fact-line">
+                {#if packMeta}<span>{packMeta}</span><span class="fact-dot" aria-hidden="true"></span>{/if}
+                <span>{langLabel(start.source)} → {langLabel(start.target)}</span>
+              </span>
+            </div>
           </div>
+
+          {#if start.map}
+            <div class="map-pack-line" bind:this={packMenuEl}>
+              <span class="map-pack-info">
+                {#if mapPackBusy}
+                  <LoaderCircle size={13} class="spin" aria-hidden="true" />
+                  <span>{t.mapPackChecking}</span>
+                {:else if mapPack}
+                  <Package size={13} aria-hidden="true" />
+                  <span class="map-pack-kind">{mapPack.chosen ? t.mapPackChosen : t.mapPackIncluded}</span>
+                  <span class="fact-dot" aria-hidden="true"></span>
+                  <span class="map-pack-name name-original" title={mapPack.name}>{mapPack.name}</span>
+                  {#if !mapPack.fits}
+                    <span class="map-pack-mismatch">{t.mapPackOtherVersion}</span>
+                  {/if}
+                {:else}
+                  <Package size={13} aria-hidden="true" />
+                  <span>{t.mapPackNone}</span>
+                {/if}
+              </span>
+
+              {#if !mapPackBusy}
+                <span class="map-pack-actions">
+                  <button
+                    type="button"
+                    class="quiet-link"
+                    aria-expanded={packMenuOpen}
+                    aria-haspopup="dialog"
+                    disabled={start.blocked === 'starting'}
+                    onclick={() => (packMenuOpen = !packMenuOpen)}
+                  >
+                    {mapPack ? t.mapPackReplace : t.mapPackAdd}
+                  </button>
+                  {#if mapPack?.chosen}
+                    <span class="fact-dot" aria-hidden="true"></span>
+                    <button
+                      type="button"
+                      class="quiet-link"
+                      disabled={start.blocked === 'starting'}
+                      onclick={() => { packMenuOpen = false; void flow.clearMapPack?.(); }}
+                    >
+                      {t.mapPackClear}
+                    </button>
+                  {/if}
+                </span>
+              {/if}
+
+              {#if packMenuOpen}
+                <div class="map-pack-popover" role="dialog" aria-label={t.mapPackPickTitle}>
+                  <button type="button" class="map-pack-option" onclick={() => pickMapPack(true)}>
+                    <strong>ZIP</strong>
+                    <span>{t.mapPackZipDesc}</span>
+                  </button>
+                  <button type="button" class="map-pack-option" onclick={() => pickMapPack(false)}>
+                    <strong>{t.mapPackFolder}</strong>
+                    <span>{t.mapPackFolderDesc}</span>
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         <h1 class="hero-title">{actionInfo.headline}</h1>
@@ -507,9 +595,97 @@
 {/if}
 
 <style>
+  .pack-head-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   .pack-anchor { display: flex; align-items: center; gap: 14px; min-width: 0; }
   .pack-anchor-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .pack-anchor-name { font-size: var(--fs-md); font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .map-pack-line {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    font-size: var(--fs-xs);
+    color: var(--fg-muted);
+    min-width: 0;
+  }
+  .map-pack-info {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .map-pack-info :global(svg) { flex: none; color: var(--fg-subtle); }
+  .map-pack-kind { color: var(--fg-muted); white-space: nowrap; }
+  .map-pack-name {
+    color: var(--fg-2);
+    font-weight: 560;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 24ch;
+  }
+  .map-pack-mismatch {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--radius-control);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .map-pack-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+  .quiet-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 0 4px;
+    border-radius: var(--radius-control);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    color: var(--fg-2);
+    text-decoration: underline;
+    text-decoration-color: var(--line-strong);
+    text-underline-offset: 3px;
+    transition: color 140ms ease, background-color 140ms ease;
+  }
+  .quiet-link:hover:not(:disabled) { color: var(--fg); background: var(--surface); }
+  .map-pack-popover {
+    position: absolute;
+    inset: calc(100% + 6px) auto auto 0;
+    z-index: 20;
+    width: 240px;
+    padding: 6px;
+    border-radius: var(--radius-pop);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transform-origin: top left;
+    animation: popIn 160ms var(--ease-ui) both;
+  }
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(0.96) translateY(-2px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
+  }
+  .map-pack-option {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 12px;
+    border-radius: var(--radius-control);
+    min-height: 44px;
+    transition: background-color 140ms ease;
+  }
+  .map-pack-option:hover { background: var(--surface-2); }
+  .map-pack-option strong { font-size: var(--fs-sm); color: var(--fg); }
+  .map-pack-option span { font-size: var(--fs-xs); color: var(--fg-muted); }
   .fact-stack { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .fact-stack li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-sm); color: var(--fg-2); font-variant-numeric: tabular-nums; }
   .kind-summary { color: var(--fg-muted); font-size: var(--fs-xs); gap: 6px 8px; }
@@ -649,5 +825,6 @@
   .choice-stack.is-recounting { opacity: 0.65; transition: opacity 150ms ease; }
   @media (prefers-reduced-motion: reduce) {
     .way-card:active:not(:disabled) { transform: none; }
+    .map-pack-popover { animation: none; }
   }
 </style>

@@ -295,6 +295,8 @@ export type Scan = LanguagePair & {
 export type MapReason = 'command' | 'unread_command' | 'stored' | 'texture' | 'unread_chunks' | 'game' | 'argument' | 'disabled' | 'score' | 'drawn';
 /** `count`: how often it stands in the map. `place`: one of them, `<review file>#<key>`. */
 export type MapLeft = { text: string; reason: MapReason; count: number; place: string };
+/** A resource pack attached to a map: bundled inside it or chosen separately by the person. */
+export type MapResourcePack = { name: string; chosen: boolean; fits: boolean };
 export type MapInfo = {
   name: string; release: string | null; regions: number; chunks: number;
   /** Places with text by what holds it: `signs`, `book_pages`, `functions`… */
@@ -305,6 +307,8 @@ export type MapInfo = {
   left: MapLeft[];
   /** Rows of the map that a resource pack alone covers (language keys). */
   pack_rows?: number;
+  /** The resource pack used with this map (bundled or chosen separately); null when none. */
+  pack?: MapResourcePack | null;
 };
 /** A translated copy of a map. `directory`: the folder that opens — the copy, or the one its zip is in.
  * `withheld`: rows to fix in review; `left`: texts the map keeps whatever is translated. */
@@ -623,7 +627,7 @@ export type JobAi = AiConnection & { crew: JobCrew; quote: Quote };
 /** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
  * AI's credit or sign-in, a model that is gone, the pack's folder, another version of the pack, nothing left to
  * translate, a refused batch, a full disk, or a run that failed again and again. */
-export type JobNeed = 'approval' | 'budget' | 'credit' | 'sign_in' | 'model' | 'folder' | 'version' | 'nothing' | 'batch' | 'disk' | 'trouble';
+export type JobNeed = 'approval' | 'budget' | 'credit' | 'sign_in' | 'model' | 'folder' | 'map_pack' | 'version' | 'nothing' | 'batch' | 'disk' | 'trouble';
 
 /** Where a provider's API account is topped up (`billingPage`). */
 export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
@@ -666,6 +670,10 @@ type Commands = {
   cancel_scan: [Empty, null];
   /** Attaches a map like a modpack folder: a world folder, or with `zip` the zip it is shared as. */
   choose_map: [{ zip: boolean }, string | null];
+  /** Attaches a separate resource pack (ZIP or folder) to the currently selected map. */
+  choose_map_pack: [{ zip: boolean }, MapResourcePack | null];
+  /** Takes the separately chosen resource pack off the currently selected map. */
+  clear_map_pack: [Empty, null];
   open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];

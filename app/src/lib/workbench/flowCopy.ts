@@ -288,6 +288,8 @@ const words = {
   need_budget_sub: ['남은 {lines}줄 계속 여부 선택', '{lines} {lines|line|lines} left', '残り {lines} 行', '剩余 {lines} 行'],
   need_folder_title: ['모드팩 폴더를 찾지 못했어요', 'Modpack folder not found', 'Modpack フォルダー未検出', '找不到整合包文件夹'],
   need_folder_sub: ['폴더 이동 · 위치 다시 지정', 'Folder moved · relocate', '移動済み · 再指定', '文件夹已移动 · 重新定位'],
+  need_map_pack_title: ['고른 리소스팩을 찾지 못했어요', 'Resource pack not found', 'リソースパック未検出', '找不到所选资源包'],
+  need_map_pack_sub: ['파일 이동 · 리소스팩 다시 지정', 'File moved · relocate pack', '移動済み · 再指定', '文件已移动 · 重新定位'],
   need_disk_title: ['저장 공간이 부족해요', 'Disk space full', '空き容量不足', '磁盘空间不足'],
   need_disk_sub: ['공간 확보 뒤 재개', 'Free space then resume', '空き容量を確保して再開', '释放空间后继续'],
   need_version_title: ['모드팩 버전이 바뀌었어요', 'Modpack version changed', 'Modpack バージョン変更', '整合包版本已变更'],
@@ -305,6 +307,7 @@ const words = {
   fix_top_up: ['충전 페이지 열기', 'Open top-up page', 'チャージページを開く', '打开充值页面'],
   fix_choose_ai: ['다른 AI 고르기', 'Choose another AI', '別の AI を選ぶ', '选择其他 AI'],
   fix_find_folder: ['폴더 다시 찾기', 'Locate folder', 'フォルダーを探す', '重新定位文件夹'],
+  fix_find_pack: ['리소스팩 다시 찾기', 'Locate resource pack', 'リソースパックを探す', '重新定位资源包'],
   fix_check_again: ['다시 확인하기', 'Check pack again', 'もう一度確認', '重新检查'],
   fix_resume: ['이어서 번역', 'Resume translation', '翻訳を再開', '继续翻译'],
   fix_other_pack: ['다른 모드팩 고르기', 'Choose another pack', '別の Modpack を選ぶ', '选择其他整合包'],
@@ -545,7 +548,7 @@ export function needCopy(need: JobNeed, t: FlowCopy): { title: string; sub: stri
   return { title: t[`need_${need}_title`], sub: t[`need_${need}_sub`] };
 }
 
-export function fixLabel(fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' | 'find_folder' | 'check_again' | 'resume' | 'other_pack', t: FlowCopy): string {
+export function fixLabel(fix: 'see_price' | 'sign_in' | 'top_up' | 'choose_ai' | 'find_folder' | 'find_pack' | 'check_again' | 'resume' | 'other_pack', t: FlowCopy): string {
   return t[`fix_${fix}`];
 }
 

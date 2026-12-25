@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek};
 use std::sync::LazyLock;
 
 use regex::{Regex, bytes};
@@ -41,6 +41,7 @@ use crate::structured::datapack::value;
 
 /// The world's own resource pack, before and since Java 26.1.
 pub(super) const RESOURCES: [&str; 2] = ["resources.zip", "resourcepacks/resources.zip"];
+const MOVED_RESOURCES: i32 = 4786;
 
 /// How a file is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,7 +698,7 @@ impl Read {
 /// A member name of an opened zip, by index.
 pub(super) type Packed = zip::ZipArchive<Cursor<Held>>;
 
-pub(super) fn open_pack(bytes: Vec<u8>) -> std::io::Result<Packed> {
+pub(super) fn open_pack(bytes: Vec<u8>) -> io::Result<Packed> {
     Ok(zip::ZipArchive::new(Cursor::new(Held::from(bytes)))?)
 }
 
@@ -1169,16 +1170,24 @@ fn pack<O: Observer>(
 /// No text file of a pack comes near this.
 const MAX_MEMBER: u64 = 256 * 1024 * 1024;
 
-pub(super) fn read_member(archive: &mut Packed, index: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
+pub(super) fn read_member<R: io::Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+) -> io::Result<Vec<u8>> {
+    use io::Read as _;
     let member = archive.by_index(index)?;
     if member.size() > MAX_MEMBER {
-        return Err(std::io::Error::other("the file is too large"));
+        return Err(io::Error::other("the file is too large"));
     }
     // The size is what the zip says, not what is there.
     let mut bytes = Vec::with_capacity(member.size().min(1 << 24) as usize);
     member.take(MAX_MEMBER + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Where the world's own resource pack goes in a version.
+pub(super) fn resources_path(version: i32) -> &'static str {
+    RESOURCES[usize::from(version >= MOVED_RESOURCES)]
 }
 
 /// The world's own resource pack, when it has one.
@@ -1191,7 +1200,7 @@ pub(super) fn resources(save: &Save) -> Option<usize> {
 /// Names the pack gives a look of their own, with OptiFine's or CIT
 /// Resewn's rules or since Java 1.21.5 with the game's: a translated item
 /// would lose its texture.
-pub(super) fn textured_names(archive: &mut Packed) -> Vec<Regex> {
+pub(super) fn textured_names<R: io::Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<Regex> {
     let rules = |name: &str| {
         (name.ends_with(".properties") && name.contains("/cit/"))
             || (name.ends_with(".json") && name.contains("/items/"))
@@ -1315,7 +1324,10 @@ fn name_rule(line: &str) -> Option<Regex> {
 }
 
 /// Language files of the resource pack, as a scan lists them.
-pub(super) fn languages(path: &str, archive: &Packed) -> Vec<(usize, String)> {
+pub(super) fn languages<R: io::Read + Seek>(
+    path: &str,
+    archive: &zip::ZipArchive<R>,
+) -> Vec<(usize, String)> {
     (0..archive.len())
         .filter_map(|index| {
             let name = archive.name_for_index(index)?.ok()?;
@@ -1338,8 +1350,9 @@ pub(crate) fn drop_games_lines(
     lines: &mut Entries,
     games: &dyn Fn(&str) -> Option<Entries>,
 ) {
-    let games = path
-        .rsplit_once("/minecraft/lang/")
+    let games = ["/minecraft/lang/", "/realms/lang/"]
+        .iter()
+        .find_map(|folder| path.rsplit_once(folder))
         .and_then(|(_, name)| name.split_once('.'))
         .filter(|(name, _)| name.eq_ignore_ascii_case(locale))
         .and_then(|_| games(locale));

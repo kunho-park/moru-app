@@ -373,3 +373,81 @@ fn a_copy_counts_the_lines_of_its_pack_too() {
     });
     assert_eq!((copy.changed, copy.translated), (2, 2));
 }
+
+#[test]
+fn a_pack_beside_a_map_goes_into_the_maps_own() {
+    let function = concat!(
+        "give @p stone{display:{Name:'{\"text\":\"Old Key\"}'}}\n",
+        "say Welcome\n",
+    );
+    let beside = zipped(&[
+        (
+            "pack.mcmeta",
+            br#"{"pack":{"pack_format":9,"description":"Castle"}}"#,
+        ),
+        (
+            "assets/castle/lang/en_us.json",
+            br#"{"castle.gate":"The gate is open","castle.bell":"The bell rings"}"#,
+        ),
+        (
+            "assets/minecraft/optifine/cit/key.properties",
+            b"type=item\nitems=stone\nnbt.display.Name=Old Key\ntexture=key",
+        ),
+    ]);
+    let gate = "castle.gate".to_owned();
+    for own in [None, Some(br#"{"castle.bell":"DONG"}"#.as_slice())] {
+        let world = small(3105, "1.19", "", function);
+        if let Some(lines) = own {
+            let own = zipped(&[("assets/castle/lang/ko_kr.json", lines)]);
+            world.file("resources.zip", own);
+        }
+        // In the zip a map is shared in, and in the world itself.
+        let mut files = files_below(&world.root);
+        let alone = crate::world::patch::fingerprint(&world.root).unwrap();
+        world.file("Castle Pack.zip", beside.clone());
+        let unpacked = world.root.clone();
+        let named: Vec<(String, Vec<u8>)> = std::mem::take(&mut files)
+            .into_iter()
+            .map(|(name, bytes)| (format!("Castle/{name}"), bytes))
+            .chain([("Castle Pack.zip".to_owned(), beside.clone())])
+            .collect();
+        let all: Vec<(&str, &[u8])> = named
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let shared = world.out.join("shared.zip");
+        std::fs::write(&shared, zipped(&all)).unwrap();
+        assert_eq!(crate::world::patch::fingerprint(&shared).unwrap(), alone);
+
+        for source in [unpacked, shared] {
+            let found = scan(&source);
+            let rows = rows(&found);
+            let mut texts: Vec<&str> = rows.iter().map(|(_, text)| text.as_str()).collect();
+            texts.sort_unstable();
+            assert_eq!(texts, ["The bell rings", "The gate is open", "Welcome"]);
+            let map = found.map.as_ref().unwrap();
+            assert_eq!(map.pack_rows, 2);
+            assert!(map.left.iter().any(|left| left.reason == Reason::Texture));
+
+            let out = tempfile::tempdir().unwrap();
+            let copy = copy_to(&source, out.path(), "copy", |_, text| Some(loud(text)));
+            assert_eq!((copy.changed, copy.translated), (2, 3));
+            let pack = std::fs::read(copy.path.join("resources.zip")).unwrap();
+            let pack = members(pack);
+            let lines = &pack["assets/castle/lang/ko_kr.json"];
+            let lines: BTreeMap<String, String> = serde_json::from_slice(lines).unwrap();
+            // What the map has in the language itself stays.
+            let bell = own.map_or("THE BELL RINGS", |_| "DONG");
+            assert_eq!(lines[&gate], "THE GATE IS OPEN");
+            assert_eq!(lines["castle.bell"], bell);
+            assert_eq!(pack.contains_key("pack.mcmeta"), own.is_none());
+            let files = outputs(&found, |_, text| Some(loud(text)));
+            let small = crate::world::pack(&source, &files, ("en_us", "ko_kr")).unwrap();
+            assert_eq!(small.translated, 2);
+            let small = members(small.bytes);
+            let about: serde_json::Value = serde_json::from_slice(&small["pack.mcmeta"]).unwrap();
+            assert_eq!(about["pack"]["pack_format"], 9);
+            assert!(small.contains_key("assets/castle/lang/ko_kr.json"));
+        }
+    }
+}

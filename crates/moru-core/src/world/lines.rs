@@ -1,25 +1,24 @@
-//! What of a translation a resource pack alone shows: the lines of a map's
-//! own language files. A player puts it among their other packs, and the map
-//! stays as it is.
+//! What a resource pack alone shows of a translation: the lines of a map's
+//! language files. A player puts it among their other packs, and the map stays
+//! as it is. A copy of the map has them in its own pack.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(feature = "native")]
 use std::path::Path;
 
 use serde_json::Value;
 
-use super::copy::letters;
-use super::resources::{is_own_font, letters_behind, with_letters};
-use super::save::Save;
-use super::scan::{self, Packed};
-use crate::archive::{self, NewMember};
-use crate::output::{
-    DEFAULT_PACK_FORMAT, PACK_ICON, mcmeta, pack_format_for_minecraft_version, pack_metadata,
-};
-use crate::parsers::{Entries, json, lang};
-use crate::translated::{FileOutput, replace_locale_in_path};
+use super::resources::{is_own_font, with_letters};
+use super::save::{Archive, Save};
+use super::scan;
+use crate::archive;
+use crate::mcmeta::{self, DEFAULT_PACK_FORMAT, pack_format_for_minecraft_version, pack_metadata};
+use crate::parsers::{Entries, json};
+use crate::translated::{FileOutput, language_file, replace_locale_in_path};
 
 /// The lines of a map's translation as a resource pack.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct LinePack {
     /// The pack, a zip.
@@ -30,85 +29,58 @@ pub struct LinePack {
 }
 
 /// A pack with what `files` translate of the language files that the map at
-/// `source` has. The rest of them stands in the map and needs a copy of it.
+/// `source` has, in it or beside it. The rest of them stands in the map and
+/// needs a copy of it.
+#[cfg(feature = "native")]
 pub fn pack(
     source: &Path,
     files: &[FileOutput],
-    (from, into): (&str, &str),
+    locales: (&str, &str),
 ) -> Result<LinePack, String> {
-    const NONE: &str = "pack-empty: None of this translation is in the map's language files.";
-    let save = Save::open(source)?;
-    let index = scan::resources(&save).ok_or(NONE)?;
-    let path = &save.files[index].path;
-    let bytes = save.reader().read(index);
-    let own = bytes.and_then(scan::open_pack);
-    let mut own = own.map_err(|error| format!("{path}: {error}"))?;
-    let format = pack_format_for_minecraft_version(save.release.as_deref(), DEFAULT_PACK_FORMAT);
-    let layers = layers(&mut own, format);
+    use super::save::{Held, Storage};
+    use crate::archive::NewMember;
 
-    let given: Vec<(&FileOutput, &str)> = files
+    let save = Save::open(source)?;
+    let mut packs = save.beside();
+    if let Some(index) = scan::resources(&save) {
+        let path = &save.files[index].path;
+        let bytes = save.reader().read(index).map(Held::from);
+        let own = bytes.and_then(|bytes| (&bytes as &dyn Storage).archive());
+        let own = own.map_err(|error| format!("{path}: {error}"))?;
+        packs.push((path.clone(), own));
+    }
+    let lines = files
         .iter()
-        .filter_map(|file| {
-            let (pack, member) = archive::split_member(&file.source_path)?;
-            (pack == path).then_some((file, member))
-        })
-        .collect();
+        .filter(|file| !super::is_rows(&file.source_path));
+    let letters = super::copy::letters(lines);
+    let mut shown = Shown::default();
     let mut translated = 0;
-    let mut lines: BTreeMap<String, (&str, Entries)> = BTreeMap::new();
-    for layer in &layers {
-        for (file, member) in &given {
-            let Some(name) = below(member, layer) else {
-                continue;
-            };
+    for (path, mut pack) in packs {
+        for file in shown.add(&save, (&path, &mut pack), files, locales, &letters) {
             let has = |key: &&String| file.full.contains_key(*key);
             translated += file.source.keys().filter(has).count();
-            let name = replace_locale_in_path(name, from, into, true);
-            let (_, lines) = lines
-                .entry(name)
-                .or_insert_with(|| (*member, Entries::new()));
-            let new = file.fresh.iter();
-            lines.extend(new.map(|(key, text)| (key.clone(), text.clone())));
         }
     }
-    lines.retain(|_, (_, lines)| !lines.is_empty());
-    if lines.is_empty() {
-        return Err(NONE.to_owned());
+    shown.lines.retain(|_, (_, lines)| !lines.is_empty());
+    if shown.lines.is_empty() {
+        return Err(
+            "pack-empty: None of this translation is in the map's language files.".to_owned(),
+        );
     }
 
-    let fonts = own.file_names().filter_map(Result::ok);
-    let fonts = fonts.filter(|name| is_own_font(name)).map(Cow::into_owned);
-    let fonts: BTreeSet<String> = fonts.collect();
-    let mut text = |name: &str| {
-        let index = own.index_for_name(name)?;
-        let bytes = scan::read_member(&mut own, index).ok()?;
-        Some(crate::text::decode(&bytes))
-    };
     let mut members: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (name, (original, lines)) in lines {
-        let written = if name.ends_with(".json") {
-            json::to_pretty(&json::object_of(&lines), 4)
-        } else {
-            let original = text(original).unwrap_or_default();
-            lang::dump_text(&lines, lang::has_parse_escapes_directive(&original))
-        };
-        members.insert(name, written.into_bytes());
+    for (name, (original, lines)) in &shown.lines {
+        let written = written(name, original, lines, None);
+        members.extend(written.map(|written| (name.clone(), written.into_bytes())));
     }
     // The world's own pack is above all others, so its fonts keep their
     // letters and get the ones they lack from below.
-    let letters = letters(given.iter().map(|(file, _)| *file));
-    for font in &fonts {
-        let name = layers.iter().find_map(|layer| below(font, layer));
-        if let Some(name) = name
-            && let Some(source) = text(font)
-            && with_letters(&source, &letters, save.version).is_some()
-            && let Some(behind) = letters_behind(save.version)
-        {
-            members.insert(name.to_owned(), behind.into_bytes());
-        }
+    if let Some(behind) = super::resources::letters_behind(save.version) {
+        let fonts = shown.fonts.into_iter();
+        members.extend(fonts.map(|name| (name, behind.clone().into_bytes())));
     }
-    let about = pack_metadata(format, &mcmeta::default_description(into, None));
-    members.insert("pack.mcmeta".to_owned(), about.into_bytes());
-    members.insert("pack.png".to_owned(), PACK_ICON.to_vec());
+    members.insert("pack.mcmeta".to_owned(), about(&save, locales.1));
+    members.insert("pack.png".to_owned(), crate::output::PACK_ICON.to_vec());
     let members: Vec<NewMember<'_>> = members
         .iter()
         .map(|(name, data)| NewMember {
@@ -121,6 +93,108 @@ pub fn pack(
     Ok(LinePack { bytes, translated })
 }
 
+/// What another pack has to show of some packs' translation.
+#[derive(Default)]
+pub(super) struct Shown {
+    /// The lines, by the language file they go into and with the text of the
+    /// one they are from.
+    pub lines: BTreeMap<String, (String, Entries)>,
+    /// The fonts without some of its letters.
+    pub fonts: BTreeSet<String>,
+}
+
+impl Shown {
+    /// Add what `files` translate of `pack`, which is at `path`. The answer is
+    /// the files that are in it.
+    pub fn add<'f>(
+        &mut self,
+        save: &Save,
+        (path, pack): (&str, &mut Archive),
+        files: &'f [FileOutput],
+        (from, into): (&str, &str),
+        letters: &HashSet<char>,
+    ) -> Vec<&'f FileOutput> {
+        let layers = layers(pack, format_of(save));
+        let fonts = pack.file_names().filter_map(Result::ok);
+        let fonts = fonts.filter(|name| is_own_font(name)).map(Cow::into_owned);
+        let fonts: Vec<String> = fonts.collect();
+        let mut text = |name: &str| {
+            let index = pack.index_for_name(name)?;
+            let bytes = scan::read_member(pack, index).ok()?;
+            Some(crate::text::decode(&bytes))
+        };
+        let given = files.iter().filter_map(|file| {
+            let (own, member) = archive::split_member(&file.source_path)?;
+            (own == path).then_some((file, member))
+        });
+        let given: Vec<(&FileOutput, &str)> = given.collect();
+        let mut added = Vec::new();
+        for layer in &layers {
+            for (file, member) in &given {
+                let Some(name) = below(member, layer) else {
+                    continue;
+                };
+                let name = replace_locale_in_path(name, from, into, true);
+                let (original, lines) = self.lines.entry(name).or_default();
+                *original = text(member).unwrap_or_default();
+                let new = file.fresh.iter();
+                lines.extend(new.map(|(key, text)| (key.clone(), text.clone())));
+                added.push(*file);
+            }
+        }
+        for font in &fonts {
+            let name = layers.iter().find_map(|layer| below(font, layer));
+            if let Some(name) = name
+                && let Some(source) = text(font)
+                && with_letters(&source, letters, save.version).is_some()
+            {
+                self.fonts.insert(name.to_owned());
+            }
+        }
+        added
+    }
+}
+
+/// The language file called `name` with `lines` in it, on top of `existing`.
+/// `original` is the text of the one they are translated from.
+pub(super) fn written(
+    name: &str,
+    original: &str,
+    lines: &Entries,
+    existing: Option<&str>,
+) -> Option<String> {
+    if !name.ends_with(".json") {
+        return language_file(name, original, existing, lines);
+    }
+    // Only what is translated: a line in the source language would cover the
+    // game's own in the target's.
+    let own = existing.and_then(|text| json::load_json_content(text).ok());
+    let mut all = own.unwrap_or_default();
+    all.extend(
+        lines
+            .iter()
+            .map(|(key, text)| (key.clone(), text.as_str().into())),
+    );
+    Some(json::to_pretty(&all.into(), 4))
+}
+
+/// The `pack.mcmeta` of a pack for the map in `locale`.
+pub(super) fn about(save: &Save, locale: &str) -> Vec<u8> {
+    let description = mcmeta::default_description(locale, None);
+    pack_metadata(format_of(save), &description).into_bytes()
+}
+
+/// The format of packs in the release that saved the map. Java 1.9 is the
+/// first to say which it is.
+fn format_of(save: &Save) -> u32 {
+    let unsaid = if save.version == 0 {
+        1
+    } else {
+        DEFAULT_PACK_FORMAT
+    };
+    pack_format_for_minecraft_version(save.release.as_deref(), unsaid)
+}
+
 /// The asset at `member` in `layer`, as it is called in a pack without any.
 fn below<'m>(member: &'m str, layer: &str) -> Option<&'m str> {
     let name = member.strip_prefix(layer)?;
@@ -129,7 +203,7 @@ fn below<'m>(member: &'m str, layer: &str) -> Option<&'m str> {
 
 /// The folders the files of a pack are in, each above the one before: its
 /// own, and those of its overlays for packs of `format`.
-fn layers(pack: &mut Packed, format: u32) -> Vec<String> {
+fn layers(pack: &mut Archive, format: u32) -> Vec<String> {
     let index = pack.index_for_name("pack.mcmeta");
     let about = index.and_then(|index| scan::read_member(pack, index).ok());
     let about = about.map(|about| json::load_json_content(&crate::text::decode(&about)));

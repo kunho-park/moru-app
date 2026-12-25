@@ -30,6 +30,9 @@ pub(super) struct Member {
 pub(super) struct Resources {
     /// By their whole path, as a scan lists them.
     pub languages: Vec<(String, Vec<u8>)>,
+    /// Those of the packs that were shared with the map, for a player to put
+    /// into the game.
+    pub beside: Vec<(String, Vec<u8>)>,
     /// Names the pack gives a look of their own.
     pub textures: Vec<Regex>,
     pub texts: Vec<Member>,
@@ -41,6 +44,26 @@ pub(super) struct Resources {
 
 impl Resources {
     pub fn of(save: &Save) -> Result<Self, ScanError> {
+        let mut found = Self::own(save)?;
+        for (path, mut pack) in save.beside() {
+            for (index, path) in scan::languages(&path, &pack) {
+                match scan::read_member(&mut pack, index) {
+                    Ok(bytes) => found.beside.push((path, bytes)),
+                    Err(_) => found.unreadable.push(path),
+                }
+            }
+            found.textures.extend(scan::textured_names(&mut pack));
+        }
+        Ok(found)
+    }
+
+    /// Every language file a player of the map can have.
+    pub fn all_languages(&self) -> impl Iterator<Item = &(String, Vec<u8>)> {
+        self.languages.iter().chain(&self.beside)
+    }
+
+    /// What is in the world's own pack.
+    fn own(save: &Save) -> Result<Self, ScanError> {
         let Some(index) = scan::resources(save) else {
             return Ok(Resources::default());
         };
@@ -98,7 +121,7 @@ impl Resources {
 
     fn keys(&self) -> &HashSet<String> {
         self.keys.get_or_init(|| {
-            let files = self.languages.iter();
+            let files = self.all_languages();
             let lines = files.filter_map(|(path, bytes)| {
                 extract_language_text(path, &crate::text::decode(bytes)).ok()
             });
@@ -205,7 +228,6 @@ fn plain_letters(version: i32) -> Option<&'static str> {
 
 /// A font with only those: the game puts what the packs below another have
 /// for a font behind that one's letters.
-#[cfg(feature = "native")]
 pub(super) fn letters_behind(version: i32) -> Option<String> {
     Some(format!(r#"{{"providers":[{}]}}"#, plain_letters(version)?))
 }

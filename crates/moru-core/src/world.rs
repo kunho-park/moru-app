@@ -9,7 +9,6 @@ mod copy;
 mod document;
 mod flow;
 mod graph;
-#[cfg(feature = "native")]
 mod lines;
 pub(crate) mod nbt;
 pub mod patch;
@@ -114,7 +113,7 @@ pub(crate) fn scan<O: Observer>(path: &Path, observer: &O) -> Result<MapScan, Co
             .into_iter()
             .map(|lane| (lane.path, lane.rows))
             .collect(),
-        languages: scanned.resources.languages,
+        languages: [scanned.resources.languages, scanned.resources.beside].concat(),
         scenes: scanned.scenes,
         documents: scanned.documents,
     })

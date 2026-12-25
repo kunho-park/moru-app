@@ -734,12 +734,12 @@ fn a_component_is_read_in_every_form_it_has() {
             &["next line"],
         ),
     ];
+    // Where the pieces of one meet there are marks.
+    let marks = regex::Regex::new(r"<\d>").unwrap();
     for (component, wanted) in forms {
         let function = format!("tellraw @a {component}\n");
         let world = small(3465, "1.20.1", "", &function);
         let (rows, _, written) = spoken(&world, 3465);
-        // Where its pieces meet there are marks.
-        let marks = regex::Regex::new(r"<\d>").unwrap();
         let texts = rows.iter().map(|(_, text)| marks.replace_all(text, ""));
         let texts: Vec<String> = texts.map(|text| text.trim().to_owned()).collect();
         let wanted: Vec<&str> = wanted.iter().map(|text| text.trim()).collect();
@@ -771,9 +771,11 @@ fn every_command_that_shows_or_makes_something_is_read() {
             "replaceitem entity @p weapon stone{}",
             named("Of replaceitem")
         ),
-        format!(
-            "loot give @p loot {{\"pools\":[{{\"rolls\":1,\"entries\":[{{\"type\":\"item\",\"name\":\"stone\",\"functions\":[{{\"function\":\"set_name\",\"name\":\"Of loot\"}}]}}]}}]}}"
-        ),
+        concat!(
+            r#"loot give @p loot {"pools":[{"rolls":1,"entries":[{"type":"item","name":"stone","#,
+            r#""functions":[{"function":"set_name","name":"Of loot"}]}]}]}"#
+        )
+        .to_owned(),
         "teammsg Of teammsg".to_owned(),
         "me Of me".to_owned(),
         "msg @a Of msg".to_owned(),

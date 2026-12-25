@@ -575,8 +575,8 @@ impl Open {
         // What the map's own resource pack or the game says in the other
         // language stays.
         let mut said: Vec<Entries> = vec![Entries::new(); files.len()];
-        let languages = &self.scanned.resources.languages;
-        for (path, bytes) in languages {
+        let languages = || self.scanned.resources.all_languages();
+        for (path, bytes) in languages() {
             let locale = lang_filename_locale(path).map(|at| &path[at]);
             if !locale.is_some_and(|locale| locale.eq_ignore_ascii_case(&patch.source)) {
                 continue;
@@ -588,7 +588,7 @@ impl Open {
                 continue;
             };
             let other = replace_locale_in_path(path, &patch.source, &patch.target, true);
-            let own = languages.iter().find(|(path, _)| *path == other);
+            let own = languages().find(|(path, _)| *path == other);
             let own = own.and_then(|(path, bytes)| entries(path, bytes));
             let mut own = own.unwrap_or_default();
             let mut work = source.clone();

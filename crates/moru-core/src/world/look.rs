@@ -182,8 +182,13 @@ pub enum Look {
     Dialog {
         title: Option<Line>,
         body: Vec<Body>,
-        inputs: Vec<Line>,
+        inputs: Vec<Input>,
         buttons: Vec<Button>,
+        /// How many buttons are beside each other.
+        columns: u32,
+        /// The one below them all.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit: Option<Button>,
     },
     /// The note at the top right when someone makes an advancement, and what
     /// its screen says.
@@ -235,8 +240,21 @@ pub struct Body {
     pub lines: Vec<Line>,
 }
 
+/// Something a player types or chooses in a dialog.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Input {
+    /// `text`, `boolean`, `single_option` or `number_range`.
+    pub of: String,
+    pub width: u32,
+    pub label: Option<Line>,
+    /// What there is to choose from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<Line>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Button {
+    /// A label that is wider moves to and fro.
     pub width: u32,
     pub label: Line,
     #[serde(skip_serializing_if = "Vec::is_empty")]

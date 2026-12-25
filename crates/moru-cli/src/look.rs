@@ -142,11 +142,16 @@ fn show(look: &Look) {
             body,
             inputs,
             buttons,
+            exit,
+            ..
         } => {
             let mut lines = one(title);
             lines.extend(body.iter().flat_map(|body| body.lines.clone()));
-            lines.extend(inputs.iter().cloned());
-            lines.extend(buttons.iter().map(|Button { label, .. }| label.clone()));
+            for input in inputs {
+                lines.extend(input.label.iter().chain(&input.options).cloned());
+            }
+            let buttons = buttons.iter().chain(exit);
+            lines.extend(buttons.map(|Button { label, .. }| label.clone()));
             boxed("dialog", &lines, Align::Center);
         }
         Look::Advancement {

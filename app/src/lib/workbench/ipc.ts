@@ -208,8 +208,21 @@ export type StepView = {
   hold: 'game' | 'game_unsure' | 'folder' | 'network' | 'site' | 'name' | null;
   at_ms: number | null; error: string | null;
 };
-/** `behind`: lines changed since the copy was made. */
-export type After = Record<FinishStep, StepView> & { copy: { directory: string; path: string; zip: boolean; pictures?: number; behind?: boolean } | null };
+/** How a map is translated: a resource pack alone, or a translated copy of the map. */
+export type MapWay = 'pack' | 'copy';
+export type MapWayOption = {
+  way: MapWay;
+  lines: number;
+  stays: Record<string, number>;
+  blocked: 'pack-empty' | null;
+};
+/** `behind`: lines changed since the copy was made. `pictures`: pictures with their words translated. */
+export type After = Record<FinishStep, StepView> & {
+  copy: { directory: string; path: string; zip: boolean; way?: MapWay; behind?: boolean } | null;
+  pictures?: number;
+  /** Rows of a map that a resource pack alone covers, when the map has any. */
+  pack_rows?: number;
+};
 /** What a button that starts a run says about it. `cap_usd` holds for everything the job spends, `spent_usd` of it is
  * spent. `asks_first`: more than a chat message may start unseen. */
 export type Quote = {
@@ -273,13 +286,17 @@ export type Scan = LanguagePair & {
   left_out?: LeftOut;
   /** What a map holds; absent for a modpack. */
   map?: MapInfo | null;
-  /** Pictures on the walls of a map; 0 for a modpack. */
+  /** Ways a map can be translated (pack only vs. map copy); empty for a modpack. */
+  ways?: MapWayOption[];
+  /** Pictures that may have words (wall pictures on a map, menus and guides in a modpack). */
   pictures?: number;
 };
 /** Why a text of a map is never translated. */
 export type MapReason = 'command' | 'unread_command' | 'stored' | 'texture' | 'unread_chunks' | 'game' | 'argument' | 'disabled' | 'score' | 'drawn';
 /** `count`: how often it stands in the map. `place`: one of them, `<review file>#<key>`. */
 export type MapLeft = { text: string; reason: MapReason; count: number; place: string };
+/** A resource pack attached to a map: bundled inside it or chosen separately by the person. */
+export type MapResourcePack = { name: string; chosen: boolean; fits: boolean };
 export type MapInfo = {
   name: string; release: string | null; regions: number; chunks: number;
   /** Places with text by what holds it: `signs`, `book_pages`, `functions`… */
@@ -290,6 +307,8 @@ export type MapInfo = {
   unreadable: { compressions: Record<string, number>; damaged_chunks: number; files: string[] };
   /** Names and texts that stay whatever is translated. */
   left: MapLeft[];
+  /** The resource pack used with this map (bundled or chosen separately); null when none. */
+  pack?: MapResourcePack | null;
 };
 /** A translated copy of a map. `directory`: the folder that opens — the copy, or the one its zip is in.
  * `withheld`: rows to fix in review; `left`: texts the map keeps whatever is translated. */
@@ -297,11 +316,68 @@ export type MapCopy = {
   directory: string; path: string; zip: boolean; translated: number; pictures?: number; withheld: Withheld; left: MapLeft[]; open_error: string | null;
 };
 /** The lines of a map that a resource pack alone translates, as one: `translated` of `of`. `withheld`: those of them to fix in review. */
-export type MapPack = { directory: string; path: string; translated: number; of: number; withheld: Withheld; open_error: string | null };
-/** One picture on a map's walls, before and after drawing its translated lines. `about` is English and for models. */
-export type MapPicture = {
-  width: number; height: number; about: string; before: string; after: string | null; left: [string, string][];
+export type MapPack = {
+  directory: string; path: string; translated: number; of: number; withheld: Withheld; open_error: string | null;
 };
+/** One picture of a job (map wall or modpack menu/guide), before and after drawing its translated lines.
+ * `coarse: false` for soft-edge pictures (shown smooth instead of pixelated). `about` is English and for models. */
+export type MapPicture = {
+  width: number; height: number; about: string; before: string; after: string | null; left: [string, string][]; coarse?: boolean;
+};
+/** An unsaved review draft sent to `map_look`. */
+export type LookDraft = { file: string; key: string; text: string };
+/** A runtime value substituted by the game while playing; `text` is only a stand-in. */
+export type LookValue = {
+  kind: 'score' | 'selector' | 'nbt' | 'key' | 'argument' | 'translation' | 'object';
+  name: string;
+};
+export type LookSpan = {
+  text: string; color: string;
+  bold?: true; italic?: true; underlined?: true; strikethrough?: true; obfuscated?: true;
+  font?: string;
+  x: number | null; width: number | null;
+  row?: number;
+  value?: LookValue;
+};
+export type LookLine = { spans: LookSpan[]; width: number | null; cut?: LookSpan[] };
+export type LookDialogButton = { width: number; label: LookLine; tooltip?: LookLine[] };
+export type Look =
+  | {
+    kind: 'sign'; wood: string | null; hanging: boolean; wall: boolean; back: boolean;
+    dye: string; glowing: boolean; outline?: string; width: number; line_height: number; lines: LookLine[];
+  }
+  | {
+    kind: 'book'; signed: boolean; title?: LookLine; author?: LookLine; generation: number;
+    page: number | null; pages: number; width: number; line_height: number; lines: LookLine[]; over?: LookLine[];
+  }
+  | { kind: 'item'; id: string | null; name: LookLine | null; lore: LookLine[]; line_height: number }
+  | {
+    kind: 'display'; width: number; line_height: number; align: 'left' | 'center' | 'right';
+    background: string | null; opacity: number; shadow: boolean; see_through: boolean; lines: LookLine[];
+  }
+  | { kind: 'name'; of: 'entity' | 'container'; id: string | null; line: LookLine }
+  | { kind: 'chat'; width: number; line_height: number; lines: LookLine[] }
+  | { kind: 'title'; title: LookLine | null; subtitle: LookLine | null }
+  | { kind: 'action_bar'; line: LookLine }
+  | { kind: 'boss_bar'; line: LookLine; color: string; overlay: string }
+  | { kind: 'sidebar'; title: LookLine | null; entries: { name: LookLine; score: LookLine | null }[]; line_height: number }
+  | {
+    kind: 'dialog'; title: LookLine | null;
+    body: { item?: string; width: number; lines: LookLine[] }[];
+    inputs: { of: 'text' | 'boolean' | 'single_option' | 'number_range'; width: number; label: LookLine | null; options?: LookLine[] }[];
+    buttons: LookDialogButton[]; columns: number; exit?: LookDialogButton;
+  }
+  | { kind: 'advancement'; frame: 'task' | 'goal' | 'challenge'; icon: string | null; title: LookLine[]; description: LookLine[]; width: number }
+  | { kind: 'tooltip'; line_height: number; lines: LookLine[] }
+  | { kind: 'text'; lines: LookLine[] };
+export type PlaceLook = {
+  dimension?: string; at?: [number, number, number]; file?: string; line?: number;
+  rows: { file: string; key: string }[];
+  before: Look;
+  after: Look | null;
+  refused?: { row: number; why: string }[];
+};
+export type MapLook = { places: PlaceLook[]; count: number };
 export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[]; recommended?:readonly ModelUse[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
@@ -478,14 +554,14 @@ export type ReviewPreview = {
   term?: ReviewTerm;
 };
 export type ReviewBatch = { id: number; rows: number; undone: boolean; by?: 'person' | 'ai' };
-export type PictureRegion = { rect: { x: number; y: number; width:number; height:number }; source: string; translation: string };
 
 export type ReviewTerm = {source:string; target:string; key_scope:string[]};
 /** What a file's text is for. */
-export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data' | 'world';
+export type TextKind = 'language' | 'quests' | 'books' | 'scripts' | 'menus' | 'data' | 'world' | 'pictures';
 /** What a job leaves out: mods by declared id, kinds of text, and scan paths, where one ending in `/` is everything
- * below it. Everything else in the pack is translated, also what an update adds. */
-export type Scope = { mods?: string[]; kinds?: TextKind[]; files?: string[] };
+ * below it. Everything else in the pack is translated, also what an update adds. `way: 'pack'` translates only what
+ * a resource pack alone can change on a map; absent changes a copy of the map. */
+export type Scope = { mods?: string[]; kinds?: TextKind[]; files?: string[]; way?: 'pack' };
 export type ScopeFile = { path: string; kind: TextKind; lines: number; existing: number };
 /** A mod jar, one of the pack's own folders and archives, or one list of a map, with the text in it. `root` starts the
  * scan path of each of its `files`; `ids` is empty for all but mods. `lines` a run would translate, `existing` ones are in the
@@ -497,10 +573,10 @@ export type ScopeUnit = {
 };
 export type LeftOut = { files: number; lines: number };
 export type ScopePreview = Pick<Scan, 'files' | 'entries' | 'existing' | 'pending' | 'offers'> & {
-  scope: Scope; left_out: LeftOut; previous: PreviousPreview | null;
+  scope: Scope; left_out: LeftOut; previous: PreviousPreview | null; ways?: MapWayOption[];
 };
 /** `pending`: lines a resumed run would send with this choice. */
-export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number };
+export type JobScope = { scope: Scope; units: ScopeUnit[]; left_out: LeftOut; pending: number; ways?: MapWayOption[] };
 /** What the window hears about jobs, whoever started them. */
 export type JobsEvent =
   | { event: 'run'; id: string; message: JobEvent }
@@ -529,6 +605,7 @@ export type AiConnection = {
 /** A map's translation on moru.gg. `exact`: made from the very same text. `lines` of the map's `of` lines fit. */
 export type SharedMap = {
   id: string; name: string; version: string | null; url: string; exact: boolean; lines: number; of: number; author: string | null; downloads: number;
+  way?: MapWay | null;
 };
 export type PlanUse = { provider: string; session: number | null; week: number | null };
 /** What everyone who worked on a job was told about its pack. `about`, `who`, `how` and `rules` are English, for the models;
@@ -550,7 +627,7 @@ export type JobAi = AiConnection & { crew: JobCrew; quote: Quote };
 /** What a job waits for that only the person can put right: a price nobody showed them, the cap that was reached, the
  * AI's credit or sign-in, a model that is gone, the pack's folder, another version of the pack, nothing left to
  * translate, a refused batch, a full disk, or a run that failed again and again. */
-export type JobNeed = 'approval' | 'budget' | 'credit' | 'sign_in' | 'model' | 'folder' | 'version' | 'nothing' | 'batch' | 'disk' | 'trouble';
+export type JobNeed = 'approval' | 'budget' | 'credit' | 'sign_in' | 'model' | 'folder' | 'map_pack' | 'version' | 'nothing' | 'batch' | 'disk' | 'trouble';
 
 /** Where a provider's API account is topped up (`billingPage`). */
 export type BillingPage = `${'anthropic' | 'deepseek' | 'google' | 'groq' | 'huggingface' | 'openai' | 'openrouter' | 'together' | 'xai' | 'zai'}_billing`;
@@ -591,19 +668,23 @@ type Commands = {
   pack_language: [Empty, string | null];
   scan_selected: [LanguagePair, Scan, { done: number; total: number | null; found: Partial<Record<TextKind, number>> }?];
   cancel_scan: [Empty, null];
-  picture_list: [Empty, {path:string; asset:string}[]];
-  picture_open: [{path:string}, {id:string; width:number; height:number; png:string}];
-  picture_analyze: [{id:string; model:string; source:string; target:string}, PictureRegion[]];
-  picture_preview: [{id:string; regions:PictureRegion[]; mode:'box'|'redraw'; model:string; target:string; overlay:string|null},{token:string; png:string}];
-  picture_save: [{id:string; token:string},string|null];
   /** Attaches a map like a modpack folder: a world folder, or with `zip` the zip it is shared as. */
   choose_map: [{ zip: boolean }, string | null];
+  /** Attaches a separate resource pack (ZIP or folder) to the currently selected map. */
+  choose_map_pack: [{ zip: boolean }, MapResourcePack | null];
+  /** Attaches a dropped resource pack (`pack.mcmeta`) to the currently selected map; returns null without consuming the token if it is not a resource pack. */
+  choose_dropped_map_pack: [{ token: string }, MapResourcePack | null];
+  /** Takes the separately chosen resource pack off the currently selected map. */
+  clear_map_pack: [Empty, null];
   open_dropped: [{ token: string }, string];
   /** Asks for a folder and saves the job's translated map in it under a name of its own. */
   export_map: [JobArg & { zip: boolean }, MapCopy | null];
+  /** Asks for a folder and saves only the resource pack covering a map's language-key rows. */
   export_map_pack: [JobArg, MapPack | null];
-  /** One picture of a job's map, original and with the review's current lines drawn in. */
-  map_picture: [JobArg & { picture: string }, MapPicture];
+  /** One picture of a job (map wall or modpack texture), original and with the review's current lines drawn in. */
+  picture: [JobArg & { picture: string }, MapPicture];
+  /** How a map row looks in the game (sign, book, tooltip, display, chat…), before and with drafts. */
+  map_look: [JobArg & { file: string; key: string; texts: LookDraft[] }, MapLook];
   patch_settings: [{ patch: SettingsPatch }, Settings];
   set_provider_key: [{ provider: string; key: string }, null];
   /** `key`: absent keeps the saved one, empty removes it. An empty `url` forgets the server. */

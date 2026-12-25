@@ -7,18 +7,18 @@ import {
 import { JobProgress, type KeptProgress } from './flowProgress.svelte';
 import {
   basename, errorText, signInCause, type AiConnection, type CodexStep, type DropEvent, type ExistingTranslation, type InstanceMetadata, type Job, type JobAi, type JobFacts, type JobNeed,
-  type JobsEvent, type LauncherId, type MapPicture, type Order, type Preset, type Quote, type ReviewRow, type Sample, type Scan, type Scope,
+  type JobsEvent, type LauncherId, type MapPicture, type MapResourcePack, type MapWay, type Order, type Preset, type Quote, type ReviewRow, type Sample, type Scan, type Scope,
   type ScopePreview, type SpeechLevel, type StepView, type TermStyle, type TextKind,
 } from './ipc';
 import { isAccount, isLocalModel } from './providers';
 import { passingRows } from './publication';
-import { kindRows, leavesOut, picturesLeftOut } from './scope';
+import { kindRows, leavesOut, mapWayOf, pickWay, picturesLeftOut } from './scope';
 import { translatedPictureIds } from './mapPictures';
 import { openReason } from './reviewText';
 import { readPreference, writePreference, type WorkbenchState } from './state.svelte';
 
 const fixes: Record<JobNeed, NeedView['fix']> = {
-  approval: 'see_price', budget: 'see_price', credit: 'top_up', sign_in: 'sign_in', model: 'choose_ai', folder: 'find_folder',
+  approval: 'see_price', budget: 'see_price', credit: 'top_up', sign_in: 'sign_in', model: 'choose_ai', folder: 'find_folder', map_pack: 'find_pack',
   version: 'other_pack', nothing: 'other_pack', batch: 'resume', disk: 'check_again', trouble: 'resume',
 };
 
@@ -53,6 +53,7 @@ type Finished = {
   left: ReviewRow[];
   review: Priced | null;
   retry: Priced | null;
+  expandMap: { quote: Priced; stays: Record<string, number> } | null;
   samples: Sample[];
   picture: MapPicture | null;
   /** What is in the game has other lines than the job by now. */
@@ -80,6 +81,7 @@ export class LiveFlow implements Flow {
   /** What the person switched on the first screen, good while the settings say what they said then. */
   #switched = $state.raw<Partial<Record<Switch, { on: boolean; usual: boolean }>>>({});
   #counting = $state(false);
+  #mapPackBusy = $state(false);
   #beginning = $state(false);
   #job = $state<string | null>(null);
   #progress = new SvelteMap<string, JobProgress>();
@@ -122,17 +124,58 @@ export class LiveFlow implements Flow {
   get runsWithoutWindow(): boolean { return this.wb.runsWithoutWindow; }
   get takesDrops(): boolean { return this.wb.takesDrops; }
   get dropping(): 'over' | 'opening' | null { return this.#opening === 'drop' ? 'opening' : this.#over ? 'over' : null; }
+  get #mapOpenForDrop(): boolean {
+    return Boolean(
+      (this.step === 'start' && this.#look?.pack.map)
+      || (this.step === 'check' && this.#look?.pack.map && this.#look.view.state !== 'checking')
+    );
+  }
   #dropped(event: DropEvent): void {
     // Without an AI there is nothing to do with it yet, and a pack that is being looked at comes first.
-    const free = this.step !== 'connect' && this.step !== 'check' && !this.#opening;
+    const mapOpen = this.#mapOpenForDrop;
+    const free = this.step !== 'connect' && (this.step !== 'check' || mapOpen) && !this.#opening && !this.#mapPackBusy;
     this.#over = event.event === 'over' && free;
     if (event.event !== 'dropped' || !free) return;
     const { token } = event;
     this.calls++;
-    void this.#pick('drop', () => this.wb.client.call('open_dropped', { token })).then(() => {
-      // Only the first screen says what is wrong with it.
-      if (this.#problem) this.step = 'packs';
-    });
+    if (mapOpen) {
+      void this.#dropOnMap(token);
+      return;
+    }
+    void this.#openDropped(token);
+  }
+  async #openDropped(token: string): Promise<void> {
+    await this.#pick('drop', () => this.wb.client.call('open_dropped', { token }));
+    // Only the first screen says what is wrong with it.
+    if (this.#problem) this.step = 'packs';
+  }
+  async #dropOnMap(token: string): Promise<void> {
+    this.#opening = 'drop';
+    this.#problem = null;
+    let picked: MapResourcePack | null;
+    try {
+      picked = await this.wb.client.call('choose_dropped_map_pack', { token });
+    } catch (error) {
+      this.#opening = null;
+      this.#setMapPackProblem(error);
+      return;
+    }
+    this.#opening = null;
+    if (!picked) {
+      await this.#openDropped(token);
+      return;
+    }
+    this.#mapPackBusy = true;
+    try { await this.#rescanMapPack(); }
+    catch (error) { this.#setMapPackProblem(error); }
+    finally { this.#mapPackBusy = false; }
+  }
+  #setMapPackProblem(error: unknown): void {
+    const problem = problemOf(error);
+    this.#problem = problem;
+    if (this.step === 'check' && this.#look?.view.state === 'nothing') {
+      this.#show({ ...this.#look.view, problem });
+    }
   }
 
   // --- the AI ---
@@ -307,11 +350,12 @@ export class LiveFlow implements Flow {
       ? (job.after?.place.state === 'waiting' ? job.after.place.hold
         : job.after?.share.state === 'waiting' ? job.after.share.hold : null)
       : null;
+    const way: MapWay | null = job.is_map ? (job.after?.copy?.way ?? mapWayOf(job.scope)) : null;
     return {
       id: job.id, pack: this.#packOf(job), target: job.target, status, progress, lines,
       minutesLeft: status === 'running' ? heard?.minutesLeft ?? null : null,
       resumesAt: now.state === 'waiting' ? now.at_ms : null, need: now.state === 'needs' ? now.what : null,
-      waits: now.state === 'waiting' ? now.why : null, hold, unseen: this.#unseen.has(job.id), applied: job.applied, shared: Boolean(job.publication), left: quality?.kept_source ?? 0,
+      waits: now.state === 'waiting' ? now.why : null, hold, unseen: this.#unseen.has(job.id), applied: job.applied, shared: Boolean(job.publication), way, left: quality?.kept_source ?? 0,
       changedAt: job.updated_ms,
     };
   }
@@ -545,7 +589,7 @@ export class LiveFlow implements Flow {
       this.wb.scan = scan;
       const look = { scan, shared, rest };
       const lines = scan.pending;
-      const hasPictures = Boolean(pack.map && (scan.pictures ?? 0) > 0);
+      const hasPictures = (scan.pictures ?? 0) > 0;
       if (before) {
         const fresh = rest?.lines ? { lines: rest.lines, cost: this.#cost(rest, before.crew.translate) } : null;
         this.#show({ state: 'nothing', why: 'translated', lines: scan.entries, files: scan.files, job: this.#card(before), fresh, taken: before.taken !== null, problem: null }, look);
@@ -569,9 +613,9 @@ export class LiveFlow implements Flow {
     const kept = await this.wb.client.call('previous_translation', { folder, ...this.wb.pair }).catch(() => null);
     if (kept && turn === this.#turn) this.#count(kept);
   }
-  #count({ previous, ...numbers }: ScopePreview): void {
+  #count({ previous, ways, ...numbers }: ScopePreview): void {
     const look = this.#look;
-    if (look?.scan) this.#look = { ...look, previous, scan: { ...look.scan, ...numbers } };
+    if (look?.scan) this.#look = { ...look, previous, scan: { ...look.scan, ...numbers, ...(ways !== undefined ? { ways } : {}) } };
   }
   /** Another AI, or another way to use it, costs something else. */
   async #recount(): Promise<void> {
@@ -672,18 +716,18 @@ export class LiveFlow implements Flow {
       if (!leavesOut(scope, unit, file)) files.set(file.kind, (files.get(file.kind) ?? 0) + 1);
     }
     const first = this.#cards.find(card => card.status === 'running' || card.status === 'queued') ?? null;
-    const pictures = scan.map ? (scan.pictures ?? 0) : 0;
-    const picturesIncluded = pictures > 0 && !picturesLeftOut(scope);
+    const pictures = scan.pictures ?? 0;
+    const picturesIncluded = pictures > 0 && !picturesLeftOut(scope) && !(scan.map && scope.way === 'pack');
     return {
       pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
       kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
-      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, pictures, units: scan.units ?? [], scope,
+      unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, ways: scan.ways ?? [], mapPackBusy: this.#mapPackBusy, pictures, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },
       offers: this.#offers, chosen: this.#chosen, slow: slow && Boolean(offer?.slow),
       apply: look.pack.zip ? null : look.pack.map || this.#on('apply'),
       share: this.wb.example || !this.wb.webOrigin || look.pack.zip?.missingMods ? null : this.#on('share'),
       speech: settings.translation.speech_level, terms: settings.translation.term_style,
-      blocked: !this.#offers?.length ? 'no_ai' : !scan.pending && !picturesIncluded ? 'nothing' : this.#counting ? 'counting' : this.#beginning ? 'starting'
+      blocked: !this.#offers?.length ? 'no_ai' : this.#counting || this.#mapPackBusy ? 'counting' : !scan.pending && !picturesIncluded ? 'nothing' : this.#beginning ? 'starting'
         : cost?.unpriced && settings.translation.budget_usd !== null ? 'limit_unpriced' : null,
       limitUsd: settings.translation.budget_usd, behind: first, problem: this.#problem,
     };
@@ -718,6 +762,7 @@ export class LiveFlow implements Flow {
     const look = this.#look;
     if (!look?.scan) return;
     const turn = this.#turn;
+    this.#problem = null;
     this.#look = { ...look, scan: { ...look.scan, scope } };
     this.#counting = true;
     try {
@@ -725,6 +770,37 @@ export class LiveFlow implements Flow {
       if (turn === this.#turn) this.#count(numbers);
     } catch (error) { this.#look = look; this.#problem = problemOf(error); }
     finally { this.#counting = false; }
+  }
+  async chooseMapPack(zip: boolean): Promise<void> {
+    if (!this.#look?.pack.map || this.#mapPackBusy) return;
+    this.#problem = null;
+    this.#mapPackBusy = true;
+    try {
+      const picked = await this.wb.client.call('choose_map_pack', { zip });
+      if (!picked) return;
+      await this.#rescanMapPack();
+    } catch (error) { this.#setMapPackProblem(error); }
+    finally { this.#mapPackBusy = false; }
+  }
+  async clearMapPack(): Promise<void> {
+    if (!this.#look?.pack.map || this.#mapPackBusy) return;
+    this.#problem = null;
+    this.#mapPackBusy = true;
+    try {
+      await this.wb.client.call('clear_map_pack', {});
+      await this.#rescanMapPack();
+    } catch (error) { this.#setMapPackProblem(error); }
+    finally { this.#mapPackBusy = false; }
+  }
+  async #rescanMapPack(): Promise<void> {
+    const look = this.#look;
+    if (!look) return;
+    if (this.step === 'check') { await this.#check(look.pack); return; }
+    const turn = ++this.#turn;
+    const scan = await this.wb.client.call('scan_selected', this.wb.pair);
+    if (turn !== this.#turn || !this.#look) return;
+    this.wb.scan = scan;
+    this.#look = { ...this.#look, scan };
   }
   async setTone(speech: SpeechLevel, terms: TermStyle): Promise<void> {
     await this.wb.saveSettingsPatch({ translation: { speech_level: speech, term_style: terms } });
@@ -850,7 +926,9 @@ export class LiveFlow implements Flow {
       case 'top_up': await this.wb.openBilling(job.crew.translate); break;
       case 'choose_ai': this.#chooseAi(job); break;
       case 'other_pack': this.go('packs'); break;
-      case 'find_folder': await this.findFolder(); break;
+      case 'find_folder':
+      case 'find_pack':
+        await this.findFolder(); break;
       default: await this.resume();
     }
   }
@@ -878,24 +956,31 @@ export class LiveFlow implements Flow {
     const [play, state] = await Promise.all([known(client.call('play_options', { id })), known(client.call('apply_state', { id }))]);
     const left = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'failed' }))) ?? [];
     const pack = this.#packOf(job);
-    const [review, retry, samples, saved] = await Promise.all([
+    const isPackOnlyMap = Boolean(job.is_map && (job.after?.copy?.way === 'pack' || job.scope?.way === 'pack') && !job.taken && !job.is_mock);
+    const copyScope = isPackOnlyMap ? pickWay(job.scope ?? {}, 'copy') : null;
+    const [review, retry, samples, saved, jobScope, expandQuote] = await Promise.all([
       this.#unread(job) ? priced(client.call('job_quote', { id, scope: null, review: !this.#readsRest(job) })) : null,
       left.length && !job.taken ? priced(client.call('retranslate_quote', { id, rows: left.map(row => row.id) })) : null,
       known(client.call('job_samples', { id })),
       pack.zip && !pack.map ? known(client.call('export_manifest', { id })) : null,
+      isPackOnlyMap ? known(this.wb.serial(id, () => client.call('job_scope', { id }))) : null,
+      copyScope ? priced(client.call('job_quote', { id, scope: copyScope, review: false })) : null,
     ]);
+    const packStays = jobScope?.ways?.find(item => item.way === 'pack')?.stays ?? {};
+    const expandMap = expandQuote && (expandQuote.problem !== null || expandQuote.quote.lines > 0)
+      ? { quote: expandQuote, stays: packStays } : null;
     let picture: MapPicture | null = this.#finished.get(id)?.picture ?? null;
-    if (job.is_map && (job.after?.copy?.pictures ?? 0) > 0) {
+    if ((job.after?.pictures ?? 0) > 0) {
       const allRows = await known(this.wb.serial(id, () => client.call('review_rows', { id, filter: 'all' }))) ?? [];
       for (const picId of translatedPictureIds(allRows).slice(0, 3)) {
-        const preview = await known(this.wb.serial(id, () => client.call('map_picture', { id, picture: picId })));
+        const preview = await known(this.wb.serial(id, () => client.call('picture', { id, picture: picId })));
         if (preview?.after) { picture = preview; break; }
       }
     }
     const applied = state?.applied;
     const kinds = Object.entries(saved?.kinds ?? {});
     this.#finished.set(id, {
-      play, left, review, retry, samples: samples ?? this.#finished.get(id)?.samples ?? [], picture, behind: applied?.behind ?? false,
+      play, left, review, retry, expandMap, samples: samples ?? this.#finished.get(id)?.samples ?? [], picture, behind: applied?.behind ?? false,
       applied: applied ? { language: applied.language, resourcePack: applied.resource_pack, manualDatapack: applied.datapack?.place === 'manual' } : null,
       files: ([['resource_pack', 'resourcepacks'], ['overrides', 'pack']] as const)
         .flatMap(([kind, to]) => kinds.filter(([, of]) => of === kind).map(([file]) => ({ name: basename(file), to }))),
@@ -930,10 +1015,20 @@ export class LiveFlow implements Flow {
     const corrected = Object.values(quality?.corrected ?? {}).reduce((sum, rows) => sum + (rows ?? 0), 0);
     const unread = this.#unread(job);
     const retry = this.#retries.get(job.id) ?? { running: null, fixed: null, problem: null };
+    const card = this.#card(job);
+    const isPackWay = card.way === 'pack';
+    const expandRead = read?.expandMap;
     return {
-      job: this.#card(job), place: going(after?.place), takenOut: job.apply && after?.place.state === 'off',
+      job: card, place: going(after?.place), takenOut: job.apply && after?.place.state === 'off',
       share: { ...going(after?.share), url: publication?.url ?? job.taken?.url ?? null, anonymous: publication?.anonymous ?? !this.wb.account },
-      applied: read?.applied ?? null, copy: after?.copy ?? null,
+      applied: read?.applied ?? null, copy: after?.copy ?? null, pictures: after?.pictures ?? 0,
+      packOnly: isPackWay ? null : this.wb.mapPackCoverage(job),
+      expandMap: expandRead ? {
+        lines: expandRead.quote.quote?.lines ?? Object.values(expandRead.stays).reduce((sum, n) => sum + n, 0),
+        stays: expandRead.stays,
+        cost: expandRead.quote.quote ? this.#cost(expandRead.quote.quote, job.crew.translate) : null,
+        problem: expandRead.quote.problem,
+      } : null,
       behind: { place: after?.copy ? after.copy.behind ?? false : read?.behind ?? false, share: publication?.changed ?? false },
       takenFrom: job.taken?.url ?? null, files: read?.files ?? [],
       quality: quality && {
@@ -1012,6 +1107,29 @@ export class LiveFlow implements Flow {
     let saved: unknown = null;
     if (job) await this.#tell(job, async () => { saved = await this.wb.saveMap(job.id, true); });
     return saved !== null;
+  }
+  async savePack(): Promise<boolean> {
+    const job = this.#jobAt;
+    let saved: unknown = null;
+    if (job) await this.#tell(job, async () => { saved = await this.wb.saveMapPack(job.id); });
+    return saved !== null;
+  }
+  async expandToCopy(): Promise<void> {
+    const job = this.#jobAt;
+    if (!job || !job.is_map) return;
+    const { id } = job;
+    const quote = this.#finished.get(id)?.expandMap?.quote.quote;
+    if (!quote) { await this.#readFinished(id); return; }
+    const order: Order = {
+      scope: pickWay(job.scope ?? {}, 'copy'),
+      capUsd: quote.cap_usd,
+      unpriced: quote.unpriced !== null,
+    };
+    await this.#tell(job, async () => {
+      const going = await this.wb.client.call('resume_job', { id, order });
+      this.wb.keep(going);
+      this.#follow(going);
+    });
   }
   async retryLeft(): Promise<void> {
     const job = this.#jobAt;

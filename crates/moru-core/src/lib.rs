@@ -39,13 +39,13 @@ mod progress;
 #[cfg(feature = "native")]
 pub mod quality;
 #[cfg(feature = "native")]
-pub mod raster;
-#[cfg(feature = "native")]
 pub mod scanner;
 pub mod scene;
 mod script;
 mod structured;
 pub mod text;
+#[cfg(feature = "native")]
+pub mod textures;
 #[cfg(feature = "native")]
 pub mod tm;
 mod translated;

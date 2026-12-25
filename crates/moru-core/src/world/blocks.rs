@@ -3,6 +3,8 @@
 //! faces. Names since Java 1.13, numbers before.
 //! https://minecraft.wiki/w/Chunk_format
 
+use std::borrow::Cow;
+
 use super::nbt::Tag;
 
 /// 20w17a, Java 1.16: a long holds whole block states only.
@@ -245,12 +247,20 @@ fn is_solid(name: &str) -> bool {
         && !NOT_SOLID.iter().any(|part| name.contains(part))
 }
 
+/// The name of a block in a palette, and its properties. Java 26.3 has the
+/// name alone for one without any.
+pub(super) fn named(entry: Tag<'_>) -> Option<(Cow<'_, str>, Option<Tag<'_>>)> {
+    let entry = entry.unwrapped();
+    let name = entry.get(b"Name").or(entry.get(b"id")).unwrap_or(entry);
+    let properties = entry.get(b"Properties").or(entry.get(b"properties"));
+    Some((name.string()?, properties))
+}
+
 fn state(entry: Tag<'_>) -> Cell {
-    let Some(name) = entry.get(b"Name").and_then(Tag::string) else {
+    let Some((name, properties)) = named(entry) else {
         return Cell::Other;
     };
     let name = name.strip_prefix("minecraft:").unwrap_or(&name);
-    let properties = entry.get(b"Properties");
     let property = |key: &[u8]| {
         properties
             .and_then(|properties| properties.get(key))
@@ -428,6 +438,34 @@ enum States<'a> {
     },
 }
 
+impl States<'_> {
+    /// Where the block at `index` is in the palette.
+    fn place(&self, index: usize) -> usize {
+        let States::Named {
+            data, bits, whole, ..
+        } = self
+        else {
+            return 0;
+        };
+        let long = |at: usize| {
+            data.get(8 * at..8 * at + 8).map_or(0, |bytes| {
+                u64::from_be_bytes(bytes.try_into().expect("eight bytes"))
+            })
+        };
+        let (at, from) = if *whole {
+            let each = 64 / bits;
+            (index / each, (index % each) * bits)
+        } else {
+            (index * bits / 64, index * bits % 64)
+        };
+        let mut state = long(at) >> from;
+        if from + bits > 64 {
+            state |= long(at + 1) << (64 - from);
+        }
+        (state & ((1 << bits) - 1)) as usize
+    }
+}
+
 /// 16 × 16 × 16 blocks.
 pub(super) struct Section<'a> {
     y: i32,
@@ -479,28 +517,8 @@ impl<'a> Section<'a> {
                     nibble(data),
                 )
             }
-            States::Named {
-                palette,
-                data,
-                bits,
-                whole,
-            } => {
-                let long = |at: usize| {
-                    data.get(8 * at..8 * at + 8).map_or(0, |bytes| {
-                        u64::from_be_bytes(bytes.try_into().expect("eight bytes"))
-                    })
-                };
-                let (at, from) = if *whole {
-                    let each = 64 / bits;
-                    (index / each, (index % each) * bits)
-                } else {
-                    (index * bits / 64, index * bits % 64)
-                };
-                let mut state = long(at) >> from;
-                if from + bits > 64 {
-                    state |= long(at + 1) << (64 - from);
-                }
-                let state = (state & ((1 << bits) - 1)) as usize;
+            states @ States::Named { palette, .. } => {
+                let state = states.place(index);
                 palette.get(state).copied().unwrap_or(Cell::Other)
             }
         }
@@ -511,6 +529,33 @@ impl<'a> Section<'a> {
         match &self.states {
             States::Named { palette, .. } => palette.iter().any(|cell| cell.wired()),
             States::Numbered { .. } => true,
+        }
+    }
+}
+
+/// The name of the block at `at` in the chunk with this `root`. The numbers of
+/// old are only known for signs.
+pub(super) fn name_at(root: Tag<'_>, at: [i32; 3]) -> Option<String> {
+    let version = root.get(b"DataVersion").and_then(Tag::int).unwrap_or(0);
+    let level = root.get(b"Level").unwrap_or(root);
+    let sections = level.get(b"sections").or_else(|| level.get(b"Sections"))?;
+    let y = i64::from(at[1] >> 4);
+    let section = sections
+        .list()
+        .find(|section| section.get(b"Y").and_then(Tag::number) == Some(y))?;
+    match &Section::read(section, version)?.states {
+        States::Numbered { blocks, .. } => match blocks[index(at)] {
+            63 => Some("standing_sign".to_owned()),
+            68 => Some("wall_sign".to_owned()),
+            _ => None,
+        },
+        states @ States::Named { .. } => {
+            let palette = match section.get(b"block_states") {
+                Some(states) => states.get(b"palette")?,
+                None => section.get(b"Palette")?,
+            };
+            let (name, _) = named(palette.list().nth(states.place(index(at)))?)?;
+            Some(name.into_owned())
         }
     }
 }

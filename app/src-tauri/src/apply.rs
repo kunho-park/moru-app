@@ -396,6 +396,7 @@ impl Workbench {
         let originals = self.lend_originals(job)?;
         let exported = moru_runtime::export_job_with_options(
             job,
+            self.fonts(),
             stage.path(),
             ManualExportOptions {
                 bilingual: false,

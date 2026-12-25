@@ -17,7 +17,9 @@ use super::plan::{self, Left};
 use super::region;
 use super::resources::{is_own_font, letters_behind, with_letters};
 use super::save::{Reader, Save};
-use super::scan::{self, Kind, Piece, Scanned, Touched, World, beside, external_file, is_nbt};
+use super::scan::{
+    self, Keeps, Kind, Piece, Scanned, Touched, World, beside, external_file, is_nbt,
+};
 use super::text::{Answers, Unit};
 use super::visit::Found;
 use crate::archive::{self, NewMember};
@@ -160,7 +162,7 @@ fn translated(
     // which is only known once the place is written.
     let mut unwritable = HashSet::new();
     loop {
-        let (answers, refused) = scanned.plan.answers(&translated, &unwritable);
+        let (answers, refused) = scanned.plan.answers(&translated, &unwritable, false);
         let mut written = rewrite(save, scanned, &answers, changes.tiles, stage, observer)?;
         let texts = texts(save, scanned, &answers, &mut written.refused)?;
         let before = unwritable.len();
@@ -309,7 +311,7 @@ fn texts(
 
 /// A document's new NBT or text; `None` when nothing in it changed. When the
 /// result outgrew its format, everything translated in it is refused.
-fn visit(
+pub(super) fn visit(
     piece: &Piece<'_>,
     bytes: &[u8],
     answers: &Answers,
@@ -356,6 +358,7 @@ fn document(
         version: save.version,
         id: touched.document.id(),
         resources,
+        looks: Keeps::Nothing,
     };
     if !is_nbt(piece.kind) {
         return visit(&piece, bytes, answers, refuse);
@@ -386,6 +389,7 @@ fn region_file(
         version: save.version,
         id: touched.document.id(),
         resources,
+        looks: Keeps::Nothing,
     };
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut files = Vec::new();

@@ -7,7 +7,7 @@ import { InstanceApplies } from './instanceApply';
 import {
   basename, errorDetail, errorText,
   type Account, type ChatCall, type DesktopClient, type Job, type JobDeletion, type JobRefusal, type JobsEvent, type LanguagePair, type LauncherId, type LauncherList, type ExportResult, type InstanceMetadata,
-  type Locale, type MapCopy, type Order, type PreviousPreview, type Quote, type Scan, type Settings, type SettingsPatch, type ExportOptions,
+  type Locale, type MapCopy, type MapPack, type Order, type PreviousPreview, type Quote, type Scan, type Settings, type SettingsPatch, type ExportOptions,
   type JobScope, type Scope, type Withheld,
 } from './ipc';
 import { mapCause } from './mapCopy';
@@ -21,7 +21,7 @@ import type { ToolGroup } from './toolboxCopy';
 import { chatState, runTool, stopReply, ToolCard, Turn, type TurnStop } from './chatTools.svelte';
 
 export type Surface = 'lanes' | 'review' | 'log';
-export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'pictures' | 'map' | 'toolbox';
+export type WindowName = 'settings' | 'models' | 'account' | 'export' | 'publish' | 'folder' | 'pause' | 'cancel' | 'map' | 'toolbox';
 export type SettingsPage = 'account' | 'models' | 'translation' | 'settings' | 'export' | 'glossary' | 'shortcuts';
 /** `page` picks a settings page; `tools` a toolbox group; `export` the export window's options. */
 export type DialogRequest = { kind: WindowName; id: string | null; text?: string; run?: JobRun; page?: SettingsPage; tools?: ToolGroup; export?: ExportOptions };
@@ -31,7 +31,7 @@ export type Notice = { title: Key; cause?: string; detail?: string };
 const leased: Record<string, true> = {
   review_rows: true, review_replace: true, review_edit: true, review_retranslate: true, review_commit: true,
   review_batches: true, review_undo: true, review_terms: true, review_term_replace: true, retranslate_quote: true,
-  map_picture: true,
+  picture: true, map_look: true,
 };
 function jobArg(args: unknown): string | null {
   const id = (args as { id?: unknown } | null)?.id;
@@ -197,6 +197,8 @@ export class WorkbenchState {
   #exportWithheld = new SvelteMap<string, Withheld>();
   /** The copy of a job's map saved last in this session. */
   mapCopies = new SvelteMap<string, MapCopy>();
+  /** The resource-pack-only export of a job's map saved last in this session. */
+  mapPacks = new SvelteMap<string, MapPack>();
   exportHandoffId = $state<string | null>(null);
   dialog = $state.raw<DialogRequest | null>(null);
   setup = $state(false);
@@ -555,6 +557,30 @@ export class WorkbenchState {
       if (job) this.#upsert({ ...job, export_directory: saved.directory, export_automatic: false });
     }
     return saved;
+  }
+
+  /** Save only a resource pack covering a map's language-key rows. */
+  async saveMapPack(id: string): Promise<MapPack | null> {
+    const saved = await this.serial(id, () => this.client.call('export_map_pack', { id }));
+    if (saved) {
+      this.mapPacks.set(id, saved);
+      this.#keepWithheld(id, saved);
+      this.#lastExports.set(id, { directory: saved.directory, files: [saved.path], automatic: false, open_error: saved.open_error });
+      const job = this.jobs.find(item => item.id === id);
+      if (job) this.#upsert({ ...job, export_directory: saved.directory, export_automatic: false });
+    }
+    return saved;
+  }
+
+  /** How many rows of `job`'s map a resource pack alone covers, or null when none. */
+  mapPackCoverage(job: Job): { covered: number; total: number; full: boolean } | null {
+    if (!job.is_map) return null;
+    const savedPack = this.mapPacks.get(job.id);
+    const scanned = this.scan?.folder === job.modpack ? this.scan : null;
+    const covered = job.after?.pack_rows ?? savedPack?.translated ?? scanned?.map?.pack_rows ?? 0;
+    if (covered <= 0) return null;
+    const total = Math.max(covered, savedPack?.of ?? job.quality?.rows ?? this.mapCopies.get(job.id)?.translated ?? scanned?.entries ?? covered);
+    return { covered, total, full: total > 0 && covered >= total };
   }
 
   async openExportFolder(id: string): Promise<void> {
@@ -1128,7 +1154,7 @@ export class WorkbenchState {
       case 'export': this.open('export'); break;
       case 'publish': this.open('publish'); break;
       case 'logs': this.#showPane('log'); break;
-      case 'pictures': case 'map': case 'toolbox': this.open(command); break;
+      case 'map': case 'toolbox': this.open(command); break;
       case 'models': this.open('models'); break;
       case 'settings': this.open('settings'); break;
       case 'account': this.open('account'); break;

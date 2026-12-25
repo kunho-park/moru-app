@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Scope, ScopeUnit } from './ipc';
-import { findUnits, kindRows, leavesOut, leftOut, MAP_PICTURES_FILE, pickKind, pickPictures, pickUnit, picturesLeftOut, unitName, unitRows } from './scope';
+import { findUnits, kindRows, leavesOut, leftOut, MAP_PICTURES_FILE, mapWayOf, pickKind, pickPictures, pickUnit, pickWay, picturesLeftOut, unitName, unitRows } from './scope';
 
 const create: ScopeUnit = {
   ids: ['create', 'flywheel'], root: 'mods/create-6.0.jar!/', name: 'Create',
@@ -91,14 +91,24 @@ test('a map is left out list by list, each called what holds its rows', () => {
   expect(leftOut(map, out)).toEqual({ files: 1, lines: 40 });
 });
 
-test('wall pictures of a map can be left out and put back through scope.files', () => {
+test('pictures of a map or modpack can be left out and put back through scope.kinds', () => {
   expect(picturesLeftOut({})).toBe(false);
   const out = pickPictures({}, true);
-  expect(out).toEqual({ files: [MAP_PICTURES_FILE] });
+  expect(out).toEqual({ kinds: ['pictures'] });
   expect(picturesLeftOut(out)).toBe(true);
   expect(pickPictures(out, false)).toEqual({});
-  // Other excluded files stay intact when toggling pictures.
-  const kept = pickPictures({ files: ['level.dat!/names'] }, true);
-  expect(kept).toEqual({ files: ['level.dat!/names', MAP_PICTURES_FILE] });
-  expect(pickPictures(kept, false)).toEqual({ files: ['level.dat!/names'] });
+  // Other excluded kinds and files stay intact when toggling pictures.
+  const kept = pickPictures({ kinds: ['books'], files: ['level.dat!/names'] }, true);
+  expect(kept).toEqual({ kinds: ['books', 'pictures'], files: ['level.dat!/names'] });
+  expect(pickPictures(kept, false)).toEqual({ kinds: ['books'], files: ['level.dat!/names'] });
+});
+
+test('a map translation way toggles cleanly and survives kind or picture edits', () => {
+  expect(mapWayOf({})).toBe('copy');
+  expect(mapWayOf({ way: 'pack' })).toBe('pack');
+  const packScope = pickWay({ kinds: ['pictures'] }, 'pack');
+  expect(packScope).toEqual({ kinds: ['pictures'], way: 'pack' });
+  expect(pickPictures(packScope, false)).toEqual({ way: 'pack' });
+  expect(pickKind({ way: 'pack' }, 'books', true)).toEqual({ kinds: ['books'], way: 'pack' });
+  expect(pickWay(packScope, 'copy')).toEqual({ kinds: ['pictures'] });
 });

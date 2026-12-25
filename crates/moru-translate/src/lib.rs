@@ -59,7 +59,7 @@ pub use model::{MockScript, Reply, ScriptedModel, TranslationModel};
 pub use result::finished_files;
 pub use run::{
     Crew, JobGlossary, JobRun, PackFacts, Pictures, TermsRun, WholeRun, export, file_outputs,
-    lane_files, run_job, run_job_with_terms, run_whole_job,
+    lane_files, output_config, run_job, run_job_with_terms, run_whole_job,
 };
 pub use scope::{LeftOut, Scope, TextKind};
 pub use slow::{Item, RemoteBatches};

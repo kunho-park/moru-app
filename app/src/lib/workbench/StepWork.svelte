@@ -291,7 +291,7 @@
                   <span class="milestone-dot-idle"></span>
                 {/if}
               </span>
-              <span>{work.job.pack.map && stage.id === 'place' ? t.stage_place_map : stageLabel(stage.id, t)}</span>
+              <span>{work.job.pack.map && stage.id === 'place' ? (work.job.way === 'pack' ? t.stage_place_pack : t.stage_place_map) : stageLabel(stage.id, t)}</span>
               <span class="milestone-count">{stageCount(stage)}</span>
             </li>
           {/each}
@@ -414,7 +414,7 @@
                     <div class="finish-step">
                       <HardDriveDownload size={16} class={work.finishing?.place.state === 'done' ? 'ok-text' : 'cream-ic'} aria-hidden="true" />
                       <div class="finish-step-text">
-                        <strong>{stageLabel('place', t)}</strong>
+                        <strong>{work.job.pack.map ? (work.job.way === 'pack' ? t.stage_place_pack : t.stage_place_map) : stageLabel('place', t)}</strong>
                         <span class="fact-line">{work.finishing?.copy?.directory ?? work.job.pack.name}</span>
                         {#if work.finishing?.files.length}
                           <ul class="placed-files">

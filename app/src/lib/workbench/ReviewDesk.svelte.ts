@@ -1,6 +1,7 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { errorDetail, errorText, rowKey, type DesktopClient, type FindingCategory, type MapScene, type Quote, type ReviewBatch, type ReviewPlaces, type ReviewPreview, type ReviewRow, type RowId } from './ipc';
 import { groupPictureRows } from './mapPictures';
+import { MapLookShelf } from './mapLookShelf.svelte';
 import { MapPictureShelf } from './mapPictureShelf.svelte';
 import { blocked, changeMessages, shownText } from './reviewText';
 import { nameGroups } from './reviewNames';
@@ -20,12 +21,16 @@ const rowsKey = (rows: readonly ReviewRow[]) => rows.map(row => rowKey(row.id)).
 /** One instance per settled job. An outstanding native reply can update only its original desk. */
 export class ReviewDesk {
   readonly pictures: MapPictureShelf;
+  readonly looks: MapLookShelf;
   constructor(readonly client: DesktopClient, readonly id: string) {
     this.pictures = new MapPictureShelf(client, id);
+    this.looks = new MapLookShelf(client, id);
   }
   rows = $state.raw<ReviewRow[]>([]);
   byKey = $derived(new Map(this.rows.map(r => [rowKey(r.id), r])));
-  pictureGroups = $derived(groupPictureRows(this.rows));
+  /** Which mod a file is of and what its text is for; empty until the app looked it up. */
+  places = $state.raw<ReadonlyMap<string, ReviewPlaces['files'][number]>>(new Map());
+  pictureGroups = $derived(groupPictureRows(this.rows, this.places));
   pictureGroupById = $derived(new Map(this.pictureGroups.map(group => [group.picture, group])));
   batches = $state.raw<ReviewBatch[]>([]);
   receipt = $state.raw<ReviewBatch | null>(null);
@@ -65,8 +70,6 @@ export class ReviewDesk {
       ((r.status === 'failed' || r.status === 'warning') && this.filters.has(r.status))) &&
       (!needle || [r.id.key, r.id.file, r.source_text, r.translated_text].some(t => t?.toLocaleLowerCase().includes(needle))));
   });
-  /** Which mod a file is of and what its text is for; empty until the app looked it up. */
-  places = $state.raw<ReadonlyMap<string, ReviewPlaces['files'][number]>>(new Map());
   /** A map's scenes, and the one each row is in. */
   scenes = $state.raw<readonly MapScene[]>([]);
   sceneOf = $derived(new Map(this.scenes.flatMap((scene, at) => scene.rows.map(row => [`${row.file}\n${row.key}`, at] as const))));
@@ -135,7 +138,10 @@ export class ReviewDesk {
   reload() {
     return this.run('load', async () => {
       this.clearDraft(); this.selection.clear(); this.editing = null;
-      if (this.loaded) this.pictures.entries.clear();
+      if (this.loaded) {
+        this.pictures.entries.clear();
+        this.looks.clear();
+      }
       await this.#read();
     });
   }

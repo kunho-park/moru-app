@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use moru_core::cause::at;
 use moru_core::scanner::Scanner;
+use moru_core::world::look::Looks;
 use moru_core::world::{MapSource, patch, pictures};
 use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
@@ -41,6 +42,34 @@ pub enum MapCommand {
         /// The folder for them, made when it is not there.
         #[arg(short, long)]
         out: PathBuf,
+    },
+    /// How a row looks where it stands in the game: a sign with its lines, a
+    /// page of a book, a message.
+    Look {
+        /// A world folder, or the zip a map is shared as.
+        map: PathBuf,
+        /// The row's list, as `scenes` names it: `signs/overworld`. Without
+        /// one every row of the map.
+        file: Option<String>,
+        /// The row's key there. Without one every row of the list.
+        key: Option<String>,
+        /// Its translation.
+        #[arg(long, requires = "key")]
+        text: Option<String>,
+        /// Source locale (xx_yy).
+        #[arg(long, default_value = "en_us")]
+        source: String,
+        /// Target locale, in which the game says its own words around the
+        /// translation.
+        #[arg(long, default_value = "ko_kr")]
+        target: String,
+        /// The resource pack the map is played with, a zip or a folder,
+        /// instead of the one it has itself.
+        #[arg(long)]
+        resource_pack: Option<PathBuf>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     /// Write the translated lines that need no copy of the map as a resource
     /// pack: those of its resource pack's language files.
@@ -96,6 +125,24 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
             scenes(map, &source, json)
         }
         MapCommand::Pictures { map, out } => write_pictures(&map, &out),
+        MapCommand::Look {
+            map,
+            file,
+            key,
+            text,
+            source,
+            target,
+            resource_pack,
+            json,
+        } => {
+            let map = MapSource {
+                save: &map,
+                pack: resource_pack.as_deref(),
+            };
+            let mut looks = Looks::open(map, &source, &target)?;
+            let row = (file.as_deref(), key.as_deref());
+            crate::look::run(&mut looks, row, text.as_deref(), json)
+        }
         MapCommand::Pack {
             job,
             data_dir: data,

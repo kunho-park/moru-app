@@ -33,7 +33,7 @@ use super::resources::Resources;
 #[cfg(feature = "native")]
 use super::save::disk::MapSource;
 use super::save::{Save, Storage};
-use super::scan::{self, Scanned};
+use super::scan::{self, Asked, Scanned};
 use crate::archive::{is_safe_name, split_member};
 #[cfg(feature = "native")]
 use crate::glossary::vanilla;
@@ -574,8 +574,8 @@ struct Open {
 impl Open {
     fn new(save: Save, observer: &impl Observer) -> Result<Self> {
         let resources = Resources::of(&save).map_err(|error| error.0)?;
-        let scanned =
-            scan::scan(&save, resources, false, observer).map_err(|error| error.to_string())?;
+        let scanned = scan::scan(&save, resources, Asked::Rows, observer)
+            .map_err(|error| error.to_string())?;
         Ok(Open { save, scanned })
     }
 

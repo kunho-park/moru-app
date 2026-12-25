@@ -8,10 +8,10 @@ use crate::structured::datapack::component;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::value::{Kind, Parse};
 
-/// A piece and, unless the game fills it in, the string its text is in.
+/// A piece, and the string its text is in or what the game fills in.
 pub(super) struct Piece<N> {
     pub part: Part,
-    pub node: Option<N>,
+    pub node: N,
     /// The list it is in and its element there, when that is all the element
     /// has. Such pieces can change places: what they look like and what they
     /// do goes along, and what they inherit is the same everywhere in a list.
@@ -74,7 +74,7 @@ fn walk<N: Node>(
             } else if filled {
                 flow.push(Piece {
                     part: Part::Value,
-                    node: None,
+                    node,
                     place: None,
                 });
             }
@@ -97,7 +97,7 @@ fn walk<N: Node>(
         Kind::Other => {
             flow.push(Piece {
                 part: Part::Value,
-                node: None,
+                node,
                 place: None,
             });
             Ok(())
@@ -139,7 +139,7 @@ fn push<N: Node>(node: N, event: Option<&'static str>, flow: &mut Vec<Piece<N>>)
     if let Some(text) = node.string()?.map(|text| text.into_owned()) {
         flow.push(Piece {
             part: Part::Text { text, event },
-            node: Some(node),
+            node,
             place: None,
         });
     }

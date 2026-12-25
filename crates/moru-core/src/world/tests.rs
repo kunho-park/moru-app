@@ -2,6 +2,7 @@
 
 mod files;
 mod hostile;
+mod look;
 mod patch;
 mod pictures;
 mod pieces;
@@ -10,6 +11,7 @@ mod resources;
 mod sample;
 mod scenes;
 mod scores;
+mod screens;
 mod typed;
 
 use std::collections::BTreeMap;

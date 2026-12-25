@@ -15,11 +15,10 @@ use uuid::Uuid;
 use crate::locations::{DirectoryGrant, InstanceMetadata, NAME_UNITS, label, thumbnail};
 use crate::{Environment, FolderPurpose, Selection, ToolPickKind, Workbench, blocking, path_text};
 
-mod pictures;
+mod looks;
 mod shared;
 
-pub(crate) use pictures::Kept as KeptGallery;
-pub use pictures::MapPicture;
+pub(crate) use looks::Kept as KeptLooks;
 pub use shared::SharedMap;
 pub(crate) use shared::{Kept as KeptPatch, keep_shared, kept_of};
 
@@ -328,7 +327,7 @@ impl Workbench {
         Ok(out)
     }
 
-    /// Fonts for the words in a map's pictures.
+    /// Fonts for the words in pictures.
     pub(crate) fn fonts(&self) -> FontShelf<'_> {
         FontShelf {
             data: &self.0.data,

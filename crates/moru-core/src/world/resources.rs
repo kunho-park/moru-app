@@ -192,7 +192,7 @@ pub(super) fn is_resource_pack<R: Read + Seek>(pack: &ZipArchive<R>) -> bool {
 }
 
 /// A member's path below `assets/`, there or in an overlay's folder.
-fn asset(name: &str) -> Option<&str> {
+pub(super) fn asset(name: &str) -> Option<&str> {
     let own = name.strip_prefix("assets/");
     own.or_else(|| name.split_once('/')?.1.strip_prefix("assets/"))
 }

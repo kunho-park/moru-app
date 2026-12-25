@@ -45,7 +45,7 @@ moru-web-client = { path = "../../crates/moru-web-client" }
 open = { version = "5", optional = true }
 sys-locale = { version = "0.3", optional = true }
 png = "0.18.1"
-reqwest = { version = "0.13", features = ["json", "multipart", "form"] }
+reqwest = { version = "0.13", features = ["json", "form"] }
 ring = "0.17.14"
 schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }

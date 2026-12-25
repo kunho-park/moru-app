@@ -12,6 +12,7 @@ use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::handlers::{self, Handler, handler_for};
 use moru_core::parsers::Entries;
 use moru_core::scanner::{ModJar, PACK_ROOTS, ScanResult, normalize_mod_id};
+use moru_core::textures::is_picture;
 use moru_core::world::{self, MapWay};
 use serde::{Deserialize, Serialize};
 
@@ -33,10 +34,15 @@ pub enum TextKind {
     Data,
     /// What a map itself says: its signs, books, items and commands.
     World,
+    /// Words drawn into pictures.
+    Pictures,
 }
 
 impl TextKind {
     pub fn of(path: &str) -> Self {
+        if is_picture(path) {
+            return Self::Pictures;
+        }
         handler_for(path).map_or(Self::Language, Self::read_by)
     }
 

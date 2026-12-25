@@ -665,6 +665,25 @@ pub(super) fn fit_sign(board: Board, sources: &[&str], text: &str) -> Option<Vec
     Some(output)
 }
 
+/// The lines of a text [`fit_sign`] finds no room for: as they are when there
+/// is a place for each, or else broken, with all that is left in the last.
+/// The game cuts what is too long.
+pub(super) fn spill_sign(board: Board, text: &str) -> Vec<String> {
+    let slots = usize::from(board.lines);
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.trim().to_owned())
+        .collect();
+    if lines.len() == 1 || lines.len() > slots {
+        lines = board.wrap(&lines.join(" "), false);
+    }
+    if lines.len() > slots {
+        let rest = lines.split_off(slots - 1);
+        lines.push(rest.join(" "));
+    }
+    lines
+}
+
 // --- refusals --------------------------------------------------------------------
 
 /// Why a translation can't go where its source was.
@@ -702,6 +721,20 @@ pub enum Refusal {
     SameName,
     /// The encoding it has to go into can't hold it.
     Unwritable,
+}
+
+impl Refusal {
+    /// Whether only the length of the text is wrong: it has a place, and a
+    /// player would miss some of it.
+    pub fn is_length(self) -> bool {
+        matches!(
+            self,
+            Refusal::SignTooLong { .. }
+                | Refusal::HangingSignTooLong { .. }
+                | Refusal::PageTooLong
+                | Refusal::TooLong { .. }
+        )
+    }
 }
 
 /// One line, for the model that is asked again as much as for the person.

@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::document::{Edits, Text};
 use super::graph::{Graph, line};
+use super::look::sketch::{Ask, Sketches};
 use super::nbt::Tag;
 use super::patch::mark;
 use super::pictures::Framings;
@@ -131,11 +132,22 @@ impl Unreadable {
     }
 }
 
+/// What is asked of a scan besides the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    Rows,
+    Scenes,
+    /// The first places of each row.
+    Places,
+}
+
 pub(super) struct Scanned {
     pub plan: Plan,
     pub resources: Resources,
     /// Empty unless they were asked for.
     pub scenes: Vec<Scene>,
+    /// The first places of each row, when they were asked for.
+    pub places: Vec<Vec<SiteId>>,
     /// Of its functions, commands and signs, which stay the same however long
     /// someone plays.
     pub marks: BTreeSet<u128>,
@@ -350,14 +362,49 @@ pub(super) struct Piece<'d> {
     /// The document, and the chunk of it.
     pub id: SiteId,
     pub resources: &'d Resources,
+    pub looks: Keeps,
+}
+
+/// What a visit keeps of how the places look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Keeps {
+    Nothing,
+    /// [`Found::sketches`].
+    Sketches,
+    /// Only [`Found::asks`].
+    Asks,
+}
+
+impl Keeps {
+    fn of<O: Observer>() -> Self {
+        match O::TRANSLATIONS {
+            true => Keeps::Asks,
+            false => Keeps::Nothing,
+        }
+    }
+
+    fn sketches(self) -> Option<Sketches> {
+        (self != Keeps::Nothing).then(Sketches::default)
+    }
 }
 
 impl Piece<'_> {
     /// Look through `bytes`, putting in the translations `answers` has.
     pub fn visit(&self, bytes: &[u8], answers: Option<&Answers>) -> Result<(Found, Edits), String> {
+        let (mut found, edits) = self.walk(bytes, answers)?;
+        if self.looks == Keeps::Asks
+            && let Some(sketches) = found.sketches.take()
+        {
+            found.asks = sketches.asks(self.id);
+        }
+        Ok((found, edits))
+    }
+
+    fn walk(&self, bytes: &[u8], answers: Option<&Answers>) -> Result<(Found, Edits), String> {
         let new = |version, lane, role| {
             let mut visitor = Visitor::new((answers, self.resources), version, lane, role);
             visitor.of_document(self.id);
+            visitor.found.sketches = self.looks.sketches();
             visitor
         };
         match self.kind {
@@ -460,12 +507,7 @@ impl Piece<'_> {
                 if let Some(display) = display {
                     let [title, description, icon] =
                         display.fields(["title", "description", "icon"])?;
-                    if let Some(title) = title {
-                        visitor.described(title, Lane::Advancements, "title")?;
-                    }
-                    if let Some(description) = description {
-                        visitor.described(description, Lane::Advancements, "description")?;
-                    }
+                    visitor.advancement(root, title, description)?;
                     // No one sees what the icon's item is called.
                     if let Some(icon) = icon {
                         visitor.following(|visitor| visitor.predicate(icon))?;
@@ -544,6 +586,7 @@ impl Piece<'_> {
         };
         let mut visitor = Visitor::new((answers, self.resources), version, lane, role);
         visitor.of_document(self.id);
+        visitor.found.sketches = self.looks.sketches();
         visitor.commands_of(self.version);
         match self.kind {
             Kind::Region { .. } => {}
@@ -615,6 +658,9 @@ struct Read {
     /// See [`Found::maps`] and [`Found::frames`].
     maps: BTreeSet<Option<i32>>,
     framings: Vec<Framings>,
+    /// See [`Found::asks`], and the documents these are in.
+    asks: Vec<Ask>,
+    asking: Vec<Document>,
     touched: Vec<Touched>,
     unreadable: Unreadable,
     regions: usize,
@@ -628,6 +674,8 @@ impl Read {
         self.marks.extend(other.marks);
         self.maps.extend(other.maps);
         self.framings.extend(other.framings);
+        self.asks.extend(other.asks);
+        self.asking.extend(other.asking);
         self.touched.extend(other.touched);
         self.unreadable.add(other.unreadable);
         self.regions += other.regions;
@@ -642,6 +690,10 @@ impl Read {
                 all: std::mem::take(&mut found.frames),
                 in_order: document.kind == Kind::Function,
             });
+        }
+        if !found.asks.is_empty() {
+            self.asks.append(&mut found.asks);
+            self.asking.push(document.clone());
         }
         if matches!(document.kind, Kind::Region { .. }) {
             let commands = found.commands.iter();
@@ -786,10 +838,13 @@ fn turned_off(found: &[FoundIn]) -> Vec<Left> {
     rows.chain(left).collect()
 }
 
+/// As many places of a row as [`Asked::Places`] gets.
+pub(super) const FIRST: usize = 4;
+
 pub(super) fn scan<O: Observer>(
     save: &Save,
     mut resources: Resources,
-    scened: bool,
+    asked: Asked,
     observer: &O,
 ) -> Result<Scanned, ControlledScanError> {
     let documents = documents(save);
@@ -834,14 +889,20 @@ pub(super) fn scan<O: Observer>(
     typed::settle(&mut all.found);
     typed::settle(&mut off.found);
     let blind = all.unreadable.chunks() > 0;
+    let scened = asked == Asked::Scenes;
     let (mut plan, scenes) = planned(&all.found, &resources.textures, blind, scened);
     if !off.found.is_empty() {
         plan.left.extend(turned_off(&off.found));
     }
+    let site = |(document, index): &SiteRef| all.found[*document].found.sites[*index].id;
+    let places = plan.places.iter().filter(|_| asked == Asked::Places);
+    let places = places.map(|places| places.iter().take(FIRST).map(site).collect());
+    let places = places.collect();
     Ok(Scanned {
         plan,
         resources,
         scenes,
+        places,
         marks: all.marks,
         touched: all.touched,
         unreadable: all.unreadable,
@@ -882,28 +943,56 @@ pub(super) struct Met {
 }
 
 pub(super) fn map_items(save: &Save) -> Result<Met, String> {
+    let mut met = Met::default();
+    // What a text says is nothing to this.
+    for read in again((save, &Resources::default()), &MapItems)? {
+        met.maps.extend(read.maps);
+        met.framings.extend(read.framings);
+    }
+    Ok(met)
+}
+
+/// Read once more what the map is made of, for what `observer` wants to know.
+fn again<O: Observer>((save, resources): World<'_>, observer: &O) -> Result<Vec<Read>, String> {
     let mut documents = documents(save);
     documents.retain(|listed| match listed.kind {
         // Players may have made what they have on them.
         Some((Kind::Level | Kind::Player | Kind::Map, _)) => false,
         _ => !listed.off,
     });
-    // What a text says is nothing to this.
-    let resources = Resources::default();
-    let reads: Vec<Read> = documents
+    documents
         .par_iter()
         .map_init(
             || save.reader(),
-            |reader, listed| listed.read((save, &resources), reader, &MapItems),
+            |reader, listed| listed.read((save, resources), reader, observer),
         )
         .collect::<Result<_, _>>()
-        .map_err(|error: ControlledScanError| error.to_string())?;
-    let mut met = Met::default();
-    for read in reads {
-        met.maps.extend(read.maps);
-        met.framings.extend(read.framings);
+        .map_err(|error: ControlledScanError| error.to_string())
+}
+
+/// Looks only at what asks for the lines of a language file.
+struct Translations;
+
+impl Observer for Translations {
+    const PAIR_ONLY: bool = false;
+    const TRANSLATIONS: bool = true;
+
+    fn wants(&self, bytes: &[u8]) -> bool {
+        static ASKS: LazyLock<bytes::Regex> =
+            LazyLock::new(|| bytes::Regex::new("translate").expect("a valid regex"));
+        ASKS.is_match(bytes)
     }
-    Ok(met)
+}
+
+/// Where the map asks for the lines of language files, and the documents that
+/// is in.
+pub(super) fn translations(world: World<'_>) -> Result<(Vec<Ask>, Vec<Document>), String> {
+    let mut all = Read::default();
+    for read in again(world, &Translations)? {
+        all.asks.extend(read.asks);
+        all.asking.extend(read.asking);
+    }
+    Ok((all.asks, all.asking))
 }
 
 impl Listed {
@@ -961,13 +1050,13 @@ fn file<O: Observer>(
 }
 
 /// Read a document that isn't a region file; `false` when it can't be.
-fn one(
+fn one<O: Observer>(
     read: &mut Read,
     document: &Document,
     path: &str,
     (save, resources): World<'_>,
     bytes: &[u8],
-    observer: &impl Observer,
+    observer: &O,
 ) -> bool {
     let own = document.member.as_ref().map(|(_, member)| member.as_str());
     let piece = Piece {
@@ -976,6 +1065,7 @@ fn one(
         version: save.version,
         id: document.id(),
         resources,
+        looks: Keeps::of::<O>(),
     };
     if document.kind == Kind::Function {
         read.marks.insert(mark(b"func", bytes));
@@ -1019,6 +1109,7 @@ fn region_file<O: Observer>(
                 ..document.id()
             },
             resources,
+            looks: Keeps::of::<O>(),
         };
         Ok::<_, ControlledScanError>(nbt.and_then(|nbt| {
             if !observer.wants(nbt) {

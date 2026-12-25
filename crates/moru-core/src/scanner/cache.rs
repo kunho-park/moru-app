@@ -19,10 +19,11 @@ use xxhash_rust::xxh3::xxh3_64;
 use super::{ControlledScanError, Inventory, Observer};
 use crate::jar::HardcodedVerdict;
 use crate::parsers::Entries;
+use crate::textures::Texture;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 9;
+const SCHEMA: u32 = 10;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +78,10 @@ pub struct ArchiveRecord {
     /// What the jar's classes hold; None until a scan reads them.
     #[serde(default)]
     pub hardcoded: Option<HardcodedVerdict>,
+    /// The pictures in it that may have words, by their names in it; None
+    /// until a scan looks for them.
+    #[serde(default)]
+    pub textures: Option<Vec<Texture>>,
 }
 
 impl ArchiveRecord {
@@ -186,8 +191,9 @@ impl ScanCache {
             Vec<String>,
             Option<usize>,
             Option<HardcodedVerdict>,
+            Option<Vec<Texture>>,
         );
-        let Ok((path, stored, digest, mod_ids, mod_name, namespaces, count, hardcoded)) =
+        let Ok((path, stored, digest, mod_ids, mod_name, namespaces, count, hardcoded, textures)) =
             serde_json::from_slice::<Header>(&bytes)
         else {
             return Ok(None);
@@ -223,6 +229,7 @@ impl ScanCache {
             namespaces,
             members,
             hardcoded,
+            textures,
         }))
     }
 
@@ -261,6 +268,7 @@ impl ScanCache {
                 &record.namespaces,
                 record.members.as_ref().map(Vec::len),
                 &record.hardcoded,
+                &record.textures,
             );
             if !write_line(&mut writer, &header) {
                 return Ok(());

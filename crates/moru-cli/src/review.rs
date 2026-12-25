@@ -256,7 +256,7 @@ fn run_inner(args: ReviewArgs, modpack_root: Option<&Path>) -> Result<ExitCode, 
             print(&exported)
         }
         ReviewCommand::Export { out } => {
-            let exported = moru_runtime::export_job(&job, &out)?;
+            let exported = moru_runtime::export_job(&job, FontShelf::of(&data), &out)?;
             crate::print_withheld(&exported.withheld);
             print(
                 &exported

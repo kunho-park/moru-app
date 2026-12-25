@@ -13,7 +13,6 @@ mod logs;
 mod maps;
 mod models;
 mod opening;
-mod picture_models;
 mod pictures;
 mod play;
 mod preferences;
@@ -61,13 +60,15 @@ pub use jobs::{
 };
 pub use launchers::{LauncherId, LauncherInstance, LauncherList, LauncherRoot};
 pub use locations::InstanceMetadata;
-pub use maps::{MapCopy, MapPack, MapPicture, SharedMap};
+pub use maps::{MapCopy, MapPack, SharedMap};
 pub use models::{
     AiConnection, AiKind, AiState, CatalogEntry, Connections, ModelPair, PresetChoice,
     PresetResult, Role,
 };
+pub use moru_core::world::look::RowLook;
+pub use moru_runtime::looks::Draft;
 pub use opening::{DropEvent, FromZip};
-pub use pictures::{PictureMode, PictureOriginal, PicturePreview, PictureRegion};
+pub use pictures::Picture;
 pub use play::Play;
 use preferences::Preferences;
 pub use storage::Storage;
@@ -450,7 +451,8 @@ struct Inner {
     /// The start page's last scan.
     scanned: Mutex<Option<jobs::Scanned>>,
     map_patch: maps::KeptPatch,
-    gallery: maps::KeptGallery,
+    gallery: pictures::Kept,
+    looks: maps::KeptLooks,
     keeper: jobs::Keeper,
     finishing: jobs::Finishing,
     logs: logs::Logs,
@@ -460,7 +462,6 @@ struct Inner {
     unpacking: Mutex<()>,
     drops: opening::Drops,
     launcher_gate: Mutex<launchers::MetadataCache>,
-    pictures: Mutex<pictures::PictureDesk>,
     local_account: Mutex<Option<(Account, DesktopToken)>>,
     web_login: web::WebLoginAttempts,
     operations: Mutex<Operations>,
@@ -548,13 +549,13 @@ impl Workbench {
             scanned: Mutex::new(None),
             map_patch: Mutex::default(),
             gallery: Mutex::default(),
+            looks: Mutex::default(),
             keeper: Default::default(),
             finishing: Default::default(),
             starting: Mutex::new(()),
             unpacking: Mutex::new(()),
             drops: Default::default(),
             launcher_gate: Mutex::new(Default::default()),
-            pictures: Mutex::new(Default::default()),
             local_account: Mutex::new(None),
             web_login: Default::default(),
             operations: Mutex::new(HashMap::new()),
@@ -826,7 +827,6 @@ impl Workbench {
             grant,
             metadata,
         });
-        *lock(&self.0.pictures) = Default::default();
         *lock(&self.0.scanned) = None;
         Ok(visible)
     }

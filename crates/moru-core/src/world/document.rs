@@ -89,8 +89,12 @@ impl Node for At<'_> {
         self.value.is_true()
     }
 
+    fn literal(&self) -> &str {
+        self.value.raw()
+    }
+
     fn number(self) -> Option<i64> {
-        self.value.number()
+        Node::number(self.value)
     }
 
     fn members(self, visit: &mut dyn FnMut(&str, Self) -> Parse<()>) -> Parse<()> {

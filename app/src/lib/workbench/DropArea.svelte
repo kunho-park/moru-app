@@ -6,6 +6,10 @@
 
   let { flow, locale }: { flow: Flow; locale: Locale } = $props();
   let t = $derived(flowCopy(locale));
+  let mapOpen = $derived(Boolean(
+    (flow.step === 'start' && flow.start?.map)
+    || (flow.step === 'check' && flow.check?.pack.map && flow.check.state !== 'checking')
+  ));
 </script>
 
 {#if flow.dropping}
@@ -14,7 +18,7 @@
       {#if flow.dropping === 'over'}
         <FolderDown size={34} strokeWidth={1.6} aria-hidden="true" />
         <strong>{t.dropHere}</strong>
-        <span>{t.dropKinds}</span>
+        <span>{mapOpen ? t.dropKindsMap : t.dropKinds}</span>
       {:else}
         <LoaderCircle size={30} class="spin" aria-hidden="true" />
         <strong>{t.openingPack}</strong>

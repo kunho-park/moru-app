@@ -10,6 +10,7 @@ mod document;
 mod flow;
 mod graph;
 mod lines;
+pub mod look;
 pub(crate) mod nbt;
 pub mod patch;
 pub mod pictures;
@@ -44,7 +45,7 @@ use crate::{
     translated::FileOutput,
 };
 #[cfg(feature = "native")]
-use {copy::Changes, pictures::MapTile, resources::Resources, save::Save};
+use {copy::Changes, pictures::MapTile, resources::Resources, save::Save, scan::Asked};
 
 pub use copy::Copied;
 #[cfg(feature = "native")]
@@ -104,7 +105,7 @@ pub(crate) fn scan<O: Observer>(
     observer: &O,
 ) -> Result<MapScan, ControlledScanError> {
     let save = Save::of(source).map_err(ScanError)?;
-    let scanned = scan::scan(&save, Resources::of(&save)?, true, observer)?;
+    let scanned = scan::scan(&save, Resources::of(&save)?, Asked::Scenes, observer)?;
     Ok(MapScan {
         info: MapInfo {
             name: save.name.clone(),
@@ -162,7 +163,7 @@ pub fn translate<'m>(
     let destination = copy::disk::place(&save, destination)?;
     let resources = Resources::of(&save).map_err(|error| error.0)?;
     let scanned =
-        scan::scan(&save, resources, false, &Inventory).map_err(|error| error.to_string())?;
+        scan::scan(&save, resources, Asked::Rows, &Inventory).map_err(|error| error.to_string())?;
     let changes = Changes {
         files,
         tiles,

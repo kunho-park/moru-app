@@ -7,11 +7,10 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use moru_desktop::LauncherId;
 use moru_desktop::ToolReply;
+use moru_desktop::{Draft, LauncherId};
 use moru_desktop::{Environment, FolderPurpose, Shell, Workbench, loopback_origin};
 use moru_desktop::{FinishStep, Order, SeenPrice};
-use moru_desktop::{PictureMode, PictureRegion};
 use moru_desktop::{PresetChoice, Role};
 use moru_desktop::{ProviderPage, ToolPickKind, ToolStream};
 use moru_translate::Scope;
@@ -215,28 +214,6 @@ enum Command {
         source: String,
         target: String,
     },
-    PictureList {},
-    PictureOpen {
-        path: String,
-    },
-    PictureAnalyze {
-        id: Uuid,
-        model: String,
-        source: String,
-        target: String,
-    },
-    PicturePreview {
-        id: Uuid,
-        regions: Vec<PictureRegion>,
-        mode: PictureMode,
-        model: String,
-        target: String,
-        overlay: Option<String>,
-    },
-    PictureSave {
-        id: Uuid,
-        token: Uuid,
-    },
     ChooseMap {
         zip: bool,
     },
@@ -257,9 +234,15 @@ enum Command {
     ExportMapPack {
         id: String,
     },
-    MapPicture {
+    Picture {
         id: String,
         picture: String,
+    },
+    MapLook {
+        id: String,
+        file: String,
+        key: String,
+        texts: Vec<Draft>,
     },
     PatchSettings {
         patch: serde_json::Map<String, serde_json::Value>,
@@ -654,27 +637,6 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
                     .await,
             )
         }
-        PictureList {} => reply.finish(backend.picture_list().await),
-        PictureOpen { path } => reply.finish(backend.picture_open(path).await),
-        PictureAnalyze {
-            id,
-            model,
-            source,
-            target,
-        } => reply.finish(backend.picture_analyze(id, model, source, target).await),
-        PicturePreview {
-            id,
-            regions,
-            mode,
-            model,
-            target,
-            overlay,
-        } => reply.finish(
-            backend
-                .picture_preview(id, regions, mode, model, target, overlay)
-                .await,
-        ),
-        PictureSave { id, token } => reply.finish(backend.picture_save(id, token).await),
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
         ChooseMapPack { zip } => reply.finish(backend.choose_map_pack(zip).await),
         ChooseDroppedMapPack { token } => {
@@ -684,7 +646,13 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
         ExportMapPack { id } => reply.finish(backend.export_map_pack(id).await),
-        MapPicture { id, picture } => reply.finish(backend.map_picture(id, picture).await),
+        Picture { id, picture } => reply.finish(backend.picture(id, picture).await),
+        MapLook {
+            id,
+            file,
+            key,
+            texts,
+        } => reply.finish(backend.map_look(id, file, key, texts).await),
         PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {
             reply.finish(backend.set_provider_key(provider, key).await)

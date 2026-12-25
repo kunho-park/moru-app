@@ -1233,6 +1233,11 @@ pub fn export(
     out: &str,
     files: &[LaneFile],
 ) -> Result<GenerationResult, ReviewError> {
+    Review::new(job).materialize(&output_config(job, out)?, files)
+}
+
+/// How an export of `job` into the folder `out` is written.
+pub fn output_config(job: &JobDir, out: &str) -> Result<OutputConfig, ReviewError> {
     let record = &job.record;
     let options = &record.options;
     let pair = LangPair::new(&record.source, &record.target);
@@ -1250,5 +1255,5 @@ pub fn export(
         options.minecraft_version.as_deref(),
         config.pack_format,
     );
-    Review::new(job).materialize(&config, files)
+    Ok(config)
 }

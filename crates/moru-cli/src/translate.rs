@@ -243,14 +243,12 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     let record = &mut job.record;
     let scan = record
         .scanner()
+        .with_pictures(true)
         .scan(Path::new(&record.modpack))
         .map_err(|e| e.to_string())?;
     let (files, unsupported) =
         moru_translate::lane_files(&scan, record.options.minecraft_version.as_deref());
-    let mut drawn = match &scan.map {
-        Some(map) => pictures::drawn(Path::new(&record.modpack), &map.name)?,
-        None => Vec::new(),
-    };
+    let mut drawn = pictures::drawn(&scan, None)?;
     if record.options.map {
         let pictures = drawn.iter().map(|drawn| drawn.file.as_str());
         let chosen = record.options.map_pack.is_some();
@@ -292,6 +290,10 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
     let outcome = whole::run(&mut job, &inputs, &args.run)?;
 
     let map = job.record.options.map;
+    let fonts = FontShelf {
+        data: &data,
+        offline: args.run.fetches_nothing(),
+    };
     // Half a map is no copy to play, and it would take the finished one's place.
     let whole = map && outcome.stop == Stop::Completed;
     let (mut copied, mut packed) = (None, None);
@@ -304,19 +306,14 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         match job.record.options.map_way() {
             MapWay::Pack => packed = Some(moru_runtime::export_map_pack(&job, out)?),
             MapWay::Copy => {
-                let fonts = FontShelf {
-                    data: &data,
-                    offline: args.run.fetches_nothing(),
-                };
                 copied = Some(moru_runtime::export_map(&job, fonts, out, &|_| ())?);
             }
         }
     }
     let out = args.out.clone().unwrap_or_else(|| job.dir.join("export"));
     let generated = (!map && outcome.has_result())
-        .then(|| moru_translate::export(&job, &out.to_string_lossy(), &files))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+        .then(|| moru_runtime::export_folders(&job, fonts, &out, &files))
+        .transpose()?;
 
     let summary = json!({
         "job": job.record.id,

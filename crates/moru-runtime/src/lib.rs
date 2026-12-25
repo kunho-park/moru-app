@@ -4,6 +4,7 @@ pub mod assets;
 mod deliver;
 mod fetch;
 mod lettering;
+pub mod looks;
 mod map;
 pub mod mods;
 mod mojang;
@@ -18,7 +19,7 @@ use moru_translate::JobDir;
 
 pub use deliver::{
     ExportKind, Exported, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
-    PendingMods, PublishError, export_job, export_job_with_options, publish_job,
+    PendingMods, PublishError, export_folders, export_job, export_job_with_options, publish_job,
 };
 pub use map::{
     MapExport, MapPackExport, MapPatch, MapPatched, MapPublication, apply_map_patch, export_map,

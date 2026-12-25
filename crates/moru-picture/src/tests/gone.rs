@@ -2,7 +2,7 @@
 
 use super::picture::*;
 use super::{fonts, plain, taken_out};
-use crate::{Image, Outcome, redraw};
+use crate::{Image, Outcome, redraw, settle};
 
 const SIZE: (u32, u32) = (170, 70);
 
@@ -93,6 +93,76 @@ fn a_picture_without_its_lettering_is_put_back() {
     }
 }
 
+/// Lettering in a picture of a few colours, some of them nearly its own, with
+/// a drawing in one of its colours right below.
+#[test]
+fn a_drawing_on_a_button_stays_when_its_words_go() {
+    const LIGHT: Rgb = [196, 36, 48];
+    const DARK: Rgb = [137, 30, 43];
+    let planks = |x: u32, y: u32| {
+        let grain = [[122, 86, 50], [134, 96, 56], [108, 74, 42], [92, 60, 34]];
+        let [r, g, b] = match y % 13 {
+            0 => [70, 44, 26],
+            _ => grain[((x / 5 + y * 3) % 7 % 4) as usize],
+        };
+        [r, g, b, 255]
+    };
+    let one = Lettering {
+        fill: vec![LIGHT, DARK],
+        ..words("MOON", 9.0, 8.0, 2.0, LIGHT)
+    };
+    let [left, _, right, bottom] = one.bounds().map(|at| at as u32);
+    for below in [1, 2, 3] {
+        let mut plate = Image::painted(64, 64, planks);
+        let top = bottom + below;
+        plate.block([left + 8, top, right - 8, 60], DARK);
+        plate.block([left + 11, top + 3, right - 11, 60], LIGHT);
+        let image = plate.clone().with(&[&one]);
+        let out = taken_out(&image, &reading(&image, &[&one]), None);
+        let drawn = |(x, y): &(u32, u32)| (left + 8..right - 8).contains(x) && *y >= top;
+        let lost = out.unlike(&plate).filter(drawn).count();
+        assert_eq!(lost, 0, "of a drawing {below} below");
+        let red = |(x, y): &(u32, u32)| [LIGHT, DARK].iter().any(|c| apart(out.at(*x, *y), *c) < 9);
+        let left = image.unlike(&plate).filter(red).count();
+        assert_eq!(left, 0, "of the letters {below} above it");
+    }
+}
+
+#[test]
+fn words_on_a_button_go_and_the_rest_stays() {
+    for (look, one, line) in on_a_button("MOON") {
+        for below in [0, 1, 3] {
+            let mut plate = Image::button();
+            let top = one.bounds()[3] as u32 + below;
+            plate.tool(top, line);
+            let image = plate.clone().with(&[&one]);
+            // Told as it is, too large, and to one side.
+            for by in [[0.0; 4], [-2.0, -2.0, 2.0, 2.0], [1.5, -1.0, 2.0, 1.5]] {
+                let mut read = reading(&image, &[&one]);
+                let bounds = read.pieces[0].bounds.iter_mut();
+                bounds
+                    .zip(by)
+                    .for_each(|(end, by)| *end += by * 1000.0 / 64.0);
+                settle(&image, &mut read);
+                let out = taken_out(&image, &read, None);
+                let case = format!("{look} letters {below} above a drawing, told {by:?} off");
+
+                let drawn = |(x, y): &(u32, u32)| (24..40).contains(x) && *y >= top;
+                let lost = out.unlike(&plate).filter(drawn).count();
+                assert_eq!(lost, 0, "of the drawing, {case}");
+                let letters: Vec<_> = image.unlike(&plate).collect();
+                let still = letters
+                    .iter()
+                    .filter(|(x, y)| out.at(*x, *y) == image.at(*x, *y));
+                assert_eq!(still.count(), 0, "of the letters, {case}");
+                // The light of the boards ends somewhere behind them.
+                let unlike = out.unlike(&plate).count();
+                assert!(unlike * 5 < letters.len(), "{unlike} of the boards, {case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_drawing_that_reaches_into_the_box_stays() {
     let one = words("HOTEL", 40.0, 22.0, 2.0, WHITE);
@@ -102,12 +172,18 @@ fn a_drawing_that_reaches_into_the_box_stays() {
         ("nothing", Image::clear(SIZE.0, SIZE.1)),
         ("a texture", Image::textured(SIZE.0, SIZE.1)),
     ] {
-        for colour in [WHITE, YELLOW] {
+        for (colour, soft) in [(WHITE, false), (YELLOW, false), (YELLOW, true)] {
             for into in [0, 2] {
                 // An arrow under the last letter that ends beside it.
                 let mut plate = plate.clone();
                 plate.block([right - into, bottom - 3, right + 40, bottom + 2], colour);
                 plate.block([right + 20, top, right + 28, bottom + 10], colour);
+                // Between pixels, the last letter ends where the arrow begins.
+                let one = Lettering {
+                    soft,
+                    at: (one.at.0 + if soft { 0.4 } else { 0.0 }, one.at.1),
+                    ..one.clone()
+                };
                 let out = cleaned(&plate, &[&one]);
                 let shown =
                     |x: u32, y: u32| plate.at(x, y) == [colour[0], colour[1], colour[2], 255];
@@ -116,6 +192,12 @@ fn a_drawing_that_reaches_into_the_box_stays() {
                 // Nothing tells where a letter ends that touches its like.
                 assert!(gone.iter().all(|(x, _)| *x <= right + 2), "a {name}");
                 assert!(gone.len() <= 25, "{} pixels of a {name}", gone.len());
+                let still = out.unlike(&plate).filter(|(x, _)| *x < right - into);
+                let still = still.count();
+                assert!(
+                    ground == "a texture" || still == 0,
+                    "{still} pixels of letters beside a {name}, soft: {soft}"
+                );
             }
         }
     }

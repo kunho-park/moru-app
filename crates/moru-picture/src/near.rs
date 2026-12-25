@@ -1,6 +1,7 @@
 //! The pixels round a box: what is behind the letters there, and what is
 //! drawn on it.
 
+use crate::art::Colours;
 use crate::colour::{Lab, Shades, main_colour};
 use crate::frame::Frame;
 use crate::mask::Mask;
@@ -136,20 +137,57 @@ impl Near {
             (0..self.pixels.len()).filter(held).collect()
         };
         let inside = within(f32::MIN, 0.0);
-        let told = [Some(piece.color), piece.outline, piece.depth];
+        let around = within(0.0, (line * 0.06).max(2.0));
+        let further = within(line * 0.2, line * 0.5);
+        let most = |some: &[usize]| self.most(some).and_then(|(ground, _)| ground.colour());
+        let rings = [most(&around), most(&further)];
         let solid = inside.iter().copied().filter(|at| self.solid(*at));
-        let told = self.told(told.into_iter().flatten(), solid);
+        let mut told = self.told([piece.color].into_iter(), solid.clone());
+        // What is all around the letters is not a side of theirs, though
+        // somebody may have seen one there.
+        let sides = [piece.outline, piece.depth].into_iter().flatten();
+        let sides = self.told(sides, solid).into_iter();
+        told.extend(sides.filter(|side| {
+            let is = |ring: &Option<Lab>| ring.is_some_and(|ring| ring.distance(*side) < 0.03);
+            !rings.iter().all(is)
+        }));
+        let art = Colours::of(self, frame, told[0], &told[1..], &mine);
+        // A shadow may be nearly as dark as what it falls on. Just the colour
+        // around a box may be a line that is drawn around the letters.
+        let [most, _] = rings;
+        let reach = |colour: &Lab| match most.map(|most| colour.distance(most)) {
+            Some(far) if (0.03..0.1).contains(&far) => far * 0.5,
+            _ => 0.1,
+        };
+        let reaches: Vec<f32> = told.iter().map(reach).collect();
         let letter = |at: usize| {
-            let mut far = told.iter().map(|colour| self.labs[at].distance(*colour));
-            self.solid(at) && far.any(|far| far < 0.1)
+            let far = told.iter().map(|colour| self.labs[at].distance(*colour));
+            self.solid(at) && far.zip(&reaches).any(|(far, reach)| far < *reach)
         };
         let between: Vec<usize> = inside.iter().copied().filter(|at| !letter(*at)).collect();
-        let around = within(0.0, (line * 0.06).max(2.0));
-        let around: Vec<usize> = around.into_iter().filter(|at| !letter(*at)).collect();
+        // Where a letter ends beside the box, a pixel is only half of it.
+        let ends = self.those(|at| self.beyond[at] <= 2.0 && mine(at) && letter(at));
+        let ends = ends.grown(1, |_| true);
+        let around: Vec<usize> = around.into_iter().filter(|at| !ends.on[*at]).collect();
         let (within, outside) = (self.most(&between), self.most(&around));
         if let Some((ground, count)) = within {
             let is = self.is(ground);
-            if outside.is_none_or(|(other, _)| !ground.is_like(other)) {
+            let is_label = outside.is_none_or(|(other, _)| !ground.is_like(other));
+            // The boards of a button have more colours than the one most of
+            // them have, and all of them go on around the letters.
+            let odd = |some: &mut dyn Iterator<Item = &usize>, most: usize| {
+                let (mut odd, mut all) = (0, 0);
+                for at in some.filter(|at| !ends.on[**at]) {
+                    let goes_on = |art: &Colours| art.go_on(self.labs[*at]);
+                    odd += usize::from(!is(*at) && art.as_ref().is_some_and(goes_on));
+                    all += 1;
+                }
+                odd * most > all
+            };
+            if odd(&mut inside.iter(), 25) || !is_label && odd(&mut around.iter(), 12) {
+                return Ground::Picture;
+            }
+            if is_label {
                 let colours: Vec<Lab> = told.iter().copied().chain(ground.colour()).collect();
                 let other = between
                     .iter()
@@ -223,7 +261,7 @@ impl Near {
         among: impl Iterator<Item = usize> + Clone,
     ) -> Option<[u8; 3]> {
         let wanted = Lab::of(read.0);
-        [0.08, 0.14, 0.2, 0.3].into_iter().find_map(|reach| {
+        [0.03, 0.08, 0.14, 0.2, 0.3].into_iter().find_map(|reach| {
             let close = among.clone();
             let close = close.filter(|at| self.labs[*at].distance(wanted) < reach);
             let close: Vec<usize> = close.collect();

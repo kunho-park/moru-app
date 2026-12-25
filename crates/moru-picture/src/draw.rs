@@ -21,34 +21,62 @@ pub(crate) struct Fit {
     /// From the top of its letters to where most of them end, from a
     /// baseline.
     pub band: (f32, f32),
+    /// How far down it had to go from where the old letters were, for lack of
+    /// room above them, or up.
+    pub shift: f32,
     pub em: f32,
-    /// Made of squares, and how many pixels wider its strokes are to be.
-    pub pixel: Option<usize>,
+    /// The size its font is made of squares for, if it is.
+    pub squares: Option<f32>,
+    /// How many pixels wider its strokes of squares are to be.
+    pub thick: usize,
+}
+
+/// A line by itself, some times as large as it was shaped.
+fn alone(line: &Line, scale: f32) -> Option<Mask> {
+    let path = line.path.as_ref()?;
+    let ink = path.bounds();
+    let size = |length: f32| (length * scale).ceil().max(1.0) as u32 + 2;
+    let mut sheet = Pixmap::new(size(ink.width()), size(ink.height()))?;
+    let at = Transform::from_translate(1.0, 1.0)
+        .pre_scale(scale, scale)
+        .pre_translate(-ink.left(), -ink.top());
+    sheet.fill_path(path, &Paint::default(), FillRule::Winding, at, None);
+    let part = [0, 0, sheet.width(), sheet.height()];
+    let shown = |x, y| sheet.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 127);
+    Some(Mask::of(part, shown))
+}
+
+/// How many pixels wider strokes of squares may be to look like the old ones.
+/// Where that would close many of the gaps in and between letters, none.
+pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
+    let own = fit.scale as usize;
+    let by = ((stroke * 1.1).round() as usize)
+        .saturating_sub(own)
+        .min(own);
+    let (mut gaps, mut closed) = (0, 0);
+    for letters in fit.lines.iter().filter_map(|line| alone(line, fit.scale)) {
+        for row in letters.on.chunks(letters.width) {
+            let mut last = None;
+            for at in (0..row.len()).filter(|at| row[*at]) {
+                let gap = last.map_or(0, |last| at - last - 1);
+                gaps += usize::from(gap > 0);
+                closed += usize::from((1..=by).contains(&gap));
+                last = Some(at);
+            }
+        }
+    }
+    if closed * 5 > gaps { 0 } else { by }
 }
 
 /// How much wider the strokes of new letters have to be to look like the old
 /// ones, in pixels; a letter of many strokes has no room for much.
 fn thicker(fit: &Fit, stroke: f32) -> f32 {
     const FINE: f32 = 4.0;
-    let mut own = 0.0f32;
-    for line in &fit.lines {
-        let Some(path) = &line.path else { continue };
-        let ink = path.bounds();
-        let scale = fit.scale * FINE;
-        let size = |length: f32| (length * scale).ceil().max(1.0) as u32 + 2;
-        let Some(mut sheet) = Pixmap::new(size(ink.width()), size(ink.height())) else {
-            continue;
-        };
-        let at = Transform::from_translate(1.0, 1.0)
-            .pre_scale(scale, scale)
-            .pre_translate(-ink.left(), -ink.top());
-        let paint = Paint::default();
-        sheet.fill_path(path, &paint, FillRule::Winding, at, None);
-        let letters = Mask::of([0, 0, sheet.width(), sheet.height()], |x, y| {
-            sheet.pixel(x, y).is_some_and(|pixel| pixel.alpha() > 127)
-        });
-        own = own.max(letters.stroke() / FINE);
-    }
+    let lines = fit.lines.iter();
+    let lines = lines.filter_map(|line| alone(line, fit.scale * FINE));
+    let own = lines
+        .map(|letters| letters.stroke() / FINE)
+        .fold(0.0, f32::max);
     // Other letters of the same font measure a little otherwise.
     match own < stroke * 0.85 {
         true => (stroke - own).min(fit.em * 0.05),
@@ -57,28 +85,28 @@ fn thicker(fit: &Fit, stroke: f32) -> f32 {
 }
 
 /// Draw `fit` in the look of `old`, inside of `edge`: left, top, right and
-/// bottom. `clear` when a pixel is there or not.
+/// bottom. Where pixels are `whole`, none has a part of two things.
 pub(crate) fn draw(
     out: &mut Image,
     fit: &Fit,
     old: &Old,
     frame: &Frame,
     edge: [u32; 4],
-    clear: bool,
+    whole: bool,
 ) {
     let look = &old.look;
     let outline = look.outline.map_or(0.0, |(_, width)| width);
     let (dx, dy) = look.depth.map_or((0.0, 0.0), |(_, by)| by);
     // The box holds the shadow as well, and the letters are to its one side.
     let (x, y) = (frame.x - dx / 2.0, frame.y);
-    let more = match fit.pixel {
+    let more = match fit.squares {
         Some(_) => 0.0,
         None => thicker(fit, old.stroke),
     };
     let mut ends = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     for (line, (u, v)) in fit.lines.iter().zip(&fit.starts) {
         let fat = (line.fat * fit.scale).max(more) / 2.0;
-        let end = u + line.width * fit.scale + fit.pixel.unwrap_or(0) as f32;
+        let end = u + line.width * fit.scale + fit.thick as f32;
         let down = [
             v + line.top * fit.scale - fat,
             v + line.bottom * fit.scale + fat,
@@ -117,8 +145,8 @@ pub(crate) fn draw(
         return;
     }
     let middle = (x + right_by, y + down_by);
-    if let Some(thick) = fit.pixel {
-        return draw_pixels(out, fit, thick, look, middle, frame.height, part);
+    if fit.squares.is_some() {
+        return draw_squares(out, fit, look, middle, frame.height, part);
     }
     let area = (right - left) as f32 * (bottom - top) as f32;
     let finer = [8u32, 4, 2, 1]
@@ -157,7 +185,7 @@ pub(crate) fn draw(
     let flat = |[r, g, b]: [u8; 3]| {
         move |_: usize| Paint {
             shader: Shader::SolidColor(Color::from_rgba8(r, g, b, 255)),
-            anti_alias: true,
+            anti_alias: !whole,
             ..Paint::default()
         }
     };
@@ -173,25 +201,41 @@ pub(crate) fn draw(
     }
     pass((0.0, 0.0), 0.0, &|at| Paint {
         shader: shade(&look.fill, frame.height, fit.starts[at].1, fit.scale),
-        anti_alias: true,
+        anti_alias: !whole,
         ..Paint::default()
     });
 
-    let cells = (finer * finer) as f32 * 255.0;
-    for y in top..bottom {
-        for x in left..right {
-            let mut sum = [0.0f32; 4];
-            for sy in 0..finer {
-                for sx in 0..finer {
-                    let at = sheet
-                        .pixel((x - left) * finer + sx, (y - top) * finer + sy)
-                        .expect("in the sheet");
-                    let [r, g, b, a] = [at.red(), at.green(), at.blue(), at.alpha()].map(f32::from);
-                    sum = [sum[0] + r, sum[1] + g, sum[2] + b, sum[3] + a];
-                }
-            }
-            over(out.at_mut(x, y), sum.map(|c| c / cells), clear);
+    let mut cells = Vec::with_capacity((finer * finer) as usize);
+    for (x, y) in (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y))) {
+        cells.clear();
+        for row in 0..finer {
+            let start = ((y - top) * finer + row) * sheet.width() + (x - left) * finer;
+            let start = start as usize;
+            cells.extend_from_slice(&sheet.pixels()[start..start + finer as usize]);
         }
+        if whole {
+            cells
+                .sort_unstable_by_key(|cell| [cell.alpha(), cell.red(), cell.green(), cell.blue()]);
+            let same = cells.chunk_by(|a, b| a == b);
+            let empty = cells.partition_point(|cell| cell.alpha() == 0);
+            let most = same
+                .filter(|cells| cells[0].alpha() > 0)
+                .max_by_key(|cells| cells.len());
+            if let Some([cell, ..]) = most
+                && empty * 2 <= cells.len()
+            {
+                *out.at_mut(x, y) = [cell.red(), cell.green(), cell.blue(), 255];
+            }
+            continue;
+        }
+        let sum = cells.iter().fold([0.0f32; 4], |sum, cell| {
+            let cell = [cell.red(), cell.green(), cell.blue(), cell.alpha()];
+            std::array::from_fn(|at| sum[at] + f32::from(cell[at]))
+        });
+        over(
+            out.at_mut(x, y),
+            sum.map(|c| c / (cells.len() as f32 * 255.0)),
+        );
     }
 }
 
@@ -220,20 +264,13 @@ fn shade(fill: &[[u8; 3]], height: f32, start: f32, scale: f32) -> Shader<'stati
     .unwrap_or(plain)
 }
 
-/// A premultiplied colour over a pixel. Where a pixel is there or not, half
-/// of one is.
-fn over(pixel: &mut [u8; 4], [r, g, b, a]: [f32; 4], clear: bool) {
+/// A premultiplied colour over a pixel.
+fn over(pixel: &mut [u8; 4], [r, g, b, a]: [f32; 4]) {
     if a <= 0.002 {
         return;
     }
     let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
     let behind = f32::from(pixel[3]) / 255.0;
-    if clear && behind == 0.0 {
-        if a >= 0.5 {
-            *pixel = [byte(r / a), byte(g / a), byte(b / a), 255];
-        }
-        return;
-    }
     let all = a + behind * (1.0 - a);
     let old = pixel.map(|c| f32::from(c) / 255.0);
     let mix = |new: f32, old: f32| byte((new + old * behind * (1.0 - a)) / all);
@@ -242,10 +279,9 @@ fn over(pixel: &mut [u8; 4], [r, g, b, a]: [f32; 4], clear: bool) {
 
 /// Squares: every pixel is in a letter or not. `x` and `y` are the middle of
 /// the box, which is `height` pixels high.
-fn draw_pixels(
+fn draw_squares(
     out: &mut Image,
     fit: &Fit,
-    thick: usize,
     look: &Look,
     (x, y): (f32, f32),
     height: f32,
@@ -273,7 +309,7 @@ fn draw_pixels(
             .pixel(x - left, y - top)
             .is_some_and(|pixel| pixel.alpha() > 127)
     })
-    .swept((thick as f32, 0.0));
+    .swept((fit.thick as f32, 0.0));
     let outline = look.outline.map_or(0.0, |(_, width)| width);
     let outlined = letters.grown(outline.round() as usize, |_| true);
     let mut put = |x: i64, y: i64, [r, g, b]: [u8; 3]| {

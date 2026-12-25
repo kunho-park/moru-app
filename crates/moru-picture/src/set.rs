@@ -1,14 +1,25 @@
 //! New letters in the place and the look of the old ones.
 
-use crate::draw::{Fit, draw};
+use crate::draw::{Fit, bolder, draw};
 use crate::find::{Old, find, line_height};
 use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen};
 use crate::frame::Frame;
 use crate::near::Ground;
-use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Weight, fill};
+use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, fill};
 
 /// Below this many pixels a letter is hard to read where pixels show.
 const SMALL: f32 = 9.0;
+
+/// What pixels are to whoever sees the picture.
+#[derive(Clone, Copy, PartialEq)]
+enum Pixels {
+    /// Too small to be seen one by one.
+    Fine,
+    /// Each shows, as on a map in the game.
+    Coarse,
+    /// Each was put there by hand, those of the letters as well.
+    Art,
+}
 
 /// A piece that will be set.
 struct Ready {
@@ -27,6 +38,11 @@ pub(crate) fn redraw(
 ) -> (Image, Vec<Outcome>) {
     let image = canvas.image;
     let pieces = &reading.pieces;
+    let pixels = match (canvas.coarse, canvas.nearest) {
+        (false, _) => Pixels::Fine,
+        (true, Some(_)) => Pixels::Coarse,
+        (true, None) => Pixels::Art,
+    };
     let mut outcomes = vec![Outcome::Kept; pieces.len()];
     let mut boxes = Boxes::of(image, pieces);
     // What lies beside a piece goes with it or stays, so it has to be known
@@ -50,8 +66,7 @@ pub(crate) fn redraw(
     for (at, old) in olds(image, pieces, &boxes) {
         let space = Space::of(image, &boxes, at, &old, &pieces[at]);
         let mut words = std::mem::take(&mut words[at]);
-        let most = f32::MAX;
-        match fit(&mut words, &pieces[at], &space, canvas.coarse, fonts, most) {
+        match fit(&mut words, &pieces[at], &space, pixels, fonts, None) {
             Some(fit) => ready.push(Ready {
                 at,
                 words,
@@ -62,17 +77,17 @@ pub(crate) fn redraw(
             None => outcomes[at] = Outcome::NoFont,
         }
     }
-    for (most, one) in sizes(pieces, &ready).into_iter().zip(&mut ready) {
+    for (size, one) in sizes(pieces, &ready).into_iter().zip(&mut ready) {
         let Ready {
             words,
             space,
             fit: own,
             ..
         } = one;
-        if own.em > most * 1.01
-            && let Some(smaller) = fit(words, &pieces[one.at], space, canvas.coarse, fonts, most)
+        if (own.em > size.0 * 1.01 || own.squares != size.1)
+            && let Some(alike) = fit(words, &pieces[one.at], space, pixels, fonts, Some(size))
         {
-            *own = smaller;
+            *own = alike;
         }
     }
     level(pieces, &mut ready);
@@ -84,10 +99,10 @@ pub(crate) fn redraw(
     let (all, seen) = ([0, 0, image.width, image.height], image.seen());
     for Ready { at, old, fit, .. } in &ready {
         let open = matches!(old.ground, Ground::Clear(_));
-        let clear = open && canvas.nearest.is_some();
+        let whole = pixels == Pixels::Art || open && canvas.nearest.is_some();
         // What stands on a picture ends with it.
         let edge = if open { all } else { seen };
-        draw(&mut out, fit, old, &boxes.frames[*at], edge, clear);
+        draw(&mut out, fit, old, &boxes.frames[*at], edge, whole);
         outcomes[*at] = Outcome::Set {
             height: fit.em,
             tight: fit.em < if canvas.coarse { SMALL } else { 7.0 },
@@ -233,7 +248,7 @@ impl Space {
         let around = (outline + dx.abs(), outline + dy.abs());
         let frame = &boxes.frames[at];
         let others = boxes.beside(at, frame.width * 3.0, |_| true);
-        let free = |x: f32, y: f32| free(image, frame, old.ground, &others, (x, y));
+        let free = |x: f32, y: f32| free(image, frame, old, &others, (x, y));
         // No line anybody read is less than three pixels high.
         let most = (old.whole / 3.0).max(1.0) as usize;
         Space {
@@ -268,17 +283,20 @@ impl Space {
 }
 
 /// How far beyond the box to one side there is nothing but its ground.
-fn free(image: &Image, frame: &Frame, ground: Ground, others: &[Frame], way: (f32, f32)) -> f32 {
-    let same = |x: u32, y: u32| match ground {
+fn free(image: &Image, frame: &Frame, old: &Old, others: &[Frame], way: (f32, f32)) -> f32 {
+    let same = |x: u32, y: u32| match old.ground {
         Ground::Clear(_) => image.at(x, y)[3] < 128,
         Ground::Flat(colour) => {
             let here = image.at(x, y);
             here.iter().zip(colour).all(|(a, b)| a.abs_diff(b) < 12)
         }
-        Ground::Picture => false,
+        Ground::Picture => !old.drawing.has(i64::from(x), i64::from(y)),
     };
-    let (half, side, most) = match way.0 {
-        0.0 => (frame.height / 2.0, frame.width / 2.0, frame.height * 0.8),
+    let (half, side, most) = match (way.0, old.ground) {
+        // Nothing tells where a picture has room for letters.
+        (0.0, Ground::Picture) => (frame.height / 2.0, frame.width / 2.0, frame.height * 0.15),
+        (_, Ground::Picture) => return 0.0,
+        (0.0, _) => (frame.height / 2.0, frame.width / 2.0, frame.height * 0.8),
         _ => (frame.width / 2.0, frame.height / 2.0, frame.width * 2.5),
     };
     let mut far = 0.0;
@@ -292,13 +310,13 @@ fn free(image: &Image, frame: &Frame, ground: Ground, others: &[Frame], way: (f3
             };
             let inside =
                 (0.0..image.width as f32).contains(&x) && (0.0..image.height as f32).contains(&y);
-            if !inside
-                || !same(x as u32, y as u32)
-                || others
-                    .iter()
-                    .any(|other| other.holds(x as u32, y as u32, 1.0))
-            {
+            if !inside || !same(x as u32, y as u32) {
                 return far;
+            }
+            // What is beside it may need some of the room as well.
+            let (x, y) = (x as u32, y as u32);
+            if others.iter().any(|other| other.holds(x, y, 1.0)) {
+                return far / 2.0;
             }
             along += 1.0;
         }
@@ -307,34 +325,43 @@ fn free(image: &Image, frame: &Frame, ground: Ground, others: &[Frame], way: (f3
     most
 }
 
-/// The text at the best size its place allows, and no larger than `most`.
+/// The text at the best size its place allows, or else as those it looks like
+/// are: no larger, and in squares for the same size, if in any.
 fn fit(
     words: &mut [Words],
     piece: &Piece,
     space: &Space,
-    coarse: bool,
+    pixels: Pixels,
     fonts: &mut Fonts,
-    most: f32,
+    alike: Option<(f32, Option<f32>)>,
 ) -> Option<Fit> {
+    let most = alike.map_or(f32::MAX, |(em, _)| em);
+    let mut best = |words: &mut Words| best(words, piece, space, pixels, fonts, most);
+    if let Some((_, squares)) = alike
+        && let Some(same) = words.iter_mut().find(|words| words.style.pixel == squares)
+        && let Some(fit) = best(same)
+    {
+        return Some(fit);
+    }
     let smooth = words.partition_point(|words| words.style.pixel.is_none());
     let (smooth, squares) = words.split_at_mut(smooth);
-    let mut best = |words: &mut Words| best(words, piece, space, coarse, fonts, most);
     let smooth = smooth.first_mut().and_then(&mut best);
     // Squares stay sharp where a drawn letter blurs, and lettering made of
     // squares wants them at any size.
-    if piece.face != Face::Pixel && smooth.as_ref().is_some_and(|fit| fit.em >= 11.5) {
+    let made = piece.face == Face::Pixel || pixels == Pixels::Art;
+    if !made && smooth.as_ref().is_some_and(|fit| fit.em >= 11.5) {
         return smooth;
     }
-    squares
-        .iter_mut()
-        .filter_map(best)
-        // Of two sizes that are about the same, the one with more squares
-        // says more.
-        .max_by(|a, b| {
-            let worth = |fit: &Fit| fit.em * (1.0 + 0.012 * fit.em / fit.scale);
-            worth(a).total_cmp(&worth(b))
-        })
-        .or(smooth)
+    let squares = squares.iter_mut().filter_map(|words| {
+        // It takes some squares to tell letters apart, and more of them where
+        // a letter fills one. Those of a small font only get larger.
+        let need = if words.flat.wide { 12.0 } else { 8.0 };
+        let size = words.flat.size;
+        let clear = (size / need).min(1.0) * (1.0 + 0.012 * size);
+        best(words).map(|fit| (fit.em * clear, fit))
+    });
+    let clearest = squares.max_by(|a, b| a.0.total_cmp(&b.0));
+    clearest.map(|(_, fit)| fit).or(smooth)
 }
 
 /// The best of the ways to break a text into lines. Its own breaks count as
@@ -343,7 +370,7 @@ fn best(
     words: &mut Words,
     piece: &Piece,
     space: &Space,
-    coarse: bool,
+    pixels: Pixels,
     fonts: &mut Fonts,
     most: f32,
 ) -> Option<Fit> {
@@ -354,7 +381,7 @@ fn best(
         text,
     } = words;
     let own = broken.as_ref();
-    let own = own.and_then(|own| set(own, style, piece, space, coarse, most));
+    let own = own.and_then(|own| set(own, style, piece, space, pixels, most));
     if own.as_ref().is_some_and(|fit| fit.em >= SMALL) {
         return own;
     }
@@ -364,7 +391,7 @@ fn best(
         if flat.wrap(count) != count {
             continue;
         }
-        let Some(fit) = set(flat, style, piece, space, coarse, most) else {
+        let Some(fit) = set(flat, style, piece, space, pixels, most) else {
             continue;
         };
         let fit = match count == 1 && display(piece.face) && style.pixel.is_none() {
@@ -396,7 +423,7 @@ fn spread(
 ) -> Fit {
     let gaps = text.chars().count().saturating_sub(1).max(1) as f32;
     let slack = space.width * 0.9 - fit.lines[0].width * fit.scale;
-    let gap = (slack / gaps).min(fit.em * 0.14);
+    let gap = (slack / gaps).min(fit.em * 0.06);
     if gap < fit.em * 0.02 {
         return fit;
     }
@@ -419,7 +446,7 @@ fn set(
     style: &Style,
     piece: &Piece,
     space: &Space,
-    coarse: bool,
+    pixels: Pixels,
     most: f32,
 ) -> Option<Fit> {
     let lines = shaped.lines();
@@ -432,33 +459,44 @@ fn set(
     let tall = if shaped.wide { 1.2 } else { 1.0 };
     let fewer = (space.lines as f32 / lines.len() as f32).clamp(1.0, 1.4);
     let mut high = space.capital * tall * fewer / one;
-    if display(piece.face) && lines.len() == 1 {
+    let title = display(piece.face);
+    if title {
         let empty = 1.0 - wide * high / space.width;
         high *= 1.0 + 0.6 * (empty - 0.2).clamp(0.0, 0.5);
     }
-    let least = if coarse { 12.0 } else { 0.0 } / size;
-    // On a drawing, a little over the edge does no harm. What is free around
-    // the box is for letters that would be too small without it.
-    let over = space.height * if lines.len() == 1 { 0.3 } else { 0.04 };
-    let height = space.height + space.up.max(over) + space.down.max(over);
+    // A map in the game is seen from afar.
+    let least = if pixels == Pixels::Coarse { 12.0 } else { 0.0 } / size;
+    // Where there is room, a line may go a little over its box, and letters
+    // that would be too small without it as far as they need.
+    let share = if title || lines.len() == 1 { 0.3 } else { 0.04 };
+    let over = (space.up + space.down).min(space.height * share);
+    let height = space.height + space.up + space.down;
     let gaps = (lines.len() - 1) as f32;
     let all = pitch(style, piece) * size * gaps + one;
     // As large as they may be where the old lines stood.
     let there = match space.pitch(lines.len()) {
-        Some(pitch) => (pitch / CLOSE).min(space.height + over - pitch * gaps) / one,
+        Some(pitch) => {
+            let high = match style.pixel {
+                Some(_) => pitch - 1.0,
+                None => pitch / CLOSE,
+            };
+            high.min(space.height + over - pitch * gaps) / one
+        }
         None => 0.0,
     };
     let scale = high
         .min(((space.height + over) / all).max(there))
         .max(least)
-        .min(height / all)
-        .min(space.wide(piece.align) / wide)
         .min(most / size);
+    let room = space.wide(piece.align);
     let scale = match style.pixel {
         // Half a pixel more than there is room for can't be seen; a font a
         // size smaller can.
-        Some(_) => (scale + 0.12).floor(),
-        None => scale,
+        Some(_) => (scale + 0.12)
+            .min((height + 0.5) / all)
+            .min((room + 1.5) / wide)
+            .floor(),
+        None => scale.min(height / all).min(room / wide),
     };
     (scale > 0.0).then(|| place(lines, scale, size * scale, style, piece, space))
 }
@@ -487,16 +525,18 @@ fn place(
     let (top, foot) = band(&lines, em / scale);
     let (top, foot) = (top * scale, foot * scale);
     // As many lines as before stand where those stood, if they can.
-    let old = space
-        .pitch(count)
-        .filter(|old| *old >= (foot - top) * CLOSE * 0.99);
+    let least = match style.pixel {
+        Some(_) => foot - top + 1.0,
+        None => (foot - top) * CLOSE * 0.99,
+    };
+    let old = space.pitch(count).filter(|old| *old >= least);
     let pitch = old.unwrap_or(pitch(style, piece) * em);
     let all = pitch * (count - 1) as f32 + foot - top;
     // In the middle, unless the picture ends there or something else begins.
-    let over = ((all - space.height) / 2.0).max(0.0);
-    let shift =
-        (over - space.up.max(over * 0.5)).max(0.0) - (over - space.down.max(over * 0.5)).max(0.0);
-    let first = space.middle - all / 2.0 - top + shift;
+    let (above, below) = (space.middle - all / 2.0, space.middle + all / 2.0);
+    let shift = (-space.height / 2.0 - space.up - above).max(0.0)
+        - (below - space.height / 2.0 - space.down).max(0.0);
+    let first = above - top + shift;
     let starts = lines
         .iter()
         .enumerate()
@@ -510,18 +550,15 @@ fn place(
             (x, first + pitch * at as f32)
         })
         .collect();
-    // One pixel more would close the letters of a smaller font.
-    let thick = |size: f32| match piece.weight > Weight::Regular && size >= 14.0 {
-        true => scale as usize,
-        false => 0,
-    };
     Fit {
         lines,
         scale,
         starts,
         band: (top, foot),
+        shift,
         em,
-        pixel: style.pixel.map(thick),
+        squares: style.pixel,
+        thick: 0,
     }
 }
 
@@ -576,40 +613,64 @@ fn even(pieces: &[Piece], olds: &mut [(usize, Old)]) {
     }
 }
 
-/// Pieces of one look get one size: the smallest any of them needs, unless
-/// that one is far smaller than the rest.
-fn sizes(pieces: &[Piece], ready: &[Ready]) -> Vec<f32> {
+/// Pieces of one look get the size and the squares, if any, of the smallest of
+/// them, unless that one is far smaller than the rest.
+fn sizes(pieces: &[Piece], ready: &[Ready]) -> Vec<(f32, Option<f32>)> {
     ready
         .iter()
         .map(|this| {
-            let ems = ready
+            let alike = ready
                 .iter()
                 .filter(|other| is_alike(pieces, (this.at, &this.old), (other.at, &other.old)))
-                .map(|other| other.fit.em);
-            let largest = ems.clone().fold(0.0, f32::max);
-            ems.filter(|em| *em >= largest * 0.7)
-                .fold(f32::MAX, f32::min)
+                .map(|other| (other.fit.em, other.fit.squares));
+            let largest = alike.clone().map(|(em, _)| em).fold(0.0, f32::max);
+            let near = alike.filter(|(em, _)| *em >= largest * 0.7);
+            let smallest = near.min_by(|a, b| a.0.total_cmp(&b.0));
+            smallest.unwrap_or((this.fit.em, this.fit.squares))
         })
         .collect()
 }
 
 /// Lines of one look stay as far apart as they were, whatever letters each of
-/// them has: they stand by what the letters of all of them fill.
+/// them has: they stand by what the letters of all of them fill. Their strokes
+/// are as wide as those of all of them may be.
 fn level(pieces: &[Piece], ready: &mut [Ready]) {
-    let down: Vec<f32> = ready
+    let bolder = |one: &Ready| match one.fit.squares {
+        Some(_) => bolder(&one.fit, one.old.stroke),
+        None => 0,
+    };
+    let thick: Vec<usize> = ready.iter().map(bolder).collect();
+    let even: Vec<(f32, usize)> = ready
         .iter()
         .map(|this| {
-            let (top, foot) = this.fit.band;
-            let all = ready
+            let alike = |other: &Ready| {
+                is_alike(pieces, (this.at, &this.old), (other.at, &other.old))
+                    && (other.fit.em / this.fit.em - 1.0).abs() < 0.02
+            };
+            let alike: Vec<(&Fit, usize)> = ready
                 .iter()
-                .filter(|other| is_alike(pieces, (this.at, &this.old), (other.at, &other.old)))
-                .filter(|other| (other.fit.em / this.fit.em - 1.0).abs() < 0.02)
-                .map(|other| other.fit.band)
-                .fold((top, foot), |all, its| (all.0.min(its.0), all.1.max(its.1)));
-            (top + foot - all.0 - all.1) / 2.0
+                .zip(&thick)
+                .filter(|(other, _)| alike(other))
+                .map(|(other, thick)| (&other.fit, *thick))
+                .collect();
+            let band = alike.iter().fold(this.fit.band, |(top, foot), (its, _)| {
+                (top.min(its.band.0), foot.max(its.band.1))
+            });
+            let thick = alike.iter().map(|(_, thick)| *thick).min();
+            let mut shifts: Vec<f32> = alike.iter().map(|(its, _)| its.shift).collect();
+            shifts.sort_by(f32::total_cmp);
+            // One that has less room than the rest only stands closer to what
+            // is beside it.
+            let back = shifts.get(shifts.len() / 2).map_or(0.0, |usual| {
+                let back = usual - this.fit.shift;
+                if back.abs() <= 2.0 { back } else { 0.0 }
+            });
+            let own = this.fit.band.0 + this.fit.band.1;
+            ((own - band.0 - band.1) / 2.0 + back, thick.unwrap_or(0))
         })
         .collect();
-    for (one, down) in ready.iter_mut().zip(down) {
+    for (one, (down, thick)) in ready.iter_mut().zip(even) {
+        one.fit.thick = thick;
         one.fit.starts.iter_mut().for_each(|(_, y)| *y += down);
     }
 }

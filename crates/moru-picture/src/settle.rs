@@ -1,6 +1,7 @@
 //! Boxes put right. Who reads a picture well may still say a little wrongly
 //! where a piece is; its letters are where they are.
 
+use crate::art::{Colours, Drawn};
 use crate::colour::Lab;
 use crate::find::{find, line_height};
 use crate::frame::Frame;
@@ -8,24 +9,49 @@ use crate::near::{Ground, Near};
 use crate::{Image, Piece, Reading};
 
 /// Draw each box round the letters it means, and leave out the pieces whose
-/// letters are nowhere near: there is nothing of them to set anew.
-pub(crate) fn settle(image: &Image, reading: &mut Reading) {
-    let frame = |piece: &Piece| Frame::of(piece, image.width, image.height);
-    let mut pieces: Vec<(Frame, Piece)> = std::mem::take(&mut reading.pieces)
-        .into_iter()
-        .map(|piece| (frame(&piece), piece))
+/// letters are nowhere near: there is nothing of them to set anew. Tells how
+/// many were about right.
+pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
+    struct Told {
+        bounds: [f32; 4],
+        piece: Piece,
+        /// Whether there may be more of its letters further on.
+        grows: bool,
+    }
+    let told = std::mem::take(&mut reading.pieces).into_iter();
+    let mut told: Vec<Told> = told
+        .map(|piece| Told {
+            bounds: piece.bounds,
+            piece,
+            grows: true,
+        })
         .collect();
-    // Once more with the others where they belong.
-    for _ in 0..2 {
-        let frames: Vec<Frame> = pieces.iter().map(|(_, piece)| frame(piece)).collect();
+    let mut right = 0;
+    for round in 0..6 {
+        let frame = |told: &Told| Frame::of(&told.piece, image.width, image.height);
+        let frames: Vec<Frame> = told.iter().map(frame).collect();
         let mut at = 0;
-        pieces.retain_mut(|(read, piece)| {
+        told.retain_mut(|Told { piece, grows, .. }| {
             let own = at;
             at += 1;
-            let others = [&frames[..own], &frames[own + 1..]].concat();
-            match letters(image, piece, &frames[own], &others) {
-                Letters::Here(ends) if is_likely(ends, read) => {
-                    bound(piece, &frames[own], ends, image);
+            // Once more with the others where they belong.
+            if round > 1 && !*grows {
+                return true;
+            }
+            let frame = &frames[own];
+            let near = |(at, other): &(usize, &Frame)| {
+                *at != own && frame.is_near(other, frame.height * 3.0)
+            };
+            let others = frames.iter().enumerate().filter(near);
+            let others: Vec<Frame> = others.map(|(_, other)| *other).collect();
+            let found = letters(image, piece, frame, &others);
+            *grows = false;
+            match found {
+                Letters::Here(ends) if is_likely(ends, frame) => {
+                    right += usize::from(round == 0);
+                    let out = (ends[2] - frame.width / 2.0).max(-frame.width / 2.0 - ends[0]);
+                    *grows = out > line_height(piece, frame) * 0.3;
+                    bound(piece, frame, ends, image);
                     true
                 }
                 Letters::Here(_) | Letters::Unclear => true,
@@ -33,18 +59,28 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) {
             }
         });
     }
-    for (_, piece) in pieces {
+    for told in told {
+        // What goes on and on is no word, and half of one is worse than a box
+        // that is a little wrong.
+        let piece = match told.grows {
+            true => Piece {
+                bounds: told.bounds,
+                ..told.piece
+            },
+            false => told.piece,
+        };
         // Read twice, it still is there once.
         let twin = |other: &Piece| other.text == piece.text && over(other.bounds, piece.bounds);
         if !reading.pieces.iter().any(twin) {
             reading.pieces.push(piece);
         }
     }
+    right
 }
 
-/// Whether the letters are about as large as somebody saw them.
-fn is_likely([left, top, right, bottom]: Ends, read: &Frame) -> bool {
-    let sizes = [(right - left, read.width), (bottom - top, read.height)];
+/// Whether the letters are about as large as their box says.
+fn is_likely([left, top, right, bottom]: Ends, frame: &Frame) -> bool {
+    let sizes = [(right - left, frame.width), (bottom - top, frame.height)];
     let near = |(new, old): (f32, f32)| (0.45..1.75).contains(&(new / old));
     sizes.into_iter().all(near)
 }
@@ -67,7 +103,7 @@ fn over(a: [f32; 4], b: [f32; 4]) -> bool {
 /// Left, top, right and bottom, counted from the middle of the upright box.
 type Ends = [f32; 4];
 
-fn around(parts: impl Iterator<Item = Ends>) -> Ends {
+fn all(parts: impl Iterator<Item = Ends>) -> Ends {
     let none = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     parts.fold(none, |[l, t, r, b], [left, top, right, bottom]| {
         [l.min(left), t.min(top), r.max(right), b.max(bottom)]
@@ -99,13 +135,20 @@ struct Part {
 
 fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letters {
     let line = line_height(piece, frame);
-    let margin = (line * 0.9).max(3.0);
-    let near = Near::of(image, frame, margin);
+    // To the sides as far as the widest letter and the gap before it.
+    let (aside, above) = ((line * 1.3).max(3.0), (line * 0.9).max(3.0));
+    let near = Near::of(image, frame, aside);
+    let wide = frame.sized(frame.width + aside * 2.0, frame.height + above * 2.0);
+    let past = |at: usize| {
+        let (x, y) = near.place(at);
+        wide.beyond(x, y)
+    };
+    let seen = near.those(|at| past(at) <= 0.0);
     let taken = near.held_by(others);
-    let mine = |at: usize| near.beyond[at] <= margin && (near.beyond[at] <= 0.0 || !taken[at]);
+    let mine = |at: usize| seen.on[at] && (near.beyond[at] <= 0.0 || !taken[at]);
     let ground = near.ground(piece, frame, line, mine);
     let is_ground = near.is(ground);
-    let drawn = near.those(|at| near.beyond[at] <= margin && near.solid(at) && !is_ground(at));
+    let drawn = near.those(|at| seen.on[at] && near.solid(at) && !is_ground(at));
 
     let least = (frame.width * frame.height / 40.0).max(4.0) as usize;
     let some = drawn.indices().filter(|at| mine(*at));
@@ -119,19 +162,33 @@ fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Let
         None => 0.12,
     };
     let like = near.those(|at| drawn.on[at] && near.labs[at].distance(letter) < reach);
-    // On a picture only their colour tells letters from it, and what is like
-    // nothing around the box may be more of them.
-    let picture = near.shades(|at| drawn.on[at] && near.beyond[at] > line * 0.2 && !like.on[at]);
-    let (whole, strange) = match ground {
+    let none = near.those(|_| false);
+    let art = match ground {
         Ground::Picture => {
-            let strange = near.those(|at| drawn.on[at] && !picture.have(near.labs[at]));
-            (near.those(|_| false), strange)
+            let solid = drawn.indices().filter(|at| near.beyond[*at] <= 0.0);
+            let told = near.told([piece.outline, piece.depth].into_iter().flatten(), solid);
+            let most = (line * 0.15).max(1.0);
+            let inside = near.those(|at| near.beyond[at] <= most && mine(at));
+            let colours = Colours::of(&near, frame, letter, &told, mine);
+            colours.map(|colours| colours.drawn(&near, line, (letter, &told), &inside))
         }
-        _ => (drawn, near.those(|_| false)),
+        _ => None,
+    };
+    let (whole, like, strange) = match (ground, art) {
+        // On a picture only their colours tell letters from it, and what is
+        // like nothing around the box may be more of them.
+        (_, Some(Drawn { letters, .. })) => (none.clone(), letters, none),
+        (Ground::Picture, _) => {
+            let around = |at: usize| drawn.on[at] && near.beyond[at] > line * 0.2;
+            let around = near.shades(|at| around(at) && !like.on[at]);
+            let strange = near.those(|at| drawn.on[at] && !around.have(near.labs[at]));
+            (none, like, strange)
+        }
+        _ => (drawn, like, none),
     };
 
     let ends = |part: &[usize]| {
-        around(part.iter().map(|at| {
+        all(part.iter().map(|at| {
             let (x, y) = near.place(*at);
             let (u, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
             [u - 0.5, v - 0.5, u + 0.5, v + 0.5]
@@ -150,7 +207,7 @@ fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Let
             let [left, top, right, bottom] = ends(part);
             let (width, height) = (right - left, bottom - top);
             // It goes on where nobody looked.
-            let cut = part.iter().any(|at| near.beyond[*at] > margin - 1.5);
+            let cut = part.iter().any(|at| past(*at) > -1.5);
             // A line drawn under words is as wide as they are and no letter.
             let flat = width > line * 5.0 && height < line * 0.5;
             let high = height > (line * 1.7).max(frame.height * 1.3);
@@ -221,15 +278,15 @@ fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Let
         if kept.len() == count {
             break;
         }
-        ends = around(kept.iter().map(|part| part.ends));
+        ends = all(kept.iter().map(|part| part.ends));
     }
 
     let core = kept.iter().filter(|part| part.kind == Kind::Core);
     if core.clone().next().is_some() {
-        let core = around(core.map(|part| part.ends));
+        let core = all(core.map(|part| part.ends));
         let rest = kept.iter().filter(|part| part.kind != Kind::Core);
         let rest = rest.map(|part| part.ends);
-        ends = around(rest.chain([with_sides(image, piece, frame, core, others)]));
+        ends = all(rest.chain([with_sides(image, piece, frame, core, others)]));
     }
     let lost = rest.or(&strange);
     let out: Ends = std::array::from_fn(|side| match side < 2 {
@@ -302,7 +359,7 @@ fn rows(parts: &[Part], line: f32) -> Vec<Ends> {
             height * -0.25
         };
         match rows.last_mut() {
-            Some(row) if part[1] < row[3] + most => *row = around([*row, part].into_iter()),
+            Some(row) if part[1] < row[3] + most => *row = all([*row, part].into_iter()),
             _ => rows.push(part),
         }
     }
@@ -313,12 +370,12 @@ fn rows(parts: &[Part], line: f32) -> Vec<Ends> {
 /// the box.
 fn nearest(rows: Vec<Ends>, lines: usize, [_, top, _, bottom]: Ends) -> Ends {
     let off = |rows: &&[Ends]| {
-        let [_, t, _, b] = around(rows.iter().copied());
+        let [_, t, _, b] = all(rows.iter().copied());
         (t - top).abs() + (b - bottom).abs()
     };
     let some = rows.windows(lines.min(rows.len()));
     let best = some.min_by(|a, b| off(a).total_cmp(&off(b)));
-    around(best.unwrap_or_default().iter().copied())
+    all(best.unwrap_or_default().iter().copied())
 }
 
 /// Give `piece` the box between `ends`, counted from the middle of `frame`.

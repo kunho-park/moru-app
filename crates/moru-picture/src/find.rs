@@ -2,6 +2,7 @@
 //! the picture says about where and about which colours; the pixels say the
 //! rest.
 
+use crate::art::{Colours, own_letters};
 use crate::colour::{Lab, main_colour, median};
 use crate::frame::Frame;
 use crate::mask::Mask;
@@ -21,6 +22,8 @@ pub(crate) struct Look {
 pub(crate) struct Old {
     /// Every pixel that goes: the letters with all that is drawn on them.
     pub mask: Mask,
+    /// What is drawn beside them on a picture and has nothing to do with them.
+    pub drawing: Mask,
     pub ground: Ground,
     pub look: Look,
     /// How high its capitals are, without what hangs below a line.
@@ -70,18 +73,32 @@ pub(crate) fn find(
     let known = ground != Ground::Picture;
     let behind = ground.colour();
     let around = near.shades(|at| close.on[at] && !inside.on[at]);
-    // On a picture, what is like nothing around the box was drawn there.
     let is_ground = near.is(ground);
-    let drawn = near.those(|at| {
-        near.solid(at)
-            && match known {
-                true => !is_ground(at),
-                false => !around.have(near.labs[at]),
-            }
-    });
-    let may = |at: &usize| near.solid(*at) && (drawn.on[*at] || !known);
     let least = inside.count().div_ceil(25);
-    let letter = near.real(piece.color, least, inside.indices().filter(may))?;
+    let solid = inside.indices().filter(|at| near.solid(*at));
+    let read = [piece.outline, piece.depth].into_iter().flatten();
+    let art = match known {
+        true => None,
+        false => {
+            let letter = Lab::of(near.real(piece.color, least, solid.clone())?);
+            let told = near.told(read.clone(), solid.clone());
+            let colours = Colours::of(&near, frame, letter, &told, mine);
+            colours.map(|colours| colours.drawn(&near, line, (letter, &told), &inside))
+        }
+    };
+    let drawn = match &art {
+        Some(art) => art.letters.or(&art.other),
+        // On a picture, what is like nothing around the box was drawn there.
+        None => near.those(|at| {
+            near.solid(at)
+                && match known {
+                    true => !is_ground(at),
+                    false => !around.have(near.labs[at]),
+                }
+        }),
+    };
+    let solid = solid.filter(|at| drawn.on[*at] || !known);
+    let letter = near.real(piece.color, least, solid.clone())?;
     let main = Lab::of(letter);
     let reach = match behind {
         Some(colour) => (main.distance(colour) * 0.5).min(0.16),
@@ -90,24 +107,33 @@ pub(crate) fn find(
     };
     let like = near.those(|at| near.solid(at) && near.labs[at].distance(main) < reach);
 
-    let own = own_parts(&drawn, &inside, &goes, &stays);
-    let some = match known {
+    let own = match &art {
+        Some(art) => art.letters.clone(),
+        None => own_parts(&drawn, &inside, &goes, &stays),
+    };
+    let some = like.and(&own.on);
+    let some = match art {
+        Some(_) => some,
         // A letter that touches something else is not a part of its own.
-        true => like.and(&own.or(&inside).on),
-        false => own_letters(&like, &inside).and(&close.on),
+        None => {
+            let letters = own_letters(&near, &like, &inside, &near.those(|_| false));
+            match known {
+                true => some.or(&letters),
+                false => letters.and(&close.on),
+            }
+        }
     };
     if some.count() < 4 {
         return None;
     }
     // A picture may have more in the box that is like nothing around it.
-    let apart = match known {
-        true => own,
+    let apart = match known || art.is_some() {
+        true => own.clone(),
         false => own
             .or(&some)
             .parts(|part| part.iter().any(|at| some.on[*at])),
     };
-    let told = [piece.outline, piece.depth].into_iter().flatten();
-    let told = near.told(told, inside.indices().filter(may));
+    let told = near.told(read.clone(), solid);
     let ends: Vec<Lab> = told.iter().copied().chain(behind).collect();
     let side = |at: usize| {
         let colour = near.labs[at];
@@ -115,9 +141,12 @@ pub(crate) fn find(
         far.any(|far| far < 0.1 && far < colour.distance(main))
             || !told.is_empty() && colour.is_mixed(&ends)
     };
-    let core = whole(&near, frame, &some, main, reach, behind, |at| {
-        drawn.on[at] && !side(at) && (inside.on[at] || apart.on[at])
-    });
+    let core = match &art {
+        Some(art) => art.letters.clone(),
+        None => whole(&near, frame, [&some, &own], (main, reach), behind, |at| {
+            drawn.on[at] && !side(at) && (inside.on[at] || apart.on[at])
+        }),
+    };
 
     // Where a letter ends on its ground, a pixel is part one and part the
     // other, and not a line around it.
@@ -129,9 +158,17 @@ pub(crate) fn find(
             labs.iter().any(mixed)
         })
     };
+    // A shadow may be a darker shade of the letters, just what is between them
+    // and a dark ground.
+    let read: Vec<Lab> = read.map(|colour| Lab::of(colour.0)).collect();
+    let shadow = |at: usize| read.iter().any(|side| near.labs[at].distance(*side) < 0.08);
     let beside = near.those(|at| {
-        let drawn = drawn.on[at] && (apart.on[at] || inside.on[at]) && !edge(at);
-        close.on[at] && !core.on[at] && near.solid(at) && (drawn || !known)
+        let drawn = drawn.on[at] && (apart.on[at] || inside.on[at]) && (shadow(at) || !edge(at));
+        let may = match &art {
+            Some(art) => !art.other.on[at],
+            None => drawn || !known,
+        };
+        close.on[at] && !core.on[at] && near.solid(at) && may
     });
     // How much of a pixel is a side, and neither letter nor ground.
     let part = |at: usize, [one, other]: [Lab; 2]| {
@@ -150,20 +187,41 @@ pub(crate) fn find(
         part.fold(1.0, f32::min) * near.cover(at)
     };
     let sides = sides(&near, &core, &beside, piece, line, known, part);
-    let soft = (line / 24.0).round().max(1.0) as usize;
+    let soft = match art {
+        Some(_) => 0,
+        None => (line / 24.0).round().max(1.0) as usize,
+    };
     let outline = sides.outline.map_or(0.0, |(_, width)| width).ceil() as usize;
     let over = core
         .grown(outline + soft, |at| close.on[at])
         .swept(sides.depth.map_or((0.0, 0.0), |(_, by)| by))
         .and(&close.on);
-    let mask = if known {
+    let (mask, drawing) = if let Some(art) = art {
+        // A slanted side may reach a pixel further where a letter turns.
+        let slanted = sides
+            .depth
+            .is_some_and(|(_, (dx, dy))| dx != 0.0 && dy != 0.0);
+        let looks = [sides.outline.map(|(c, _)| c), sides.depth.map(|(c, _)| c)];
+        let looks: Vec<Lab> = looks.into_iter().flatten().map(Lab::of).collect();
+        let side = |at: usize| {
+            looks
+                .iter()
+                .any(|look| near.labs[at].distance(*look) < 0.03)
+        };
+        let more = |at: usize| close.on[at] && side(at) && !art.other.on[at];
+        // A letter goes whole, even when its box is far too small.
+        let mask = art.letters.or(&over).less(&art.other);
+        (mask.grown(slanted.into(), more), art.other)
+    } else if known {
         // What is left at the edge is nearly its ground, with a little of a
         // letter or its side in it.
         let looks = [sides.outline.map(|(c, _)| c), sides.depth.map(|(c, _)| c)];
         let looks = looks.into_iter().flatten().map(Lab::of);
         let looks: Vec<Lab> = labs.iter().copied().chain(looks).collect();
-        // Past the end of a label there is something else.
+        // Past the end of a label there is something else. Where a letter ends
+        // on a drawing, a little further on there still is a part of it.
         let joined = over.and(&drawn.on);
+        let joined = joined.grown(2, |at| drawn.on[at] && inside.on[at] && edge(at));
         let joined = joined.parts(|part| part.iter().any(|at| core.on[*at]));
         let faint = |at: usize| match behind {
             Some(colour) => {
@@ -173,9 +231,10 @@ pub(crate) fn find(
             }
             None => !near.solid(at),
         };
-        apart
+        let mask = apart
             .or(&joined)
-            .grown(soft + 1, |at| close.on[at] && faint(at))
+            .grown(soft + 1, |at| close.on[at] && faint(at));
+        (mask, near.those(|_| false))
     } else {
         // What is joined to the letters and like nothing around them was
         // drawn on them. More of a side's colour is more of the side, or as
@@ -184,21 +243,36 @@ pub(crate) fn find(
         let colour = colour.or(sides.outline.map(|(colour, _)| colour));
         let colour = colour.map(Lab::of);
         let more = |at: usize| {
-            drawn.on[at] || colour.is_some_and(|colour| near.labs[at].distance(colour) < 0.1)
+            own.on[at] || colour.is_some_and(|colour| near.labs[at].distance(colour) < 0.1)
         };
-        apart
-            .or(&over)
-            .grown((line * 0.3) as usize, |at| close.on[at] && more(at))
-            .grown(soft, |at| close.on[at])
-            .and(&near.those(|at| !near.is_open(at)).on)
+        // A drawing beside the letters is none of theirs, though it may have
+        // their colour. A crumb of theirs lies close to them.
+        let theirs = apart.or(&core);
+        let away = |part: &[usize]| {
+            let close = part.iter().filter(|at| over.on[**at]).count();
+            close * 2 < part.len() && !part.iter().any(|at| theirs.on[*at])
+        };
+        let drawing = drawn.parts(away);
+        let other = drawing.or(&like.less(&theirs).parts(away));
+        let may = |at: usize| close.on[at] && !other.on[at] && !near.is_open(at);
+        let mask = apart.or(&over).less(&other);
+        let mask = mask
+            .grown((line * 0.3) as usize, |at| may(at) && more(at))
+            .grown(soft, may)
+            .and(&near.those(|at| !near.is_open(at)).on);
+        // A pixel of an odd colour is no drawing.
+        let some = (line * 0.3).powi(2).max(4.0) as usize;
+        (mask, drawing.parts(|part| part.len() >= some))
     };
-    let [capital, whole, middle] = heights(&core, frame, line);
+    let letters = piece.text.chars().filter(|c| !c.is_whitespace()).count();
+    let [capital, whole, middle] = heights(&core, frame, line, letters);
     Some(Old {
         capital,
         whole,
         middle,
         stroke: core.stroke(),
         mask,
+        drawing,
         ground,
         look: Look {
             fill,
@@ -228,28 +302,13 @@ fn own_parts(drawn: &Mask, inside: &Mask, goes: &[bool], stays: &[bool]) -> Mask
     own
 }
 
-/// The letters among all that has their colour in a picture that may have it
-/// elsewhere too.
-fn own_letters(like: &Mask, inside: &Mask) -> Mask {
-    let own = like.parts(|part| {
-        let held = part.iter().filter(|at| inside.on[**at]).count();
-        held * 5 >= part.len() * 3
-    });
-    // Where a letter touches something of its colour, it still is as thin as
-    // the others.
-    let stroke = own.stroke();
-    let rest = like.and(&inside.on).less(&own);
-    own.or(&rest.parts(|part| rest.stroke_of(part.iter().copied()) < stroke * 1.4))
-}
-
 /// All of the letters `some` is most of. Their colour may change from the top
 /// of the box to its bottom, by and by or at once, as far as `may` lets it.
 fn whole(
     near: &Near,
     frame: &Frame,
-    some: &Mask,
-    main: Lab,
-    reach: f32,
+    [some, own]: [&Mask; 2],
+    (main, reach): (Lab, f32),
     behind: Option<Lab>,
     may: impl Fn(usize) -> bool,
 ) -> Mask {
@@ -293,10 +352,13 @@ fn whole(
             colours[band] = last;
         }
     }
+    // A dot is not joined to its letter, and there is nothing else to it.
+    let dots = own.parts(|part| part.iter().all(|at| may(*at)));
     near.those(|at| {
         let band = band(frame, near.place(at));
         let mut colours = colours[band.saturating_sub(1)..(band + 2).min(BANDS)].iter();
-        joined.on[at] && colours.any(|colour| near.labs[at].distance(*colour) < reach)
+        (joined.on[at] || dots.on[at])
+            && colours.any(|colour| near.labs[at].distance(*colour) < reach)
     })
     .or(some)
 }
@@ -315,7 +377,7 @@ fn purest(near: &Near, mut some: Vec<usize>, behind: Option<Lab>) -> Vec<usize> 
 /// How high the capitals of the first line are, how high all lines together,
 /// and how far the middle of those is below that of the box. A line reaches
 /// down to where most letters end and only the tails of a few go on.
-fn heights(core: &Mask, frame: &Frame, line: f32) -> [f32; 3] {
+fn heights(core: &Mask, frame: &Frame, line: f32, letters: usize) -> [f32; 3] {
     let mut rows = vec![0usize; frame.height.ceil() as usize];
     for (x, y) in core.pixels() {
         let (_, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
@@ -326,12 +388,27 @@ fn heights(core: &Mask, frame: &Frame, line: f32) -> [f32; 3] {
             *row += 1;
         }
     }
+    // A line under the letters is as wide as all of them, and so is the foot
+    // of one alone.
+    let us = core
+        .pixels()
+        .map(|(x, y)| frame.upright(x as f32, y as f32).0);
+    let (left, right) = us.fold((f32::MAX, f32::MIN), |(l, r), u| (l.min(u), r.max(u)));
     let some = |count: &usize| *count > 0;
+    let full = |count: &usize| *count as f32 > (right - left) * 0.95;
+    let high = line.ceil() as usize;
+    if letters > 2
+        && let Some(last) = rows.iter().rposition(some)
+        && let Some(under) = rows[..=last].iter().rposition(full)
+        && let Some(end) = rows[..under].iter().rposition(|count| !full(count))
+        && last - end < high / 3
+    {
+        rows.truncate(end + 1);
+    }
     let (Some(first), Some(last)) = (rows.iter().position(some), rows.iter().rposition(some))
     else {
         return [line, frame.height, 0.0];
     };
-    let high = line.ceil() as usize;
     let foot = |from: usize, to: usize| {
         let mut usual: Vec<usize> = rows[from..to].iter().copied().filter(some).collect();
         usual.sort_unstable();
@@ -343,7 +420,12 @@ fn heights(core: &Mask, frame: &Frame, line: f32) -> [f32; 3] {
     };
     let capital = foot(first, (first + high).min(rows.len())) - first;
     let bottom = foot((last + 1).saturating_sub(high), last + 1);
-    let middle = (first + bottom) as f32 / 2.0 - frame.height / 2.0;
+    // The box may begin within a pixel, and letters do not.
+    let within = match frame.is_level() {
+        true => (0.5 - frame.y + frame.height / 2.0).rem_euclid(1.0) - 0.5,
+        false => 0.0,
+    };
+    let middle = (first + bottom) as f32 / 2.0 - frame.height / 2.0 + within;
     [capital as f32, (bottom - first) as f32, middle]
 }
 

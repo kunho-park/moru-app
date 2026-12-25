@@ -458,3 +458,86 @@ fn who_is_sent_away_is_told_why() {
     assert_eq!(listed(&rows), [row]);
     assert_eq!(written, "kick @s COME BACK TOMORROW\nkick @s\n");
 }
+
+#[test]
+fn a_1_12_item_can_have_its_name_where_a_key_goes() {
+    let chest = r#"{id:"minecraft:chest",x:1,y:1,z:1,Items:[
+        {Slot:0b,id:"minecraft:paper",Count:1b,tag:{display:{LocName:"Dark Vial"}}},
+        {Slot:1b,id:"minecraft:paper",Count:1b,tag:{display:{LocName:"Token"}}},
+        {Slot:2b,id:"minecraft:paper",Count:1b,tag:{display:{LocName:"item.paper.name"}}},
+        {Slot:3b,id:"minecraft:paper",Count:1b,tag:{display:{Name:"Map",LocName:"Never seen"}}}]}"#;
+    let world = World::new(1343, "1.12.2", "");
+    let chunk = format!("{{DataVersion:1343,Level:{{TileEntities:[{chest}]}}}}");
+    world.region(TERRAIN, &[(0, 2, &chunk)]);
+    let function = "give @p paper 1 0 {display:{LocName:\"Token\"}}\n";
+    world.file("data/functions/p/f.mcfunction", function);
+    world.data(
+        "structures/town/inn.nbt",
+        r#"{DataVersion:1343,blocks:[],entities:[{nbt:{id:"minecraft:villager",CustomName:"Innkeeper"}}]}"#,
+    );
+    let found = scan(&world.root);
+    assert_eq!(
+        listed(&rows(&found)),
+        [
+            ("names#item.dark_vial", "Dark Vial"),
+            ("names#entity.innkeeper", "Innkeeper"),
+            ("names#item.map", "Map"),
+            ("names#item.token", "Token"),
+        ]
+    );
+    let copy = copy_to(&world.root, &world.out, "copy", |_, text| Some(loud(text)));
+    let read = |path: &str| std::fs::read(copy.path.join(path)).unwrap();
+    let chunk = chunk_text(&read(TERRAIN), 0);
+    for name in ["DARK VIAL", "TOKEN", "item.paper.name", "MAP", "Never seen"] {
+        assert!(chunk.contains(&format!("\"{name}\"")), "{name} in {chunk}");
+    }
+    assert_eq!(
+        String::from_utf8(read("data/functions/p/f.mcfunction")).unwrap(),
+        function.replace("Token", "TOKEN")
+    );
+    assert!(gzipped_text(&read("structures/town/inn.nbt")).contains("INNKEEPER"));
+}
+
+#[test]
+fn a_vault_opens_for_a_key_with_its_new_name() {
+    let vault = r#"{id:"minecraft:vault",x:1,y:1,z:1,config:{key_item:{id:"minecraft:trial_key",count:1,components:{"minecraft:custom_name":"Rusty Key"}}}}"#;
+    let function = "give @p trial_key[custom_name='Rusty Key']\n";
+    let world = small(4325, "1.21.5", vault, function);
+    let (rows, chunk, written) = spoken(&world, 4325);
+    let name = ("names#item.rusty_key.compared", "Rusty Key");
+    assert_eq!(listed(&rows), [name]);
+    assert!(chunk.contains("\"RUSTY KEY\""), "{chunk}");
+    assert_eq!(written, function.replace("Rusty Key", "RUSTY KEY"));
+    // Nobody sees what a vault takes.
+    assert!(self::rows(&scan(&small(4325, "1.21.5", vault, "").root)).is_empty());
+}
+
+#[test]
+fn someone_in_a_chunk_that_isnt_finished_has_a_name() {
+    let world = small(3465, "1.20.1", "", "");
+    let chunk = r#"{DataVersion:3465,Status:"minecraft:features",block_entities:[],entities:[{id:"minecraft:villager",Pos:[1.5d,64.0d,2.5d],CustomName:'{"text":"Old Guide"}'}]}"#;
+    world.region(TERRAIN, &[(0, 2, chunk)]);
+    let (rows, chunk, _) = spoken(&world, 3465);
+    assert_eq!(listed(&rows), [("names#entity.old_guide", "Old Guide")]);
+    assert!(chunk.contains("OLD GUIDE"));
+}
+
+#[test]
+fn an_item_whose_model_goes_by_its_name_keeps_that() {
+    let function = "give @p stick[custom_name='Fire Wand']\ngive @p stick[custom_name={text:'Ice Wand'}]\n\
+        give @p stick[custom_name='Storm Wand']\n";
+    let world = small(4325, "1.21.5", "", function);
+    let model = r#"{"model":{"type":"range_dispatch","entries":[{"model":{"type":"select","property":"component","component":"minecraft:custom_name",
+        "cases":[{"when":"Fire Wand","model":{"type":"model","model":"p:fire"}},{"when":["Snow Wand",{"text":"Ice Wand"}],"model":{"type":"model","model":"p:ice"}}]}}]}}"#;
+    world.file(
+        "resources.zip",
+        zipped(&[
+            ("pack.mcmeta", br#"{"pack":{"pack_format":55}}"#),
+            ("assets/minecraft/items/stick.json", model.as_bytes()),
+        ]),
+    );
+    let found = rows(&scan(&world.root));
+    assert_eq!(listed(&found), [("names#item.storm_wand", "Storm Wand")]);
+    let stays = ["Fire Wand", "Ice Wand"].map(|name| (name.to_owned(), Reason::Texture));
+    assert_eq!(left(&world), stays);
+}

@@ -1044,6 +1044,8 @@ impl<'a> Visitor<'a> {
                 Around::Block,
             ),
             (root.get(b"Entities"), Around::Entity),
+            // Since Java 1.18 those of a chunk that isn't finished.
+            (root.get(b"entities"), Around::Entity),
             (
                 level.and_then(|level| level.get(b"Entities")),
                 Around::Entity,
@@ -1614,11 +1616,11 @@ impl<'a> Visitor<'a> {
             "components" if value.kind() == Kind::Object => self.item_components(value, id),
             // A container opens for the item with this name.
             "Lock" if value.kind() == Kind::String => self.opens_for(value),
-            "lock" | "buy" | "buyB" | "wants" | "additional_wants" => {
+            "lock" | "key_item" | "buy" | "buyB" | "wants" | "additional_wants" => {
                 // A trade shows what it asks for, and compares it too.
                 let before = (self.role, self.compared);
                 self.compared = true;
-                if key == "lock" {
+                if matches!(key, "lock" | "key_item") {
                     self.role = Role::Follows;
                 }
                 let result = self.tree(value, Around::Other, None);
@@ -1759,8 +1761,11 @@ impl<'a> Visitor<'a> {
         let [display, title] = tag.fields(["display", "title"])?;
         let mut label = None;
         if let Some(display) = display {
-            let [name, lore] = display.fields(["Name", "Lore"])?;
-            if let Some(name) = name {
+            let [name, key, lore] = display.fields(["Name", "LocName", "Lore"])?;
+            // In Java 1.11 and 1.12 an item could have the key of its name.
+            let key = key.filter(|_| self.version < NEW_COMMANDS);
+            let says = id_of(&key)?.is_some_and(|key| self.resources.says(&key));
+            if let Some(name) = name.or(key.filter(|_| says)) {
                 label = Some(self.plain_text(name, true)?);
                 self.name(name, "item", false)?;
             }

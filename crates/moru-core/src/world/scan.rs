@@ -32,6 +32,7 @@ use crate::parsers::Entries;
 use crate::progress::{ControlledScanError, CopyStep, Observer, ScanError, ScanPhase, Tally};
 use crate::scene::Scene;
 use crate::structured::datapack::command::{self, SourceMap};
+use crate::structured::datapack::component;
 use crate::structured::datapack::node::Node;
 use crate::structured::datapack::structure;
 use crate::structured::datapack::value;
@@ -276,7 +277,7 @@ fn kind_of(path: &str, version: i32) -> Option<(Kind, String)> {
         ("data", "dat") if stem.starts_with("map_") => return plain(Kind::Map),
         ("data/minecraft/maps", "dat") if stem != "last_id" => return plain(Kind::Map),
         ("playerdata" | "players/data" | "players", "dat") => return plain(Kind::Player),
-        ("structures", "nbt") => return plain(Kind::Structure),
+        (_, "nbt") if path.starts_with("structures/") => return plain(Kind::Structure),
         _ => {}
     }
     if name == "command_storage.dat" && folder.starts_with("data/") {
@@ -1094,26 +1095,81 @@ pub(super) fn resources(save: &Save) -> Option<usize> {
 }
 
 /// Names the pack gives a look of their own, with OptiFine's or CIT
-/// Resewn's rules: a translated item would lose its texture.
+/// Resewn's rules or since Java 1.21.5 with the game's: a translated item
+/// would lose its texture.
 pub(super) fn textured_names(archive: &mut Packed) -> Vec<Regex> {
+    let rules = |name: &str| {
+        (name.ends_with(".properties") && name.contains("/cit/"))
+            || (name.ends_with(".json") && name.contains("/items/"))
+    };
     let members: Vec<usize> = (0..archive.len())
         .filter(|&index| {
-            archive
-                .name_for_index(index)
-                .and_then(Result::ok)
-                .is_some_and(|name| name.ends_with(".properties") && name.contains("/cit/"))
+            let name = archive.name_for_index(index).and_then(Result::ok);
+            name.is_some_and(|name| rules(&name))
         })
         .collect();
-    members
+    let mut names = Vec::new();
+    for bytes in members
         .into_iter()
         .filter_map(|index| read_member(archive, index).ok())
-        .flat_map(|bytes| {
-            String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter_map(name_rule)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    {
+        let source = String::from_utf8_lossy(&bytes);
+        if !source.trim_start().starts_with('{') {
+            names.extend(source.lines().filter_map(name_rule));
+        } else if NAMES.iter().any(|name| source.contains(name))
+            && let Ok(model) = value::parse_json(&source, 0)
+        {
+            let mut models = Vec::new();
+            // What a broken one says before its end still holds.
+            let _ = named_models(model, &mut models);
+            let exact = models.iter().map(|name| regex::escape(name));
+            names.extend(exact.filter_map(|name| Regex::new(&format!(r"\A{name}\z")).ok()));
+        }
+    }
+    names
+}
+
+/// The components an item is called by.
+const NAMES: [&str; 2] = ["custom_name", "item_name"];
+
+/// The names an item's model goes by: `{"property": "component", "component":
+/// "custom_name", "cases": [{"when": "Golden Key", "model": …}]}`, which may
+/// be inside another choice.
+fn named_models(node: value::Value<'_>, names: &mut Vec<String>) -> value::Parse<()> {
+    node.items(|item| named_models(item, names))?;
+    let [component, cases] = node.fields(["component", "cases"])?;
+    let component = component.map(value::Value::text).transpose()?.flatten();
+    let by_name = component.is_some_and(|id| NAMES.iter().any(|name| id.ends_with(name)));
+    node.members(|key, value| match key.as_ref() {
+        "cases" if by_name => Ok(()),
+        _ => named_models(value, names),
+    })?;
+    let Some(cases) = cases.filter(|_| by_name) else {
+        return Ok(());
+    };
+    cases.items(|case| {
+        let [when, model] = case.fields(["when", "model"])?;
+        if let Some(when) = when {
+            // A list is any of them, or one name in pieces.
+            let mut whole = String::new();
+            let mut add = |text: value::Value<'_>| {
+                let mut name = String::new();
+                component::visit(text, &mut |part| {
+                    name.push_str(&part.text()?.unwrap_or_default());
+                    Ok(())
+                })?;
+                whole.push_str(&name);
+                names.push(name);
+                Ok(())
+            };
+            match when.kind {
+                value::Kind::List => when.items(add)?,
+                _ => add(when)?,
+            }
+            names.push(whole);
+        }
+        model.map_or(Ok(()), |model| named_models(model, names))
+    })
 }
 
 /// `nbt.display.Name=ipattern:*Golden Key*`.

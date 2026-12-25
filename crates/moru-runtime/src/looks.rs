@@ -2,7 +2,6 @@
 //! and what a person is typing.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use moru_core::world::look::{Looks, RowLook};
 use moru_translate::JobDir;
@@ -30,7 +29,7 @@ impl MapLooks {
     pub fn open(job: &JobDir) -> Result<Self, String> {
         let record = &job.record;
         Ok(MapLooks {
-            looks: Looks::open(Path::new(&record.modpack), &record.source, &record.target)?,
+            looks: Looks::open(record.map_source(), &record.source, &record.target)?,
             texts: HashMap::new(),
             stamp: None,
         })

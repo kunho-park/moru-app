@@ -19,8 +19,6 @@ mod said;
 pub(super) mod sketch;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(feature = "native")]
-use std::path::Path;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -36,6 +34,8 @@ use sketch::{Asked, Sketches};
 use super::copy;
 use super::region::{self, Unread};
 use super::resources::Resources;
+#[cfg(feature = "native")]
+use super::save::disk::MapSource;
 use super::save::{Resting, Save, Storage};
 use super::scan::{self, FIRST, Keeps, Kind, Piece, Scanned, is_nbt};
 use super::text::Answers;
@@ -401,8 +401,12 @@ impl Looks {
     /// language and `target` the one it is translated into: the game has
     /// words of its own in both.
     #[cfg(feature = "native")]
-    pub fn open(path: &Path, source: &str, target: &str) -> Result<Self, String> {
-        Self::of_save(Save::open(path)?, source, target)
+    pub fn open<'m>(
+        map: impl Into<MapSource<'m>>,
+        source: &str,
+        target: &str,
+    ) -> Result<Self, String> {
+        Self::of_save(Save::of(map.into())?, source, target)
     }
 
     /// [`Self::open`] for a zip, wherever that is.

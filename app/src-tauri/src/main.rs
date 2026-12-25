@@ -188,6 +188,9 @@ commands! {
     choose_launcher_root(launcher: LauncherId, reset: bool) -> LauncherList;
     select_launcher_instance(id: String) -> String;
     choose_map(zip:bool) -> Option<String>;
+    choose_map_pack(zip:bool) -> Option<moru_core::world::MapPack>;
+    choose_dropped_map_pack(token: Uuid) -> Option<moru_core::world::MapPack>;
+    clear_map_pack() -> ();
     open_dropped(token: Uuid) -> String;
     export_map(id:String,zip:bool) -> Option<MapCopy>;
     export_map_pack(id:String) -> Option<MapPack>;
@@ -634,6 +637,9 @@ fn main() -> std::process::ExitCode {
             toolbox_save,
             open_tool_report_folder,
             choose_map,
+            choose_map_pack,
+            choose_dropped_map_pack,
+            clear_map_pack,
             open_dropped,
             export_map,
             export_map_pack,

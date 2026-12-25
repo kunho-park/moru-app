@@ -11,11 +11,13 @@ use base64::{
 };
 use moru_cli::desktop_inputs::{self, directory, regular_file, save_path};
 use moru_core::text::{one_line, prefix};
+use moru_core::world;
 use moru_runtime::{ExportKind, PackName};
 use moru_translate::review::Review;
 use moru_translate::{JobDir, job::CHECKPOINT_FILE};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::Lease;
 use crate::jobs::{moved_on, stamp};
 use crate::{
     ExportResult, FolderPurpose, FromZip, Job, Selection, ToolPickKind, Workbench, blocking,
@@ -740,12 +742,41 @@ impl Workbench {
         receipt.grant.checked().ok().map(Path::to_owned)
     }
 
+    /// Ask for the resource pack that was chosen for the job's map and is not
+    /// there any more.
+    async fn relocate_map_pack(
+        &self,
+        mut job: JobDir,
+        lease: Lease,
+    ) -> Result<Option<Job>, String> {
+        let was = job.record.options.map_pack.as_deref().unwrap_or_default();
+        let zipped = Path::new(was).extension();
+        let zipped = zipped.is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        let Some(path) = self.pick_map_pack(zipped).await? else {
+            return Ok(None);
+        };
+        let this = self.clone();
+        blocking(move || {
+            job.record.options.map_pack = Some(path_text(&this.map_pack_at(&path)?));
+            job.save().map_err(detail)?;
+            drop(lease);
+            this.job_found(&job)?;
+            this.view(&job, true).map(Some)
+        })
+        .await
+    }
+
     /// The job's pack is somewhere else now: the person picks its folder, and
     /// the job goes on there. `None` when they pick none.
     pub async fn relocate_job(&self, id: String) -> Result<Option<Job>, String> {
         const OTHER: &str = "other-pack: This is another pack than the job's.";
         let lease = self.lease_for_change(&id, None).await?;
         let job = self.fetch_job(id.clone()).await?;
+        if let Some(pack) = &job.record.options.map_pack
+            && world::check_pack(Path::new(pack)).is_err()
+        {
+            return self.relocate_map_pack(job, lease).await;
+        }
         // A map can be one file.
         let was = Path::new(&job.record.modpack).extension();
         let zipped = was.is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));

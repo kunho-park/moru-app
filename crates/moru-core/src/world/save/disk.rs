@@ -12,12 +12,13 @@ use std::{
 use flate2::read::MultiGzDecoder;
 
 use super::{
-    LEVEL, MAX_BYTES, MAX_ENTRIES, NOT_A_SAVE, Origin, Result, Save, SaveFile, Storage, Stream,
-    TOO_LARGE, Zipped, is_zip, locate_zipped, saved_by, several, titled,
+    Archive, Held, LEVEL, MAX_BYTES, MAX_ENTRIES, MAX_FILE, NOT_A_SAVE, Origin, Result, Save,
+    SaveFile, Storage, Stream, TOO_LARGE, Zipped, is_zip, locate_zipped, saved_by, several, titled,
 };
+use crate::archive::{NewMember, write_zip};
 use crate::cause::at;
 use crate::golden::is_link;
-use crate::world::{nbt::Tag, region};
+use crate::world::{nbt::Tag, region, resources::is_resource_pack};
 
 pub(in crate::world) const LOCK: &str = "session.lock";
 /// What Minecraft has written into the lock since 1.16.
@@ -250,7 +251,121 @@ fn locate(path: &Path) -> Result<Option<Place>> {
     Ok(locate_zipped(ZipFile::at(path.to_owned(), None))?.map(Place::Zip))
 }
 
+/// A map on the disk.
+#[derive(Clone, Copy, Debug)]
+pub struct MapSource<'a> {
+    /// A world folder, or the zip a map is shared as.
+    pub save: &'a Path,
+    /// The resource pack a person chose for it, a zip or a folder, instead of
+    /// what it has itself.
+    pub pack: Option<&'a Path>,
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for MapSource<'a> {
+    fn from(save: &'a P) -> Self {
+        MapSource {
+            save: save.as_ref(),
+            pack: None,
+        }
+    }
+}
+
+/// Whether `path` is a resource pack a map can have, itself or in the one
+/// folder of it that is a pack; an error says why it is none.
+pub fn check_pack(path: &Path) -> Result<()> {
+    read_pack(path).map(drop)
+}
+
+const ABOUT: &str = "pack.mcmeta";
+
+/// The resource pack at `path`, as a zip.
+fn read_pack(path: &Path) -> Result<Held> {
+    const NONE: &str =
+        "map-pack-invalid: This is no resource pack: it has no pack.mcmeta with its assets.";
+    const LARGE: &str = "map-pack-large: A resource pack for a map can have at most 2 GiB.";
+    let gone = |error: io::Error| format!("map-pack-gone: {}", at(path.display(), error));
+    let meta = fs::metadata(path).map_err(gone)?;
+    let zip = if meta.is_dir() {
+        let below = fs::read_dir(path).map_err(gone)?.flatten();
+        let below: Vec<PathBuf> = below
+            .map(|entry| entry.path())
+            .filter(|path| path.join(ABOUT).is_file())
+            .collect();
+        let path = match below.as_slice() {
+            [one] if !path.join(ABOUT).is_file() => one,
+            _ => path,
+        };
+        let files = inventory(path).map_err(|_| NONE)?;
+        let hidden = |entry: &Entry| {
+            let mut parts = entry.path.iter();
+            parts.any(|part| part.as_encoded_bytes().starts_with(b"."))
+        };
+        let files = files
+            .into_iter()
+            .filter(|entry| !entry.stamp.directory && !hidden(entry));
+        let files: Vec<Entry> = files.collect();
+        if files.iter().map(|entry| entry.stamp.len).sum::<u64>() > MAX_FILE {
+            return Err(LARGE.into());
+        }
+        let read = files.iter().map(|entry| {
+            let bytes = fs::read(path.join(&entry.path))?;
+            Ok((slashed(&entry.path), bytes))
+        });
+        let read: Vec<(String, Vec<u8>)> = read.collect::<io::Result<_>>().map_err(gone)?;
+        let packed = |name: &str| name.ends_with(".png") || name.ends_with(".ogg");
+        let members = read.iter().map(|(name, data)| NewMember {
+            name,
+            data,
+            deflate: !packed(name),
+        });
+        write_zip(&members.collect::<Vec<_>>()).map_err(gone)?
+    } else if meta.len() > MAX_FILE {
+        return Err(LARGE.into());
+    } else {
+        fs::read(path).map_err(gone)?
+    };
+    let zip = Held::from(zip);
+    let pack = (&zip as &dyn Storage).archive().map_err(|_| NONE)?;
+    if is_resource_pack(&pack) {
+        return Ok(zip);
+    }
+    let names = pack.file_names().filter_map(std::result::Result::ok);
+    let below = names.filter_map(|name| Some(name.strip_suffix(ABOUT)?.to_owned()));
+    let below: Vec<String> = below
+        .filter(|folder| folder.ends_with('/') && folder.matches('/').count() == 1)
+        .collect();
+    let [folder] = below.as_slice() else {
+        return Err(NONE.into());
+    };
+    let zip = below_folder(pack, folder).map_err(gone)?;
+    let whole = (&zip as &dyn Storage).archive();
+    let whole = whole.is_ok_and(|pack| is_resource_pack(&pack));
+    whole.then_some(zip).ok_or_else(|| NONE.into())
+}
+
+/// What `folder` in `pack` holds, as a zip of its own.
+fn below_folder(mut pack: Archive, folder: &str) -> io::Result<Held> {
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for index in 0..pack.len() {
+        let name = pack.name_for_index(index).and_then(std::result::Result::ok);
+        let name = name.and_then(|name| Some(name.strip_prefix(folder)?.to_owned()));
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            writer.raw_copy_file_rename(pack.by_index_raw(index)?, name)?;
+        }
+    }
+    Ok(Held::from(writer.finish()?.into_inner()))
+}
+
 impl Save {
+    /// The map at `source`, with the pack that was chosen for it.
+    pub fn of(source: MapSource<'_>) -> Result<Self> {
+        let mut save = Self::open(source.save)?;
+        if let Some(pack) = source.pack {
+            save.choose(folder_name(pack), read_pack(pack)?);
+        }
+        Ok(save)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         match locate(path)? {
             Some(Place::Folder(root)) => Self::open_folder(&root),

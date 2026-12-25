@@ -69,6 +69,10 @@ enum Command {
         /// Target locale (xx_yy).
         #[arg(long, default_value = "ko_kr")]
         target: String,
+        /// The resource pack a map is played with, a zip or a folder, instead
+        /// of the one it has itself.
+        #[arg(long)]
+        resource_pack: Option<PathBuf>,
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
@@ -156,7 +160,7 @@ enum Command {
     /// translate it, read it over and correct it. Then export the resource
     /// pack and overrides with moru.lock beside them, or the map's translated
     /// copy.
-    Translate(translate::TranslateArgs),
+    Translate(Box<translate::TranslateArgs>),
     /// Have a saved translation read over by a model (`--all`), or preview,
     /// validate, apply and undo edits to it.
     Review(review::ReviewArgs),
@@ -215,6 +219,7 @@ fn dispatch(
             modpack_path,
             source,
             target,
+            resource_pack,
             json,
             cache_dir,
             timings,
@@ -224,6 +229,7 @@ fn dispatch(
             modpack: modpack_path,
             source,
             target,
+            resource_pack,
             json,
             cache_dir,
             timings,
@@ -239,7 +245,7 @@ fn dispatch(
         Command::Auth { command } => auth::run(command),
         Command::Glossary { command } => glossary::run(command),
         Command::Tm { command } => tm::run(command),
-        Command::Translate(args) => translate::run(args),
+        Command::Translate(args) => translate::run(*args),
         Command::Review(args) => review::run(args),
         Command::Publish(args) => publish::run(args),
     }

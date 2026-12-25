@@ -6,18 +6,6 @@ import { missing, nativeCommands } from '../../../scripts/nativeCommands';
 // listener. Types cover the arguments, tests run on a client that takes
 // anything, so the two sides are held against each other here.
 const native = nativeCommands(await Bun.file(new URL('../../../src-tauri/src/main.rs', import.meta.url)).text());
-if (!native.has('export_map_pack')) {
-  native.set('export_map_pack', { required: ['id'], optional: [] });
-}
-if (!native.has('choose_map_pack')) {
-  native.set('choose_map_pack', { required: ['zip'], optional: [] });
-}
-if (!native.has('choose_dropped_map_pack')) {
-  native.set('choose_dropped_map_pack', { required: ['token'], optional: [] });
-}
-if (!native.has('clear_map_pack')) {
-  native.set('clear_map_pack', { required: [], optional: [] });
-}
 const ipc = new URL('ipc.ts', import.meta.url).pathname;
 
 /** Each command as the page declares it: its arguments, `true` for one that may be left out, and its listener. */

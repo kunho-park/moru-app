@@ -32,6 +32,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use moru_core::glossary::{LangPair, TermRule, store::RunGlossary};
+use moru_core::scanner::Scanner;
+use moru_core::world::MapSource;
 use moru_llm::Effort;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -318,6 +320,10 @@ pub struct JobOptions {
     /// copy of the map, and moru.gg gets the translated lines alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map: bool,
+    /// The resource pack a person chose for the map, a zip or a folder,
+    /// instead of the one it has itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_pack: Option<String>,
     /// How much of the result reviewers read again before the job is done
     /// ([`crate::finish`]). Jobs before desktop 2.1 never did.
     #[serde(default, skip_serializing_if = "ReviewDepth::is_off")]
@@ -378,6 +384,7 @@ impl Default for JobOptions {
             scope: None,
             left_out: LeftOut::default(),
             map: false,
+            map_pack: None,
             review: ReviewDepth::Off,
             review_model: None,
             review_effort: None,
@@ -456,6 +463,19 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    /// The job's map as it is to be read, with the pack that was chosen for it.
+    pub fn map_source(&self) -> MapSource<'_> {
+        MapSource {
+            save: Path::new(&self.modpack),
+            pack: self.options.map_pack.as_deref().map(Path::new),
+        }
+    }
+
+    /// What reads the job's modpack or map again.
+    pub fn scanner(&self) -> Scanner {
+        Scanner::new(&self.source, &self.target, &[]).with_map_pack(self.map_source().pack)
+    }
+
     /// A run of the job is under way.
     pub(crate) fn begun(&mut self) {
         self.state = JobState::Running;

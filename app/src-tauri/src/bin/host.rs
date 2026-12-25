@@ -40,6 +40,10 @@ impl Shell for FixtureShell {
             FolderPurpose::Export | FolderPurpose::MapCopy | FolderPurpose::MapPack => {
                 &self.exports
             }
+            FolderPurpose::ResourcePack => {
+                let pack = self.fixture.join("resource-pack");
+                return Ok(pack.is_dir().then_some(pack));
+            }
             FolderPurpose::LauncherRoot(id) => {
                 let root = self.fixture.join("launchers/custom").join(id.as_str());
                 return Ok(root.is_dir().then_some(root));
@@ -213,6 +217,13 @@ enum Command {
     ChooseMap {
         zip: bool,
     },
+    ChooseMapPack {
+        zip: bool,
+    },
+    ChooseDroppedMapPack {
+        token: Uuid,
+    },
+    ClearMapPack {},
     OpenDropped {
         token: Uuid,
     },
@@ -627,6 +638,11 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
             )
         }
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
+        ChooseMapPack { zip } => reply.finish(backend.choose_map_pack(zip).await),
+        ChooseDroppedMapPack { token } => {
+            reply.finish(backend.choose_dropped_map_pack(token).await)
+        }
+        ClearMapPack {} => reply.finish(backend.clear_map_pack().await),
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
         ExportMapPack { id } => reply.finish(backend.export_map_pack(id).await),

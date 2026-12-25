@@ -5,13 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use moru_core::output::{FileOutput, RefusedRow};
-use moru_core::scanner::Scanner;
 use moru_core::world::patch::{self, Applied, Patch};
 use moru_core::world::pictures::MapTile;
-use moru_core::world::{self, Copied, Left, MapInfo, PICTURES};
+use moru_core::world::{self, Copied, Left, MapInfo, MapSource, PICTURES};
 use moru_translate::pictures::Readings;
 use moru_translate::review::{Review, ReviewFilter, ReviewRow, Withheld};
 use moru_translate::{JobDir, LaneFile, lane_files, scope};
@@ -136,9 +136,10 @@ pub fn export_map(
     wrote: &(dyn Fn(&str) + Sync),
 ) -> Result<MapExport, String> {
     let record = &job.record;
-    let source = Path::new(&record.modpack);
+    let source = record.map_source();
     let name = PackName::folder(job);
-    let destination = placed(destination, &record.target, &name, source.is_file());
+    let zip = source.save.is_file();
+    let destination = placed(destination, &record.target, &name, zip);
     let Translated {
         files,
         mut withheld,
@@ -189,8 +190,8 @@ pub fn export_map_pack(job: &JobDir, destination: &Path) -> Result<MapPackExport
         mut withheld,
         ..
     } = Translated::read(job)?;
-    let source = Path::new(&record.modpack);
-    let pack = world::pack(source, &files, (&record.source, &record.target))?;
+    let locales = (record.source.as_str(), record.target.as_str());
+    let pack = world::pack(record.map_source(), &files, locales)?;
     let path = if destination.is_dir() {
         map_pack_path(&record.target, &PackName::folder(job), destination)
     } else {
@@ -273,6 +274,7 @@ pub async fn publish_map(
             target_lang: record.target.clone(),
             fingerprint: patch.fingerprint,
             rows: patch.rows,
+            pictures: NonZeroUsize::new(patch.pictures),
             model: PublicModel::new(&record.model).ok(),
             cost_usd: listed_cost(&job)?,
         };
@@ -402,7 +404,12 @@ fn take_refused(files: &mut [FileOutput]) -> Vec<RefusedRow> {
 
 /// Write a copy of `map` with the translation in the file `patch` to
 /// `destination`, as [`export_map`] does with a job's.
-pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<MapPatched, String> {
+pub fn apply_map_patch<'m>(
+    map: impl Into<MapSource<'m>>,
+    patch: &Path,
+    destination: &Path,
+) -> Result<MapPatched, String> {
+    let map = map.into();
     let failed = |error| format!("patch-invalid: {}: {error}", patch.display());
     let mut bytes = Vec::new();
     File::open(patch)
@@ -414,8 +421,8 @@ pub fn apply_map_patch(map: &Path, patch: &Path, destination: &Path) -> Result<M
     let destination = placed(
         destination,
         &patch.target,
-        &PackName::map(map),
-        map.is_file(),
+        &PackName::map(map.save),
+        map.save.is_file(),
     );
     let Applied {
         copied,
@@ -450,7 +457,8 @@ struct Translated {
 impl Translated {
     fn read(job: &JobDir) -> Result<Self, String> {
         let record = &job.record;
-        let scan = Scanner::new(&record.source, &record.target, &[])
+        let scan = record
+            .scanner()
             .scan(Path::new(&record.modpack))
             .map_err(|error| error.to_string())?;
         let (mut lanes, unsupported) =

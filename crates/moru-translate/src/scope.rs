@@ -5,14 +5,15 @@
 //! an updated pack adds is work again, and names a mod by the ids it
 //! declares, so the mod stays out when its jar changes version.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use moru_core::archive;
 use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::handlers::{self, Handler, handler_for};
+use moru_core::parsers::Entries;
 use moru_core::scanner::{ModJar, PACK_ROOTS, ScanResult, normalize_mod_id};
 use moru_core::textures::is_picture;
-use moru_core::world;
+use moru_core::world::{self, MapWay};
 use serde::{Deserialize, Serialize};
 
 use crate::job::JobOptions;
@@ -73,11 +74,15 @@ pub struct Scope {
     /// Scan paths; one ending in `/` is everything below it.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub files: BTreeSet<String>,
+    /// How a map's translation gets to its players: a resource pack leaves
+    /// out all that only a copy of the map can show.
+    #[serde(skip_serializing_if = "MapWay::is_copy")]
+    pub way: MapWay,
 }
 
 impl Scope {
     pub fn is_empty(&self) -> bool {
-        self.mods.is_empty() && self.kinds.is_empty() && self.files.is_empty()
+        self.mods.is_empty() && self.kinds.is_empty() && self.files.is_empty() && self.way.is_copy()
     }
 
     /// Ids spelled as the scan's are, whatever was typed.
@@ -98,6 +103,7 @@ impl Scope {
         other.mods.is_subset(&self.mods)
             && other.kinds.is_subset(&self.kinds)
             && other.files.iter().all(|path| self.names(path))
+            && (other.way.is_copy() || other.way == self.way)
     }
 
     fn names(&self, path: &str) -> bool {
@@ -137,11 +143,17 @@ impl LeftOut {
 }
 
 impl JobOptions {
+    /// How the translation of the job's map gets to its players.
+    pub fn map_way(&self) -> MapWay {
+        self.scope.as_ref().map_or(MapWay::Copy, |scope| scope.way)
+    }
+
     /// Whether the job leaves the scan path `path` out, its mods as the last
     /// scan found them.
     pub fn leaves_out(&self, path: &str) -> bool {
         self.scope.as_ref().is_some_and(|scope| {
             scope.names(path)
+                || (scope.way == MapWay::Pack && world::is_rows(path))
                 || scope.kinds.contains(&TextKind::of(path))
                 || jar_root(path).is_some_and(|root| self.left_out.jars.contains(root))
         })
@@ -159,7 +171,8 @@ pub struct Parted {
     pub files: Vec<LaneFile>,
     /// Files that cannot be read or installed.
     pub unsupported: Vec<String>,
-    /// What the job leaves out of both.
+    /// What the job leaves out of both. A file it takes only some lines of is
+    /// here with all of them.
     pub left: Vec<LaneFile>,
     pub left_unsupported: Vec<String>,
 }
@@ -186,15 +199,33 @@ pub fn part(
         .filter(|jar| scope.leaves_mod_out(&jar.ids))
         .map(|jar| archive::member_path(&jar.path, ""))
         .collect();
-    let (left, files): (Vec<_>, Vec<_>) = files
+    let way = scope.way;
+    let (mut left, mut files): (Vec<_>, Vec<_>) = files
         .into_iter()
         .partition(|file| options.leaves_out(&file.path));
     let (left_unsupported, unsupported): (Vec<_>, Vec<_>) = unsupported
         .into_iter()
         .partition(|path| options.leaves_out(path));
+    let mut counted: Vec<FileWork> = left
+        .iter()
+        .map(|file| FileWork::of(file, target_locale))
+        .collect();
+    if way == MapWay::Pack {
+        let chosen = options.map_pack.is_some();
+        files.retain_mut(|file| {
+            let Some(covered) = needs_copy(file, chosen) else {
+                return true;
+            };
+            counted.push(FileWork::of(&covered, target_locale));
+            let whole = file.clone();
+            file.source
+                .retain(|key, _| !covered.source.contains_key(key));
+            left.push(whole);
+            !file.source.is_empty()
+        });
+    }
     options.left_out.files = left.len() + left_unsupported.len();
-    for file in &left {
-        let work = FileWork::of(file, target_locale);
+    for work in counted {
         options.left_out.entries += work.entries;
         options.left_out.lines += work.lines;
     }
@@ -203,6 +234,95 @@ pub fn part(
         unsupported,
         left,
         left_unsupported,
+    }
+}
+
+/// The lines of `file` that only a copy of the map shows, when there are any.
+/// `chosen`: the map's resource pack is one a person chose.
+fn needs_copy(file: &LaneFile, chosen: bool) -> Option<LaneFile> {
+    let needs = |(key, text): (&String, &String)| {
+        let own = file.existing.get(key).map(String::as_str);
+        world::needs_copy(&file.path, text, own, chosen).then(|| (key.clone(), text.clone()))
+    };
+    let source: Entries = file.source.iter().filter_map(needs).collect();
+    (!source.is_empty()).then(|| LaneFile {
+        path: file.path.clone(),
+        handler: file.handler.clone(),
+        namespace: file.namespace.clone(),
+        source,
+        existing: file.existing.clone(),
+    })
+}
+
+/// What translating a map one way comes to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WayWork {
+    pub way: MapWay,
+    /// Lines a run translates.
+    pub lines: usize,
+    /// Lines and pictures that stay in the source language, by their list
+    /// ([`world::list_of`]).
+    pub stays: BTreeMap<String, usize>,
+    /// Why nobody can choose it: the code of the error that says so.
+    pub blocked: Option<&'static str>,
+}
+
+/// The code of [`NOTHING_IN_A_PACK`].
+const PACK_EMPTY: &str = "pack-empty";
+pub const NOTHING_IN_A_PACK: &str =
+    "pack-empty: A resource pack alone can change nothing this map says.";
+
+/// The ways to translate a map with the lane input `files` and pictures whose
+/// rows go into `pictures`. `chosen`: its resource pack is one a person chose.
+pub fn ways<'f>(
+    files: impl IntoIterator<Item = &'f LaneFile>,
+    pictures: impl IntoIterator<Item = &'f str>,
+    target_locale: &str,
+    chosen: bool,
+) -> [WayWork; 2] {
+    let mut all = 0;
+    let mut stays: BTreeMap<String, usize> = BTreeMap::new();
+    for file in files {
+        all += FileWork::of(file, target_locale).lines;
+        if let Some(covered) = needs_copy(file, chosen) {
+            let lines = FileWork::of(&covered, target_locale).lines;
+            if lines > 0 {
+                *stays
+                    .entry(world::list_of(&file.path).to_owned())
+                    .or_default() += lines;
+            }
+        }
+    }
+    let lines = all - stays.values().sum::<usize>();
+    let mut empty = lines == 0;
+    for file in pictures {
+        match world::is_rows(file) {
+            true => *stays.entry(world::list_of(file).to_owned()).or_default() += 1,
+            false => empty = false,
+        }
+    }
+    [
+        WayWork {
+            way: MapWay::Pack,
+            lines,
+            stays,
+            blocked: empty.then_some(PACK_EMPTY),
+        },
+        WayWork {
+            way: MapWay::Copy,
+            lines: all,
+            stays: BTreeMap::new(),
+            blocked: None,
+        },
+    ]
+}
+
+/// The way a map is translated when nobody says: a resource pack where that
+/// is enough for all of it.
+pub fn usual_way([pack, _]: &[WayWork; 2]) -> MapWay {
+    match pack.blocked.is_none() && pack.stays.is_empty() {
+        true => MapWay::Pack,
+        false => MapWay::Copy,
     }
 }
 

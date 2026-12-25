@@ -12,12 +12,12 @@ use indexmap::IndexMap;
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{GlossaryStore, LangPair};
 use moru_core::tm::Tm;
-use moru_core::world;
+use moru_core::world::{self, PICTURES};
 use moru_picture::Image;
 use moru_translate::budget::Work;
 use moru_translate::job::{ModelUsage, now_ms};
 use moru_translate::lane::WorkerStage;
-use moru_translate::pictures::{Drawn, MAP_ROWS};
+use moru_translate::pictures::Drawn;
 use moru_translate::prompt::{Asked, Messages, answer, asked};
 use moru_translate::review::{
     FindingCategory, ManualEdit, Review, ReviewFilter, ReviewRow, ReviewedBy,
@@ -1688,7 +1688,7 @@ async fn what_is_drawn_into_a_picture_is_translated_with_the_rest() {
     let mut cast = Cast::new(&script);
     cast.pictures.push(Drawn {
         id: "poster".into(),
-        file: MAP_ROWS.into(),
+        file: PICTURES.into(),
         key: "poster".into(),
         width: 100,
         height: 100,

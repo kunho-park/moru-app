@@ -9,6 +9,7 @@ use clap::Subcommand;
 use moru_core::cause::at;
 use moru_core::scanner::Scanner;
 use moru_core::world::{patch, pictures};
+use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
 use serde_json::json;
 
@@ -70,9 +71,9 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
             data_dir: data,
             out,
         } => {
-            let job = JobDir::open(&data_dir(data.as_deref())?.join("jobs"), &job)
-                .map_err(|error| error.to_string())?;
-            let written = moru_runtime::map_patch(&job, &out)?;
+            let data = data_dir(data.as_deref())?;
+            let job = JobDir::open(&data.join("jobs"), &job).map_err(|error| error.to_string())?;
+            let written = moru_runtime::map_patch(&job, FontShelf::of(&data), &out)?;
             crate::print_withheld(&written.withheld);
             crate::print_json(&json!(written));
             Ok(ExitCode::SUCCESS)

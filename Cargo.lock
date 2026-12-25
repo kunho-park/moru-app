@@ -1725,6 +1725,7 @@ dependencies = [
  "indexmap",
  "moru-core",
  "moru-llm",
+ "moru-picture",
  "moru-translate",
  "moru-web-client",
  "reqwest",

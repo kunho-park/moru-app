@@ -35,9 +35,6 @@ use crate::lane::{
 use crate::model::TranslationModel;
 use crate::prompt;
 
-/// The list a map's pictures have their rows in.
-pub const MAP_ROWS: &str = "level.dat!/pictures";
-
 const FILE: &str = "pictures.json";
 /// Changes when pictures are read in another way, so that a job reads them
 /// again instead of taking an earlier one's word.

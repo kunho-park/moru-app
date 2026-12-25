@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use moru_core::world::PICTURES;
 use moru_llm::{Message, UserContent};
 use serde_json::json;
 
@@ -30,7 +31,7 @@ fn picture(id: &str, words: bool) -> Drawn {
     };
     Drawn {
         id: id.into(),
-        file: MAP_ROWS.into(),
+        file: PICTURES.into(),
         key: id.into(),
         width,
         height,
@@ -128,7 +129,7 @@ async fn words_in_a_picture_become_rows_and_are_read_once() {
     let [file] = &files[..] else {
         panic!("one list of rows");
     };
-    assert_eq!(file.path, MAP_ROWS);
+    assert_eq!(file.path, PICTURES);
     let rows: Vec<(&str, &str)> = file
         .source
         .iter()

@@ -1,0 +1,321 @@
+//! Fonts, and text as shapes.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use parley::fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, SourceCache};
+use parley::{
+    FontContext, FontFamily, FontFamilyName, FontWeight, GenericFamily, Layout, LayoutContext,
+    PositionedLayoutItem, StyleProperty, WordBreak,
+};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use tiny_skia::{Path, PathBuilder};
+
+use crate::{Face, Weight};
+
+/// A file that is no font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadFont;
+
+impl std::fmt::Display for BadFont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not a font")
+    }
+}
+
+impl std::error::Error for BadFont {}
+
+struct Own {
+    face: Face,
+    family: String,
+    /// The size its squares are pixels at.
+    pixel: Option<f32>,
+    data: Blob<u8>,
+}
+
+/// The fonts lettering can be set in.
+pub struct Fonts {
+    context: FontContext,
+    layouts: LayoutContext<()>,
+    own: Vec<Own>,
+}
+
+/// How a text is set.
+#[derive(Clone, Debug)]
+pub(crate) struct Style {
+    families: Vec<FontFamilyName<'static>>,
+    weight: FontWeight,
+    pub pixel: Option<f32>,
+}
+
+/// A line of text at the size it was set in: its baseline at 0, its first
+/// letter at 0.
+pub(crate) struct Line {
+    pub path: Option<Path>,
+    pub width: f32,
+    /// From the top of its letters to the bottom, from the baseline.
+    pub top: f32,
+    pub bottom: f32,
+    /// How much its strokes are thickened, for want of a bolder font.
+    pub fat: f32,
+}
+
+/// The size outlines are taken at, to be scaled.
+pub(crate) const UNIT: f32 = 100.0;
+
+impl Fonts {
+    /// `system` puts the computer's own fonts behind the added ones, for
+    /// letters none of those has.
+    pub fn new(system: bool) -> Self {
+        let options = CollectionOptions {
+            shared: false,
+            system_fonts: system,
+        };
+        Fonts {
+            context: FontContext {
+                collection: Collection::new(options),
+                source_cache: SourceCache::default(),
+            },
+            layouts: LayoutContext::new(),
+            own: Vec::new(),
+        }
+    }
+
+    /// Add a font file for a kind of lettering; the first added is preferred.
+    /// `pixel` is the size a font of squares is made for.
+    pub fn add(&mut self, data: Vec<u8>, face: Face, pixel: Option<f32>) -> Result<(), BadFont> {
+        let data = Blob::new(Arc::new(data));
+        let own = FontRef::from_index(data.as_ref(), 0)
+            .ok()
+            .and_then(|font| {
+                let names = font.localized_strings(skrifa::string::StringId::FAMILY_NAME);
+                names.english_or_first().map(|name| name.to_string())
+            })
+            .ok_or(BadFont)?;
+        // One family can serve two kinds, and its weights belong together.
+        let family = match pixel {
+            Some(size) => format!("{face:?} {size} {own}"),
+            None => format!("{face:?} {own}"),
+        };
+        let named = FontInfoOverride {
+            family_name: Some(&family),
+            ..FontInfoOverride::default()
+        };
+        self.context
+            .collection
+            .register_fonts(data.clone(), Some(named));
+        self.own.push(Own {
+            face,
+            family,
+            pixel,
+            data,
+        });
+        Ok(())
+    }
+
+    /// The faces to look in, best first.
+    fn like(face: Face) -> &'static [Face] {
+        use Face::*;
+        match face {
+            Pixel => &[Pixel, Block, Sans],
+            Sans => &[Sans],
+            Condensed => &[Condensed, Sans],
+            Rounded => &[Rounded, Sans],
+            Serif => &[Serif, Sans],
+            Blackletter => &[Blackletter, Serif, Sans],
+            Hand => &[Hand, Rounded, Sans],
+            Brush => &[Brush, Hand, Block, Sans],
+            Block => &[Block, Sans],
+        }
+    }
+
+    /// Smooth lettering of a kind.
+    pub(crate) fn smooth(&self, face: Face, weight: Weight) -> Style {
+        let mut families: Vec<FontFamilyName<'static>> = Vec::new();
+        for face in Self::like(face) {
+            for own in self
+                .own
+                .iter()
+                .filter(|own| own.face == *face && own.pixel.is_none())
+            {
+                let name = FontFamilyName::Named(Cow::Owned(own.family.clone()));
+                if !families.contains(&name) {
+                    families.push(name);
+                }
+            }
+        }
+        families.push(FontFamilyName::Generic(match face {
+            Face::Serif | Face::Blackletter => GenericFamily::Serif,
+            _ => GenericFamily::SansSerif,
+        }));
+        let weight = match weight {
+            Weight::Regular => 500.0,
+            Weight::Bold => 700.0,
+            Weight::Black => 900.0,
+        };
+        Style {
+            families,
+            weight: FontWeight::new(weight),
+            pixel: None,
+        }
+    }
+
+    /// The fonts of squares that have every letter of `text`.
+    pub(crate) fn pixels(&self, text: &str) -> Vec<Style> {
+        let has = |own: &&Own| {
+            FontRef::from_index(own.data.as_ref(), 0).is_ok_and(|font| {
+                let map = font.charmap();
+                text.chars()
+                    .all(|c| c.is_whitespace() || map.map(c).is_some())
+            })
+        };
+        self.own
+            .iter()
+            .filter(|own| own.pixel.is_some())
+            .filter(has)
+            .map(|own| Style {
+                families: vec![FontFamilyName::Named(Cow::Owned(own.family.clone()))],
+                weight: FontWeight::NORMAL,
+                pixel: own.pixel,
+            })
+            .collect()
+    }
+
+    /// `text` ready to be broken into lines, at its font's own size or
+    /// [`UNIT`], with `gap` more between its letters. `None` when a letter of
+    /// it is in no font.
+    pub(crate) fn shape(&mut self, text: &str, style: &Style, gap: f32) -> Option<Shaped> {
+        let size = style.pixel.unwrap_or(UNIT);
+        let mut builder =
+            self.layouts
+                .ranged_builder(&mut self.context, text, 1.0, style.pixel.is_some());
+        builder.push_default(FontFamily::List(Cow::Borrowed(&style.families)));
+        builder.push_default(StyleProperty::FontSize(size));
+        builder.push_default(StyleProperty::FontWeight(style.weight));
+        builder.push_default(StyleProperty::LetterSpacing(gap));
+        // Korean has spaces to break at; Chinese and Japanese don't.
+        if text.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c)) {
+            builder.push_default(StyleProperty::WordBreak(WordBreak::KeepAll));
+        }
+        let mut shaped = Shaped {
+            layout: builder.build(text),
+            size,
+        };
+        shaped.layout.break_all_lines(None);
+        shaped.is_whole().then_some(shaped)
+    }
+}
+
+pub(crate) struct Shaped {
+    layout: Layout<()>,
+    pub size: f32,
+}
+
+impl Shaped {
+    fn is_whole(&self) -> bool {
+        self.layout.lines().all(|line| {
+            line.items().all(|item| match item {
+                PositionedLayoutItem::GlyphRun(run) => run.glyphs().all(|glyph| glyph.id != 0),
+                PositionedLayoutItem::InlineBox(_) => true,
+            })
+        })
+    }
+
+    /// Break it into at most `count` lines, as even as its words allow. The
+    /// answer is how many there are.
+    pub fn wrap(&mut self, count: usize) -> usize {
+        self.layout.break_all_lines(None);
+        let whole = self.layout.width();
+        if self.layout.len() < count {
+            let (mut low, mut high) = (whole / count as f32 * 0.8, whole);
+            while high - low > self.size * 0.05 {
+                let middle = (low + high) / 2.0;
+                self.layout.break_all_lines(Some(middle));
+                match self.layout.len() <= count {
+                    true => high = middle,
+                    false => low = middle,
+                }
+            }
+            self.layout.break_all_lines(Some(high));
+        }
+        self.layout.len()
+    }
+
+    pub fn lines(&self) -> Vec<Line> {
+        self.layout.lines().map(|line| outline(&line)).collect()
+    }
+}
+
+fn outline(line: &parley::Line<'_, ()>) -> Line {
+    let mut pen = Pen(PathBuilder::new(), 0.0, 0.0);
+    let (mut width, mut fat) = (0.0f32, 0.0);
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(glyphs) = item else {
+            continue;
+        };
+        let run = glyphs.run();
+        let Ok(font) = FontRef::from_index(run.font().data.as_ref(), run.font().index) else {
+            continue;
+        };
+        let place: Vec<NormalizedCoord> = run
+            .normalized_coords()
+            .iter()
+            .map(|coord| NormalizedCoord::from_bits(coord.to_bits()))
+            .collect();
+        let outlines = font.outline_glyphs();
+        if run.synthesis().embolden() {
+            fat = run.font_size() * 0.035;
+        }
+        let mut at = glyphs.offset();
+        for glyph in glyphs.glyphs() {
+            (pen.1, pen.2) = (at + glyph.x, glyph.y);
+            at += glyph.advance;
+            if let Some(shape) = outlines.get(GlyphId::new(glyph.id)) {
+                let how =
+                    DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&place));
+                // A glyph that can't be drawn is left out, like in any text.
+                let _ = shape.draw(how, &mut pen);
+            }
+        }
+        width = width.max(at);
+    }
+    let path = pen.0.finish();
+    let ink = path.as_ref().map(|path| path.bounds());
+    Line {
+        width: ink.map_or(width, |ink| ink.right()),
+        top: ink.map_or(0.0, |ink| ink.top()),
+        bottom: ink.map_or(0.0, |ink| ink.bottom()),
+        path,
+        fat,
+    }
+}
+
+/// Draws a glyph where it belongs in its line; fonts count upwards.
+struct Pen(PathBuilder, f32, f32);
+
+impl OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(self.1 + x, self.2 - y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(self.1 + x, self.2 - y);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let (dx, dy) = (self.1, self.2);
+        self.0.quad_to(dx + cx, dy - cy, dx + x, dy - y);
+    }
+
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        let (dx, dy) = (self.1, self.2);
+        self.0
+            .cubic_to(dx + ax, dy - ay, dx + bx, dy - by, dx + x, dy - y);
+    }
+
+    fn close(&mut self) {
+        self.0.close();
+    }
+}

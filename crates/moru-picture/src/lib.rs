@@ -1,0 +1,172 @@
+//! Lettering in pictures. Somebody read a picture and told where its words
+//! are and how they look; here the old letters go, what was behind them comes
+//! back, and the same words in another language take their place and look.
+//!
+//! Nothing here knows what the picture is for, reads a file or asks a model.
+
+mod colour;
+mod fill;
+mod find;
+mod fonts;
+mod frame;
+mod mask;
+mod set;
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
+
+pub use colour::Colour;
+pub use fonts::{BadFont, Fonts};
+
+/// Straight RGBA, row by row from the top left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+impl Image {
+    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+        self.pixels[(y * self.width + x) as usize]
+    }
+
+    fn at_mut(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
+        &mut self.pixels[(y * self.width + x) as usize]
+    }
+}
+
+/// What somebody read in a picture.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    /// What the picture shows, in a few words.
+    #[serde(default)]
+    pub about: String,
+    pub pieces: Vec<Piece>,
+}
+
+/// Lettering of one look: a heading, a paragraph, a name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    /// As written, with the picture's own line breaks.
+    pub text: String,
+    /// Left, top, right and bottom in thousandths of the picture. A tilted
+    /// piece is measured upright, turned about its middle.
+    #[serde(rename = "box")]
+    pub bounds: [f32; 4],
+    /// Degrees counter-clockwise.
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default)]
+    pub align: Align,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub face: Face,
+    #[serde(default)]
+    pub weight: Weight,
+    pub color: Colour,
+    /// A line around the letters.
+    #[serde(default)]
+    pub outline: Option<Colour>,
+    /// A shadow, or the side of raised letters.
+    #[serde(default)]
+    pub depth: Option<Colour>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// What a piece is, which decides whether it is translated at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Words,
+    /// A title as a logo.
+    Title,
+    /// Somebody's or something's name.
+    Name,
+    /// Something to type or to look up as it is.
+    Code,
+    Number,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Face {
+    /// Letters made of visible squares.
+    Pixel,
+    #[default]
+    Sans,
+    Condensed,
+    Rounded,
+    Serif,
+    Blackletter,
+    /// Thin handwriting.
+    Hand,
+    Brush,
+    /// Fat display letters.
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    #[default]
+    Regular,
+    Bold,
+    Black,
+}
+
+/// The closest colour a picture may have to one it should.
+pub type Nearest<'a> = &'a dyn Fn([u8; 3]) -> [u8; 3];
+
+/// The picture somebody read, and what it may become.
+pub struct Canvas<'a> {
+    pub image: &'a Image,
+    /// The same picture without its lettering, when there is one: it knows
+    /// better what is behind the letters.
+    pub plate: Option<&'a Image>,
+    /// For a picture of few colours, where a pixel is also seen or not.
+    pub nearest: Option<Nearest<'a>>,
+    /// Whether single pixels show, as on a map in the game.
+    pub coarse: bool,
+}
+
+/// What became of a piece.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    /// Nothing was asked for it.
+    Kept,
+    /// Set `height` pixels high; `tight` when that is hard to read.
+    Set { height: f32, tight: bool },
+    /// Its letters were not where it was said to be.
+    NotFound,
+    /// No font at hand has its letters.
+    NoFont,
+}
+
+/// The picture with each piece that has a text in `texts` set anew, and what
+/// became of every piece.
+pub fn redraw(
+    canvas: &Canvas<'_>,
+    reading: &Reading,
+    texts: &[Option<&str>],
+    fonts: &mut Fonts,
+) -> (Image, Vec<Outcome>) {
+    set::redraw(canvas, reading, texts, fonts)
+}
+
+/// About how many letters of a full-width script fit into a piece's lines
+/// before they get hard to read, and how many lines.
+pub fn room(width: u32, height: u32, piece: &Piece, coarse: bool) -> (usize, usize) {
+    set::room(width, height, piece, coarse)
+}

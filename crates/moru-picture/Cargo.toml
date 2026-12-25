@@ -1,0 +1,24 @@
+[package]
+name = "moru-picture"
+description = "Lettering in pictures: taking it out and setting it again in another language"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The Linux build finds the system's fonts when it runs, not when it is built.
+fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
+parley = "0.14"
+serde.workspace = true
+skrifa = "0.50"
+tiny-skia = "0.12"
+
+[dev-dependencies]
+png = "0.18.1"
+serde_json.workspace = true
+
+[lints]
+workspace = true

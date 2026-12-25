@@ -1,0 +1,111 @@
+//! Colours, and how far apart they look.
+
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+/// `#rrggbb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Colour(pub [u8; 3]);
+
+impl Serialize for Colour {
+    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        let [r, g, b] = self.0;
+        out.collect_str(&format_args!("#{r:02x}{g:02x}{b:02x}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Colour {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(input)?;
+        let hex = text.strip_prefix('#').unwrap_or(&text);
+        let value = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6);
+        let [_, r, g, b] = value
+            .ok_or_else(|| D::Error::custom("a colour is #rrggbb"))?
+            .to_be_bytes();
+        Ok(Colour([r, g, b]))
+    }
+}
+
+static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|value| {
+        let c = value as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+/// A colour in Oklab, where equal distances look alike: black and white are
+/// 1 apart, and 0.02 is just seen.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Lab([f32; 3]);
+
+impl Lab {
+    pub fn of([r, g, b]: [u8; 3]) -> Self {
+        let [r, g, b] = [r, g, b].map(|c| LINEAR[c as usize]);
+        let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+        Lab([
+            0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+            1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+            0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+        ])
+    }
+
+    /// Further from every colour than any two are apart.
+    pub const fn far() -> Self {
+        Lab([9.0; 3])
+    }
+
+    pub fn distance(self, other: Lab) -> f32 {
+        let squares = self.0.iter().zip(other.0).map(|(a, b)| (a - b) * (a - b));
+        squares.sum::<f32>().sqrt()
+    }
+}
+
+/// The colour most of `colours` are close to, and the share of them that are.
+pub(crate) fn main_colour(
+    colours: impl Iterator<Item = [u8; 3]> + Clone,
+) -> Option<([u8; 3], f32)> {
+    let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
+    for colour in colours.clone() {
+        *counts.entry(colour.map(|c| c >> 4)).or_default() += 1;
+    }
+    let (&bin, _) = counts.iter().max_by_key(|(bin, count)| (**count, **bin))?;
+    let of_bin = colours.clone().filter(|c| c.map(|c| c >> 4) == bin);
+    let middle = median(of_bin.collect())?;
+    let lab = Lab::of(middle);
+    let (mut close, mut all) = (Vec::new(), 0);
+    for colour in colours {
+        all += 1;
+        if Lab::of(colour).distance(lab) < 0.05 {
+            close.push(colour);
+        }
+    }
+    let share = close.len() as f32 / all as f32;
+    // A flat ground is one colour, not the middle of its shades.
+    let mut exact = std::collections::HashMap::<[u8; 3], usize>::new();
+    close
+        .iter()
+        .for_each(|colour| *exact.entry(*colour).or_default() += 1);
+    let most = exact
+        .iter()
+        .max_by_key(|(colour, count)| (**count, **colour));
+    match most {
+        Some((colour, count)) if count * 3 >= close.len() => Some((*colour, share)),
+        _ => Some((median(close)?, share)),
+    }
+}
+
+/// Channel by channel, which one odd pixel can't move.
+pub(crate) fn median(mut colours: Vec<[u8; 3]>) -> Option<[u8; 3]> {
+    let middle = colours.len().checked_sub(1)? / 2;
+    Some(std::array::from_fn(|channel| {
+        colours.select_nth_unstable_by_key(middle, |colour| colour[channel]);
+        colours[middle][channel]
+    }))
+}

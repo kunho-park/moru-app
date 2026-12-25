@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+use moru_core::archive::{Archive, NewMember, write_zip};
 use moru_runtime::pictures::FontShelf;
 use serde_json::{Value, json};
 use url::Url;
@@ -59,7 +60,7 @@ impl Shell for MapShell {
     fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         Ok(Some(match purpose {
             FolderPurpose::Map | FolderPurpose::Modpack => self.map.clone(),
-            FolderPurpose::MapCopy => self.exports.clone(),
+            FolderPurpose::MapCopy | FolderPurpose::MapPack => self.exports.clone(),
             _ => panic!("no other folder is asked for"),
         }))
     }
@@ -337,6 +338,79 @@ give @p written_book{title:\"The Long Road to the Old Castle\",author:\"Mira\",p
     tokio::time::timeout(Duration::from_secs(60), scenario)
         .await
         .unwrap();
+}
+
+/// Of a map's texts one stands in it and the other in its own language file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maps_own_lines_are_saved_as_a_resource_pack() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let map = root.join("Old Castle");
+    write_map(&map, "tellraw @a {\"text\":\"Open the map\"}\n");
+    let pack = write_zip(&[NewMember {
+        name: "assets/story/lang/en_us.json",
+        data: br#"{"story.compass":"Trail Compass"}"#,
+        deflate: true,
+    }]);
+    fs::write(map.join("resources.zip"), pack.unwrap()).unwrap();
+    let exports = root.join("data/exports");
+    fs::create_dir_all(&exports).unwrap();
+    let shell = Arc::new(MapShell {
+        map: map.clone(),
+        exports: exports.clone(),
+        opened: Mutex::default(),
+    });
+    let (model, model_origin) = listener().await;
+    let environment = Environment::Portable {
+        fixture: map.clone(),
+        model_origin: Some(model_origin),
+        web_origin: None,
+    };
+    let wb = Workbench::new(root.join("data"), environment, shell.clone()).unwrap();
+    let scenario = async {
+        wb.choose_map(false).await.unwrap();
+        let scan = wb
+            .scan_selected("en_us".into(), "ko_kr".into(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!((scan.entries, scan.map.unwrap().pack_rows), (2, 1));
+        wb.save_settings(Settings {
+            translate_model: "ollama/fixture".into(),
+            review: Some(moru_translate::ReviewDepth::Off),
+            ..Settings::default()
+        })
+        .await
+        .unwrap();
+        let order = Order {
+            share: Some(false),
+            ..Order::default()
+        };
+        let id = run(&wb, order).await.id;
+        for name in [
+            "Old Castle 한글패치 리소스팩.zip",
+            "Old Castle 한글패치 리소스팩 (2).zip",
+        ] {
+            let pack = json!(wb.export_map_pack(id.clone()).await.unwrap().unwrap());
+            let path = exports.join(name);
+            assert_eq!(
+                pack,
+                json!({"directory": path_text(dunce::simplified(&exports)),
+                    "path": path_text(dunce::simplified(&path)), "translated": 1, "of": 1,
+                    "withheld": {"rows": [], "files": []}, "open_error": null})
+            );
+            let opened = lock(&shell.opened).pop().unwrap();
+            assert_eq!(dunce::simplified(&opened), dunce::simplified(&exports));
+            let files = Archive::open(&path).unwrap().files().unwrap();
+            let names: Vec<&str> = files.iter().map(|(name, ..)| name.as_str()).collect();
+            let lines = "assets/story/lang/ko_kr.json";
+            assert_eq!(names, [lines, "pack.mcmeta", "pack.png"]);
+            assert!(String::from_utf8_lossy(&files[0].2).contains("탐험 나침반"));
+        }
+    };
+    tokio::select! {
+        () = serve(model, "200 OK", "application/x-ndjson", reply) => unreachable!(),
+        result = tokio::time::timeout(Duration::from_secs(60), scenario) => result.unwrap(),
+    }
 }
 
 /// A computer with a world of the old castle that says `text`, and moru.gg.

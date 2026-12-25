@@ -921,7 +921,7 @@ enum Packed {
 
 /// How a member is stored that no zip had before. Chunks are compressed
 /// already, but not the space a region file keeps around them.
-pub(super) fn options_for(path: &str) -> SimpleFileOptions {
+fn options_for(path: &str) -> SimpleFileOptions {
     let packed = [".mcc", ".zip", ".dat", ".nbt", ".png", ".ogg"]
         .iter()
         .any(|ext| path.ends_with(ext));

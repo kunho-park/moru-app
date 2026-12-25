@@ -38,7 +38,9 @@ impl Shell for FixtureShell {
     fn pick_folder(&self, purpose: FolderPurpose, _: &str) -> Result<Option<PathBuf>, String> {
         let path = match purpose {
             FolderPurpose::Modpack | FolderPurpose::Map => &self.fixture,
-            FolderPurpose::Export | FolderPurpose::MapCopy => &self.exports,
+            FolderPurpose::Export | FolderPurpose::MapCopy | FolderPurpose::MapPack => {
+                &self.exports
+            }
             FolderPurpose::LauncherRoot(id) => {
                 let root = self.fixture.join("launchers/custom").join(id.as_str());
                 return Ok(root.is_dir().then_some(root));
@@ -240,6 +242,9 @@ enum Command {
     ExportMap {
         id: String,
         zip: bool,
+    },
+    ExportMapPack {
+        id: String,
     },
     MapPicture {
         id: String,
@@ -662,6 +667,7 @@ async fn dispatch(backend: Workbench, command: Command, reply: Reply) {
         ChooseMap { zip } => reply.finish(backend.choose_map(zip).await),
         OpenDropped { token } => reply.finish(backend.open_dropped(token).await),
         ExportMap { id, zip } => reply.finish(backend.export_map(id, zip).await),
+        ExportMapPack { id } => reply.finish(backend.export_map_pack(id).await),
         MapPicture { id, picture } => reply.finish(backend.map_picture(id, picture).await),
         PatchSettings { patch } => reply.finish(backend.patch_settings(patch).await),
         SetProviderKey { provider, key } => {

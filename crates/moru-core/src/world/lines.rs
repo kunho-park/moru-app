@@ -4,17 +4,15 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Write as _};
 use std::path::Path;
 
 use serde_json::Value;
-use zip::ZipWriter;
 
-use super::copy::{letters, options_for};
+use super::copy::letters;
 use super::resources::{is_own_font, letters_behind, with_letters};
 use super::save::Save;
 use super::scan::{self, Packed};
-use crate::archive;
+use crate::archive::{self, NewMember};
 use crate::output::{
     DEFAULT_PACK_FORMAT, PACK_ICON, mcmeta, pack_format_for_minecraft_version, pack_metadata,
 };
@@ -111,17 +109,16 @@ pub fn pack(
     let about = pack_metadata(format, &mcmeta::default_description(into, None));
     members.insert("pack.mcmeta".to_owned(), about.into_bytes());
     members.insert("pack.png".to_owned(), PACK_ICON.to_vec());
-    let bytes = zipped(members).map_err(|error| error.to_string())?;
+    let members: Vec<NewMember<'_>> = members
+        .iter()
+        .map(|(name, data)| NewMember {
+            name,
+            data,
+            deflate: true,
+        })
+        .collect();
+    let bytes = archive::write_zip(&members).map_err(|error| error.to_string())?;
     Ok(LinePack { bytes, translated })
-}
-
-fn zipped(members: BTreeMap<String, Vec<u8>>) -> std::io::Result<Vec<u8>> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in members {
-        writer.start_file(&name, options_for(&name))?;
-        writer.write_all(&bytes)?;
-    }
-    Ok(writer.finish()?.into_inner())
 }
 
 /// The asset at `member` in `layer`, as it is called in a pack without any.

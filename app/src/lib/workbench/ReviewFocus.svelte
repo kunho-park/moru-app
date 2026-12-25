@@ -8,7 +8,10 @@
   import { mapList } from './mapCopy';
   import type { ReviewDesk } from './ReviewDesk.svelte';
   import RetranslatePrice from './RetranslatePrice.svelte';
+  import ReviewLook from './ReviewLook.svelte';
   import { reviewCopy } from './reviewCopy';
+  import { rowLook } from './reviewLook';
+  import { leftByKey, pictureLeftReason } from './mapPictures';
   import { blocked, changeMessages, issueLines, placeholderParts, shownText } from './reviewText';
   import type { WorkbenchState } from './state.svelte';
 
@@ -85,6 +88,16 @@
   let reasons = $derived(
     row ? issueLines(row.errors, t, row.source_text, wb.text[row.status]) : []
   );
+  let look = $derived(rowLook(row, d, wb.locale));
+  let pictureUndrawn = $derived(
+    row && look?.kind === 'picture' ? leftByKey(look.entry?.data).get(row.id.key) ?? null : null
+  );
+
+  $effect(() => {
+    if (look?.kind === 'picture') {
+      void d.pictures.ensure(look.picture, look.revision);
+    }
+  });
 
   let canKeepAsIs = $derived(Boolean(row && row.status !== 'failed' && shownText(row) !== null));
   let doneCount = $derived(Math.max(0, initialTotal - rows.length));
@@ -241,57 +254,77 @@
         </div>
       {/if}
 
-      <!-- Source -->
-      <div class="text-block">
-        <div class="block-meta">
-          <span class="block-label">{wb.text.source}</span>
-          <code class="row-key mono" title={row.id.key}>{row.id.key}</code>
-        </div>
-        <p class="block-text is-src" lang={job.source.replaceAll('_', '-')}>
-          {#each placeholderParts(row.source_text) as part, i (i)}
-            {#if i % 2}<span class="tok">{part}</span>{:else}{part}{/if}
-          {/each}
-        </p>
-      </div>
-
-      <!-- Translation / inline edit -->
-      <div class="text-block is-dst">
-        <div class="block-meta">
-          <span class="block-label">{wb.text.target}</span>
-        </div>
-        {#if editing}
-          <textarea
-            class="text-input focus-area"
-            {@attach reveal}
-            aria-label={`${wb.text.edit} · ${row.id.key}`}
-            bind:value={draft}
-            disabled={!!d.busy}
-            rows="3"
-            lang={job.target.replaceAll('_', '-')}
-            onkeydown={(e) => {
-              if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); editing = false; blockReasons = []; }
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void commitText(row, draft); }
-            }}
-          ></textarea>
-        {:else}
-          <p class="block-text" lang={job.target.replaceAll('_', '-')}>
-            {#each placeholderParts(shownText(row) ?? '—') as part, i (i)}
-              {#if i % 2}<span class="tok">{part}</span>{:else}{part}{/if}
-            {/each}
-          </p>
-        {/if}
-      </div>
-
-      {#if blockReasons.length > 0}
-        <div class="notice-box is-danger" role="alert">
-          <CircleAlert size={17} class="danger-text" aria-hidden="true" />
-          <div class="notice-box-body">
-            {#each blockReasons as msg (msg)}
-              <span class="notice-box-sub">{msg}</span>
-            {/each}
+      <div class={['focus-content', { 'has-look': Boolean(look) }]}>
+        {#if look}
+          <div class="focus-look-col">
+            <ReviewLook {look} locale={wb.locale} maxHeight={300} deskBusy={!!d.busy} showLeftSummary={false} />
           </div>
+        {/if}
+
+        <div class="focus-fields-col">
+          {#if pictureUndrawn}
+            <div class="notice-box is-warn reason-box" role="status">
+              <TriangleAlert size={17} class="warning-text" aria-hidden="true" />
+              <div class="notice-box-body">
+                <strong class="notice-box-title">{t.pictureNotDrawn}</strong>
+                <span class="notice-box-sub">{pictureLeftReason(pictureUndrawn, wb.locale)}</span>
+              </div>
+            </div>
+          {/if}
+
+          <!-- Source -->
+          <div class="text-block">
+            <div class="block-meta">
+              <span class="block-label">{wb.text.source}</span>
+              <code class="row-key mono" title={row.id.key}>{row.id.key}</code>
+            </div>
+            <p class="block-text is-src" lang={job.source.replaceAll('_', '-')}>
+              {#each placeholderParts(row.source_text) as part, i (i)}
+                {#if i % 2}<span class="tok">{part}</span>{:else}{part}{/if}
+              {/each}
+            </p>
+          </div>
+
+          <!-- Translation / inline edit -->
+          <div class="text-block is-dst">
+            <div class="block-meta">
+              <span class="block-label">{wb.text.target}</span>
+            </div>
+            {#if editing}
+              <textarea
+                class="text-input focus-area"
+                {@attach reveal}
+                aria-label={`${wb.text.edit} · ${row.id.key}`}
+                bind:value={draft}
+                disabled={!!d.busy}
+                rows="3"
+                lang={job.target.replaceAll('_', '-')}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); editing = false; blockReasons = []; }
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void commitText(row, draft); }
+                }}
+              ></textarea>
+            {:else}
+              <p class="block-text" lang={job.target.replaceAll('_', '-')}>
+                {#each placeholderParts(shownText(row) ?? '—') as part, i (i)}
+                  {#if i % 2}<span class="tok">{part}</span>{:else}{part}{/if}
+                {/each}
+              </p>
+            {/if}
+          </div>
+
+          {#if blockReasons.length > 0}
+            <div class="notice-box is-danger" role="alert">
+              <CircleAlert size={17} class="danger-text" aria-hidden="true" />
+              <div class="notice-box-body">
+                {#each blockReasons as msg (msg)}
+                  <span class="notice-box-sub">{msg}</span>
+                {/each}
+              </div>
+            </div>
+          {/if}
         </div>
-      {/if}
+      </div>
 
       {#if neighbours.next}
         <div class="ctx-line">
@@ -364,6 +397,10 @@
   .ctx-line { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: var(--radius-control); background: var(--bg-deep); font-size: var(--fs-xs); color: var(--fg-subtle); }
   .ctx-tag { font-weight: 650; color: var(--fg-muted); flex: none; }
 
+  .focus-content { display: flex; flex-direction: column; gap: 14px; }
+  .focus-content.has-look { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(240px, 1fr); gap: 16px; align-items: start; }
+  .focus-look-col, .focus-fields-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
   .text-block { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: var(--radius-card); background: var(--bg-deep); border: 1px solid var(--line-soft); }
   .text-block.is-dst { background: var(--bg); border-color: var(--line); }
   .block-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -376,4 +413,8 @@
   .focus-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--line-soft); background: var(--bg-deep); }
   .focus-foot .end { margin-inline-start: auto; }
   .kbd-on-sage { background: color-mix(in srgb, var(--on-sage) 16%, transparent); border-color: color-mix(in srgb, var(--on-sage) 26%, transparent); color: var(--on-sage); }
+
+  @media (max-width: 780px) {
+    .focus-content.has-look { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>

@@ -11,6 +11,7 @@
   import type { ReviewDesk, ReviewTool } from './ReviewDesk.svelte';
   import ReviewFixes from './ReviewFixes.svelte';
   import ReviewFocus from './ReviewFocus.svelte';
+  import ReviewPictures from './ReviewPictures.svelte';
   import ReviewTable from './ReviewTable.svelte';
   import { reviewCopy } from './reviewCopy';
   import { diagnostic, shownText } from './reviewText';
@@ -40,7 +41,9 @@
   type StateFilter = typeof stateFilters[number];
   type SideTab = 'terms' | 'fixes' | 'history';
 
-  let deskTab = $state<'focus' | 'lines' | 'map'>(untrack(() => initialTab === 'map' ? 'map' : 'focus'));
+  let deskTab = $state<'focus' | 'lines' | 'map' | 'pictures'>(
+    untrack(() => initialTab === 'map' ? 'map' : initialTab === 'pictures' ? 'pictures' : 'focus')
+  );
   let pickedTab = $state(false);
   let sideTab = $state<SideTab>('terms');
   let mode = $state<ReviewTool | null>(null);
@@ -68,10 +71,12 @@
 
   // Open on the one-at-a-time queue when lines need a look; jump straight to the table otherwise.
   $effect(() => {
-    if (d?.loaded && !pickedTab && initialTab !== 'map') {
+    if (d?.loaded && !pickedTab && initialTab !== 'map' && initialTab !== 'pictures') {
       deskTab = attentionRows.length > 0 ? 'focus' : 'lines';
     }
   });
+
+  let hasMapPictures = $derived(Boolean(d && (d.pictureGroups.length > 0 || (job.is_map && initialTab === 'pictures'))));
 
   let fileOptions = $derived.by(() => {
     if (!d) return [];
@@ -226,14 +231,14 @@
         event.preventDefault();
         closeTool();
         void d.undo(d.lastBatch.id);
-      } else if (event.key.toLowerCase() === 'a' && deskTab !== 'focus') {
+      } else if (event.key.toLowerCase() === 'a' && deskTab !== 'focus' && deskTab !== 'pictures') {
         event.preventDefault();
         for (const r of refinedRows) d.select(r, true);
         d.clearDraft();
       }
       return;
     }
-    if (deskTab === 'focus') return;
+    if (deskTab === 'focus' || deskTab === 'pictures') return;
     if (!event.ctrlKey && !event.metaKey && !event.altKey && visible.length > 0 && !d.editing) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -284,7 +289,16 @@
             <MapIcon size={15} aria-hidden="true" />{f.revTabMap}
           </button>
         {/if}
-        {#if onOpenPictures}
+        {#if hasMapPictures}
+          <button type="button" role="tab" aria-selected={deskTab === 'pictures'} class={['chip-btn', { 'is-active': deskTab === 'pictures' }]}
+            onclick={() => { pickedTab = true; deskTab = 'pictures'; }}>
+            <ImageIcon size={15} aria-hidden="true" />{f.revTabMapPictures}
+            {#if d.loaded && d.pictureGroups.length > 0}
+              <span class="chip-num">{wb.number(d.pictureGroups.length)}</span>
+            {/if}
+          </button>
+        {/if}
+        {#if onOpenPictures && !job.is_map}
           <button type="button" class="chip-btn" onclick={onOpenPictures}>
             <ImageIcon size={15} aria-hidden="true" />{f.revTabPictures}
           </button>
@@ -292,7 +306,7 @@
       </div>
     </header>
 
-    {#if deskTab !== 'focus'}
+    {#if deskTab !== 'focus' && deskTab !== 'pictures'}
       <!-- State chips, Mod/File filter, Kind filter, Search -->
       <div class="review-toolbar">
         {#each stateFilters as key (key)}
@@ -351,7 +365,7 @@
     {/if}
 
     {#if d.loaded}
-      {#if deskTab !== 'focus'}
+      {#if deskTab !== 'focus' && deskTab !== 'pictures'}
         <!-- Bulk action bar -->
         <div class={['review-bulk-bar', { 'has-sel': d.selection.size > 0 }]} role="toolbar" aria-label={wb.text.selected}>
           {#if d.selection.size > 0}
@@ -393,7 +407,10 @@
         <p class="fact-line" role="status">{d.busy === 'load' ? wb.text.reviewBusy : wb.text.workingChanges}</p>
       {/if}
 
-      <div class="review-panes">
+      {#if deskTab === 'pictures'}
+        <ReviewPictures {wb} {d} {job} />
+      {:else}
+        <div class="review-panes">
         <!-- Main left pane: guided focus triage OR paginated grouped table -->
         <div class="review-main">
           {#if mode || d.draft}
@@ -537,7 +554,8 @@
             {/if}
           </div>
         </aside>
-      </div>
+        </div>
+      {/if}
     {:else}
       <div class="plate plate-pad loading-state">
         {#if d.busy}

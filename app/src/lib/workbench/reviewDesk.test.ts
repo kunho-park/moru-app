@@ -131,3 +131,57 @@ test('a retranslation shows the model its chain moved to, then keeps it with the
   d.clearDraft();
   expect(d.draftSwitched).toBeNull();
 });
+
+test('editing a picture row commits in place and updates its picture group revision for redraw', async () => {
+  let saved = '레벨 1';
+  const pictureRow = (): ReviewRow => ({
+    id: { file: 'level.dat!/pictures', key: 'wall2.0_text', source_digest: 'p0' },
+    source_text: 'LEVEL 1',
+    translated_text: saved,
+    status: 'passed',
+    errors: [],
+    revision: saved === '레벨 1' ? 1 : 2,
+    reviewed: true,
+    changed: saved !== '레벨 1',
+  });
+  let mapPictureCalls = 0;
+  const client = {
+    kind: 'native',
+    async call(command: string, args: Record<string, unknown>) {
+      switch (command) {
+        case 'review_batches': return [];
+        case 'review_rows': return [pictureRow()];
+        case 'review_places': return { files: [{ name: null, kind: 'world' }], scenes: [] };
+        case 'review_edit': {
+          const edit = (args.edits as { id: RowId; text: string }[])[0]!;
+          return { job: null, changes: [{ id: edit.id, before: saved, after: edit.text, revision: 1, issues: [], baseline: null }], failures: [] };
+        }
+        case 'review_commit': {
+          const preview = args.preview as ReviewPreview;
+          saved = preview.changes[0]!.after;
+          return { id: 1, rows: 1, undone: false };
+        }
+        case 'map_picture': {
+          mapPictureCalls++;
+          return { width: 256, height: 128, about: 'sign', before: 'data:image/png;base64,a', after: `data:image/png;base64,b${mapPictureCalls}`, left: [] };
+        }
+        default: throw new Error(`unexpected ${command}`);
+      }
+    },
+  } as unknown as DesktopClient;
+
+  const d = new ReviewDesk(client, 'job-map');
+  await d.reload();
+  expect(d.pictureGroups).toHaveLength(1);
+  const firstRev = d.pictureGroups[0]!.revision;
+  await d.pictures.ensure('wall2', firstRev);
+  expect(mapPictureCalls).toBe(1);
+
+  const issues = await d.commitEdits([{ id: d.pictureGroups[0]!.rows[0]!.id, text: '1단계' }]);
+  expect(issues).toEqual([]);
+  const secondRev = d.pictureGroups[0]!.revision;
+  expect(secondRev).not.toBe(firstRev);
+  await d.pictures.ensure('wall2', secondRev);
+  expect(mapPictureCalls).toBe(2);
+  expect(d.pictures.get('wall2')?.data?.after).toBe('data:image/png;base64,b2');
+});

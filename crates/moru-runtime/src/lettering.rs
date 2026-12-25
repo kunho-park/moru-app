@@ -28,17 +28,17 @@ static FETCHING: Mutex<()> = Mutex::const_new(());
 
 /// What decides the font of a piece of lettering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Look {
-    pub face: Face,
-    pub weight: Weight,
+pub(super) struct Look {
+    pub(super) face: Face,
+    pub(super) weight: Weight,
     /// Whether single pixels show in its picture, where small letters of any
     /// face are set in squares.
-    pub coarse: bool,
+    pub(super) coarse: bool,
 }
 
 /// What lettering in one language is set in.
-pub struct Lettering {
-    pub fonts: Fonts,
+pub(super) struct Lettering {
+    pub(super) fonts: Fonts,
     catalogue: &'static Catalogue,
     /// The fonts that could not be had, and why.
     missing: Vec<(&'static Font, String)>,
@@ -50,7 +50,7 @@ impl Lettering {
     ///
     /// Blocking: what isn't in moru's folder `data` yet is fetched, unless
     /// `offline`. Async front ends run this on a worker.
-    pub fn prepare(
+    pub(super) fn prepare(
         data: &Path,
         target: &str,
         looks: impl IntoIterator<Item = Look>,
@@ -83,13 +83,24 @@ impl Lettering {
         })
     }
 
-    /// Which font of this look could not be had, and why. In another one the
-    /// letters would no longer look like themselves, so they are better left
-    /// as they are until it can.
-    pub fn lacks(&self, look: Look) -> Option<String> {
-        let (font, why) = self.catalogue.fonts(look).find_map(|(font, ..)| {
+    /// Which font lettering of this look has to do without, and why. In
+    /// another one it would no longer look like itself, so it is better left
+    /// as it is until the font is here. One size of squares does for the next,
+    /// and the sans only adds a few letters.
+    pub(super) fn lacks(&self, look: Look) -> Option<String> {
+        let missing = |font: &Font| {
             let mut missing = self.missing.iter();
             missing.find(|(other, _)| other.sha256 == font.sha256)
+        };
+        let (own, _) = self.catalogue.smooth(look.face, look.weight);
+        let (font, why) = [own, Face::Pixel].into_iter().find_map(|face| {
+            let fonts = self.catalogue.fonts(look);
+            let mut fonts = fonts.filter(|(_, other, _)| *other == face);
+            let (font, ..) = fonts.next()?;
+            let first = missing(font)?;
+            fonts
+                .all(|(font, ..)| missing(font).is_some())
+                .then_some(first)
         })?;
         Some(format!(
             "the font {} could not be fetched: {why}",
@@ -98,7 +109,7 @@ impl Lettering {
     }
 
     /// Whether all of them could be had.
-    pub fn is_whole(&self) -> bool {
+    pub(super) fn is_whole(&self) -> bool {
         self.missing.is_empty()
     }
 }

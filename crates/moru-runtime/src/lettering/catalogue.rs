@@ -105,10 +105,11 @@ mod at {
         "f8d157532fbfaeda587e826d4cd5b21a49186f7c",
         "Serif/SubsetOTF/"
     );
-    // GNU's own server sends it unpacked, three times as long.
+    // GNU's own server is slow and sends it unpacked. The first is a copy
+    // somebody keeps of the same file.
     pub const UNIFONT: [&str; 2] = [
-        "https://mirrors.kernel.org/gnu/unifont/unifont-18.0.02/",
-        "https://ftp.gnu.org/gnu/unifont/unifont-18.0.02/",
+        "https://cdn.jsdelivr.net/gh/gridaco/grida@acf2f0e7ad13398fdc43dca47d7bff0f0b4598f8/fixtures/fonts/Unifont/",
+        "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/",
     ];
 }
 
@@ -134,8 +135,8 @@ fonts! {
         5_376_428, "e24256f42e43713d2ea086a1e1669d78b968f5b3cc547e5c157f0606ffa5def1";
     GALMURI_14 = "Galmuri14", at::GALMURI, "Galmuri14.ttf",
         5_636_376, "6fe6c3fe4369e3837ac348431e8670733d67aa4bd550982baa72cc93c81a1c68";
-    UNIFONT = "Unifont", at::UNIFONT, "unifont-18.0.02.otf",
-        5_320_384, "0ff8da810d395c4211187c4a2dcb5e0daf93a97e175ffc68f1a96d99d622a8e7";
+    UNIFONT = "Unifont", at::UNIFONT, "unifont-16.0.04.otf",
+        5_320_880, "0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d";
     PRESS_START = "Press Start 2P", at::GOOGLE, "pressstart2p/PressStart2P-Regular.ttf",
         118_204, "034c77f1f05ec89421e4a63f0e3a4ca1ecf852cc6d2bf611f126f275728e017d";
     HANDJET = "Handjet", at::GOOGLE, "handjet/Handjet%5BELGR%2CELSH%2Cwght%5D.ttf",
@@ -579,8 +580,9 @@ impl Catalogue {
         }
     }
 
-    /// Every font lettering of a look can need: each with the face it is for,
-    /// and the size to set it in when its squares are to be pixels.
+    /// Every font lettering of a look can need, its own first: each with the
+    /// face it is for, and the size to set it in when its squares are to be
+    /// pixels.
     pub(super) fn fonts(
         &'static self,
         look: Look,
@@ -592,12 +594,15 @@ impl Catalogue {
             } => self.pixel,
             _ => self.small(),
         };
-        // The sans stands behind every other font, for letters it lacks.
-        let smooth = [look.face, Face::Sans].map(|face| self.smooth(face, look.weight));
-        squares
+        let squares = squares
             .iter()
-            .map(|(size, font)| (font, Face::Pixel, Some(*size)))
-            .chain(smooth.map(|(face, font)| (font, face, None)))
+            .map(|(size, font)| (font, Face::Pixel, Some(*size)));
+        // The sans stands behind every other font, for letters it lacks.
+        [look.face, Face::Sans]
+            .map(|face| self.smooth(face, look.weight))
+            .into_iter()
+            .map(|(face, font)| (font, face, None))
+            .chain(squares)
     }
 
     /// The fonts of squares for small lettering. What is as high as a larger

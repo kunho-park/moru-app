@@ -120,11 +120,7 @@ impl Remote<'_> {
         if limit > self.limit as u64 {
             return Err("its size exceeds the download limit".to_owned());
         }
-        let mut response = client
-            .get(address)
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut response = client.get(address).send().await.map_err(broken)?;
         if response.status() != StatusCode::OK {
             return Err(format!("HTTP {}", response.status()));
         }
@@ -140,7 +136,7 @@ impl Remote<'_> {
             return Err(too_long());
         }
         let mut bytes = Vec::with_capacity(length.or(self.size).unwrap_or(0) as usize);
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        while let Some(chunk) = response.chunk().await.map_err(broken)? {
             if (bytes.len() + chunk.len()) as u64 > limit {
                 return Err(too_long());
             }
@@ -155,6 +151,22 @@ impl Remote<'_> {
             return Err(format!("{} does not match", hash.name()));
         }
         Ok(bytes)
+    }
+}
+
+/// Why a request got nowhere. What a person can do something about has fixed
+/// words the app translates, like the causes in [`moru_core::cause`].
+fn broken(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        return "no answer in time".to_owned();
+    }
+    let mut cause: &dyn std::error::Error = &error;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    match error.is_connect() {
+        true => format!("no connection ({cause})"),
+        false => cause.to_string(),
     }
 }
 

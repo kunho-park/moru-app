@@ -256,16 +256,16 @@ fn only_letters_of_squares_need_the_largest_squares() {
         ("Galmuri11", Face::Pixel, Some(12.0)),
     ];
     let brush = names("ko_kr", look(Face::Brush, Weight::Regular));
-    assert_eq!(brush[..3], small);
-    assert_eq!(brush[3], ("East Sea Dokdo", Face::Brush, None));
+    assert_eq!(brush[0], ("East Sea Dokdo", Face::Brush, None));
+    assert_eq!(brush[2..], small);
     let pixel = names("ko_kr", look(Face::Pixel, Weight::Regular));
-    assert_eq!(pixel[..3], small);
-    // Once more for tilted lettering, which is drawn like any other.
-    assert_eq!(pixel[3], ("Galmuri14", Face::Pixel, Some(15.0)));
-    assert_eq!(pixel[4], ("Galmuri14", Face::Pixel, None));
+    // As it is for tilted lettering, which is drawn like any other.
+    assert_eq!(pixel[0], ("Galmuri14", Face::Pixel, None));
+    assert_eq!(pixel[2..5], small);
+    assert_eq!(pixel[5..], [("Galmuri14", Face::Pixel, Some(15.0))]);
     // Where it is the only one it has to do for small letters too.
     let thai = names("th_th", look(Face::Brush, Weight::Regular));
-    assert_eq!(thai[0], ("Unifont", Face::Pixel, Some(16.0)));
+    assert_eq!(thai[2..], [("Unifont", Face::Pixel, Some(16.0))]);
 }
 
 #[test]
@@ -406,6 +406,34 @@ fn a_look_says_which_of_its_fonts_is_not_here() {
     let none = Lettering::prepare(data.path(), "ja_jp", [], true, &|| false).unwrap();
     assert!(none.is_whole());
     assert!(Lettering::prepare(data.path(), "ja_jp", looks, false, &|| true).is_none());
+}
+
+#[test]
+fn a_look_does_without_what_another_font_makes_up_for() {
+    let without = |names: &[&str], face: Face| {
+        let catalogue = Catalogue::of("ko_kr");
+        let fonts = every_look().flat_map(|look| catalogue.fonts(look));
+        let missing = fonts.filter(|(font, ..)| names.contains(&font.name));
+        let short = Lettering {
+            fonts: Fonts::new(false),
+            catalogue,
+            missing: missing.map(|(font, ..)| (font, "gone".into())).collect(),
+        };
+        short.lacks(look(face, Weight::Bold))
+    };
+    let gone = |font: &str| Some(format!("the font {font} could not be fetched: gone"));
+    let small = ["Galmuri7", "Galmuri9", "Galmuri11"];
+    assert_eq!(without(&small[..2], Face::Brush), None);
+    assert_eq!(without(&small, Face::Brush), gone("Galmuri7"));
+    // Letters of squares have the largest left.
+    assert_eq!(without(&small, Face::Pixel), None);
+    assert_eq!(without(&["Galmuri14"], Face::Pixel), None);
+    assert_eq!(without(&["Pretendard"], Face::Brush), None);
+    assert_eq!(without(&["Pretendard"], Face::Sans), gone("Pretendard"));
+    assert_eq!(
+        without(&["Nanum Myeongjo"], Face::Blackletter),
+        gone("Nanum Myeongjo")
+    );
 }
 
 #[test]

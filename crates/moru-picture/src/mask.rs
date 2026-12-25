@@ -85,6 +85,12 @@ impl Mask {
         self.index(x, y).is_some_and(|at| self.on[at])
     }
 
+    /// Whether every pixel of another set is in this one.
+    pub fn covers(&self, other: &Mask) -> bool {
+        let has = |(x, y): (u32, u32)| self.has(x.into(), y.into());
+        self.is_near(other, 0) && other.pixels().all(has)
+    }
+
     fn around(&self, at: usize) -> impl Iterator<Item = usize> + use<> {
         let (width, height) = (self.width as i64, self.height as i64);
         let (x, y) = (at as i64 % width, at as i64 / width);

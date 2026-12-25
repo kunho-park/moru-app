@@ -1,7 +1,7 @@
 //! New letters in the place and the look of the old ones.
 
 use crate::draw::{Fit, bolder, draw};
-use crate::find::{Old, find, line_height};
+use crate::find::{Old, enough, find, line_height, reach};
 use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen};
 use crate::frame::Frame;
 use crate::near::Ground;
@@ -144,21 +144,20 @@ impl Boxes {
     /// The others less than `reach` away from one, as far as `which` says yes
     /// to whether they go.
     fn beside(&self, at: usize, reach: f32, which: impl Fn(bool) -> bool) -> Vec<Frame> {
-        let near =
-            |other: &usize| *other != at && self.frames[at].is_near(&self.frames[*other], reach);
-        let others = (0..self.frames.len()).filter(|other| which(self.goes[*other]));
-        others
-            .filter(near)
-            .map(|other| self.frames[other])
-            .collect()
+        let others = Frame::beside(&self.frames, at, reach);
+        let others = others.filter(|other| which(self.goes[*other]));
+        others.map(|other| self.frames[other]).collect()
     }
 }
 
 /// The old letters of every piece that goes, by its place among `pieces`,
 /// without those that are not where they were said to be.
 pub(crate) fn olds(image: &Image, pieces: &[Piece], boxes: &Boxes) -> Vec<(usize, Old)> {
-    let find = |at: usize| {
+    let mut left = enough(image);
+    let mut find = |at: usize| {
         let frame = &boxes.frames[at];
+        let line = line_height(&pieces[at], frame);
+        left = left.checked_sub(frame.area(reach(line), image))?;
         let going = boxes.beside(at, frame.height * 3.0, |goes| goes);
         let staying = boxes.beside(at, frame.height * 3.0, |goes| !goes);
         find(image, &pieces[at], frame, &going, &staying)
@@ -299,6 +298,8 @@ fn free(image: &Image, frame: &Frame, old: &Old, others: &[Frame], way: (f32, f3
         (0.0, _) => (frame.height / 2.0, frame.width / 2.0, frame.height * 0.8),
         _ => (frame.width / 2.0, frame.height / 2.0, frame.width * 2.5),
     };
+    // Along a side of thousands of pixels, not each needs a look.
+    let (step, stride) = ((half / 256.0).max(1.0), (side / 256.0).max(1.0));
     let mut far = 0.0;
     while far < most {
         let out = half + far + 2.0;
@@ -318,9 +319,9 @@ fn free(image: &Image, frame: &Frame, old: &Old, others: &[Frame], way: (f32, f3
             if others.iter().any(|other| other.holds(x, y, 1.0)) {
                 return far / 2.0;
             }
-            along += 1.0;
+            along += stride;
         }
-        far += 1.0;
+        far += step;
     }
     most
 }
@@ -386,7 +387,8 @@ fn best(
         return own;
     }
     let lines = ((space.height + space.up + space.down) / (SMALL * 1.15)) as usize;
-    let mut ways = Vec::from_iter(own.map(|fit| (fit.em, fit)));
+    // Only one is kept: with a long text each of them is large.
+    let mut best = own.map(|fit| (fit.em, fit));
     for count in 1..=lines.clamp(1, 12).max(space.lines) {
         if flat.wrap(count) != count {
             continue;
@@ -400,11 +402,11 @@ fn best(
         };
         // As many lines as before look like before.
         let worth = fit.em * if count == space.lines { 1.12 } else { 1.0 };
-        ways.push((worth, fit));
+        if best.as_ref().is_none_or(|(most, _)| worth >= *most) {
+            best = Some((worth, fit));
+        }
     }
-    ways.into_iter()
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, fit)| fit)
+    best.map(|(_, fit)| fit)
 }
 
 /// Letters somebody drew to fill a place.

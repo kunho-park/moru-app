@@ -16,7 +16,7 @@ use super::plan::{self, Left};
 use super::region;
 use super::resources::{is_own_font, with_letters};
 use super::save::{Reader, Save};
-use super::scan::{self, Kind, Piece, Scanned, Touched, beside, external_file, is_nbt};
+use super::scan::{self, Keeps, Kind, Piece, Scanned, Touched, beside, external_file, is_nbt};
 use super::text::{Answers, Unit};
 use super::visit::Found;
 use crate::archive;
@@ -352,7 +352,7 @@ fn document(
         path,
         version: save.version,
         id: touched.document.id(),
-        looks: false,
+        looks: Keeps::Nothing,
     };
     if !is_nbt(piece.kind) {
         return visit(&piece, bytes, answers, refuse);
@@ -382,7 +382,7 @@ fn region_file(
         path,
         version: save.version,
         id: touched.document.id(),
-        looks: false,
+        looks: Keeps::Nothing,
     };
     let unreadable = |error: io::Error| format!("{path}: {error}");
     let mut files = Vec::new();

@@ -7,8 +7,17 @@ use std::sync::Arc;
 
 use super::fonts::Fonts;
 use super::runs::{COLORS, Style, Value, argument};
+use super::said::LineAt;
 use super::{Line, Span};
 use crate::world::plan::RowId;
+
+/// Where words are from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Row(RowId),
+    /// The map's resource pack.
+    Line(LineAt),
+}
 
 /// How a letter looks, all told.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,7 +88,7 @@ impl Paint {
 /// What the letters of a piece have in common.
 struct Piece {
     paint: Paint,
-    row: Option<RowId>,
+    row: Option<Origin>,
     value: Option<Value>,
     /// Nobody knows how wide its letters are: it is in a font of the map's
     /// that can't be measured.
@@ -91,6 +100,10 @@ struct Letter {
     /// In a font that can't be measured, as wide as in the game's own.
     width: f32,
     piece: usize,
+}
+
+fn width_of(letters: &[Letter]) -> f32 {
+    letters.iter().fold(0.0, |all, letter| all + letter.width)
 }
 
 /// A text on its way to being lines.
@@ -111,7 +124,7 @@ impl<'f> Letters<'f> {
 
     /// Words of `row`, whose format codes start from `paint`. In a macro
     /// `$(name)` is what someone calls it with.
-    pub fn words(&mut self, text: &str, paint: &Paint, row: Option<RowId>, in_macro: bool) {
+    pub fn words(&mut self, text: &str, paint: &Paint, row: Option<Origin>, in_macro: bool) {
         let mut now = paint.clone();
         let mut rest = text;
         while !rest.is_empty() {
@@ -145,7 +158,7 @@ impl<'f> Letters<'f> {
     }
 
     /// `text` in one look: words of a row, or what stands for a value.
-    pub fn piece(&mut self, text: &str, paint: &Paint, row: Option<RowId>, value: Option<Value>) {
+    pub fn piece(&mut self, text: &str, paint: &Paint, row: Option<Origin>, value: Option<Value>) {
         if text.is_empty() {
             return;
         }
@@ -166,7 +179,7 @@ impl<'f> Letters<'f> {
 
     /// Pixels the letters of `range` take on one line.
     pub fn width(&self, range: Range<usize>) -> f32 {
-        self.letters[range].iter().map(|letter| letter.width).sum()
+        width_of(&self.letters[range])
     }
 
     /// Whether all of `range` can be measured.
@@ -217,24 +230,24 @@ impl<'f> Letters<'f> {
     pub fn line(
         &self,
         range: Range<usize>,
-        x: f32,
-        row_of: &mut dyn FnMut(RowId) -> usize,
+        x: Option<f32>,
+        row_of: &mut dyn FnMut(Origin) -> usize,
     ) -> Line {
-        let (spans, end) = self.spans(range, Some(x), row_of);
+        let known = self.is_known(range.clone());
         Line {
-            spans,
-            width: end.map(|end| end - x),
+            width: known.then(|| self.width(range.clone())),
+            spans: self.spans(range, x, row_of),
             cut: Vec::new(),
         }
     }
 
-    /// The spans of `range` from `x` on, and where they end.
+    /// The spans of `range` from `x` on.
     pub fn spans(
         &self,
         range: Range<usize>,
         mut x: Option<f32>,
-        row_of: &mut dyn FnMut(RowId) -> usize,
-    ) -> (Vec<Span>, Option<f32>) {
+        row_of: &mut dyn FnMut(Origin) -> usize,
+    ) -> Vec<Span> {
         let mut spans = Vec::new();
         for letters in self.letters[range].chunk_by(|a, b| a.piece == b.piece) {
             let Piece {
@@ -243,8 +256,7 @@ impl<'f> Letters<'f> {
                 value,
                 unknown,
             } = &self.pieces[letters[0].piece];
-            let width: f32 = letters.iter().map(|letter| letter.width).sum();
-            let width = x.filter(|_| !unknown).map(|_| width);
+            let width = (!unknown).then(|| width_of(letters));
             spans.push(Span {
                 text: letters.iter().map(|letter| letter.c).collect(),
                 color: format!("#{:06x}", paint.color),
@@ -261,7 +273,7 @@ impl<'f> Letters<'f> {
             });
             x = x.zip(width).map(|(x, width)| x + width);
         }
-        (spans, x)
+        spans
     }
 
     pub fn len(&self) -> usize {

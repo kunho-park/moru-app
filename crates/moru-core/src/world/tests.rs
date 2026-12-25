@@ -10,6 +10,7 @@ mod resources;
 mod sample;
 mod scenes;
 mod scores;
+mod screens;
 mod typed;
 
 use std::collections::BTreeMap;

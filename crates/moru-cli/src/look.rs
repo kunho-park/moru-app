@@ -1,7 +1,6 @@
 //! `moru map look`: how a map's texts look in the game, in boxes of plain
 //! text. What the game cuts is beside its box.
 
-use std::path::Path;
 use std::process::ExitCode;
 
 use moru_core::world::ROWS_ROOT;
@@ -11,13 +10,11 @@ use serde_json::json;
 /// Print the row `key` of `file` with the translation `text`. Without a key
 /// every row of the list, and without a list all of the map.
 pub fn run(
-    map: &Path,
-    file: Option<&str>,
-    key: Option<&str>,
+    looks: &mut Looks,
+    (file, key): (Option<&str>, Option<&str>),
     text: Option<&str>,
     as_json: bool,
 ) -> Result<ExitCode, String> {
-    let mut looks = Looks::open(map)?;
     let file = file.map(
         |file| match file.starts_with(ROWS_ROOT) || file.contains("!/") {
             true => file.to_owned(),
@@ -31,7 +28,7 @@ pub fn run(
         .map(|(path, key, _)| (path.to_owned(), key.to_owned()))
         .collect();
     if rows.is_empty() {
-        return Err(format!("{} has no such row", map.display()));
+        return Err("the map has no such row".to_owned());
     }
     let mut shown = Vec::with_capacity(rows.len());
     for (path, own) in &rows {
@@ -130,6 +127,9 @@ fn show(look: &Look) {
         Look::Sidebar { title, entries, .. } => {
             let entry = |Entry { name, score }: &Entry| {
                 let mut line = name.clone();
+                if let Some(last) = line.spans.last_mut().filter(|_| score.is_some()) {
+                    last.text.push_str("  ");
+                }
                 line.spans
                     .extend(score.iter().flat_map(|score| score.spans.clone()));
                 line

@@ -17,7 +17,7 @@ fn looks(world: &World, file: &str, key: &str, texts: &[(&str, &str, &str)]) -> 
         let own = texts.find(|(file, own, _)| list(file) == path && *own == key);
         own.map(|(.., text)| *text)
     };
-    let mut open = Looks::open(&world.root).unwrap();
+    let mut open = Looks::open(&world.root, "en_us", "ko_kr").unwrap();
     let look = open.of(&list(file), key, &translated).unwrap();
     look.unwrap_or_else(|| panic!("no row {file}#{key}")).places
 }
@@ -258,7 +258,7 @@ fn text_of(spans: &[Span]) -> &str {
 #[test]
 fn two_rows_of_one_side_are_told_apart() {
     let world = quay();
-    let rows = Looks::open(&world.root).unwrap();
+    let rows = Looks::open(&world.root, "en_us", "ko_kr").unwrap();
     let keys: Vec<String> = rows
         .rows()
         .filter(|(_, key, _)| key.starts_with("5_64_3"))

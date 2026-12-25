@@ -4,6 +4,7 @@
 //! https://minecraft.wiki/w/Commands
 
 use super::document::{At, Text};
+use super::look::sketch::Frame;
 use super::place::{Cuboid, Order, Spot, Started, Step, Thing, brief, option, ticks};
 use super::scores::Does;
 use super::slots::{Slot, Use};
@@ -197,12 +198,12 @@ impl Visitor<'_> {
             }
             "bossbar" => match args.word()? {
                 "add" => {
-                    args.skip(1)?;
+                    self.of_bar(args.word()?);
                     self.order().name = "bossbar";
                     self.component_argument(args.rest(), name)
                 }
                 "set" => {
-                    args.skip(1)?;
+                    self.of_bar(args.word()?);
                     if args.word()? == "name" {
                         self.order().name = "bossbar";
                         self.component_argument(args.rest(), name)
@@ -1219,9 +1220,10 @@ impl Visitor<'_> {
                 args.skip(1)?;
                 match args.word()? {
                     "displayname" => self.component_argument(args.rest(), "objective"),
-                    "numberformat" if args.word()? == "fixed" => {
-                        self.component_argument(args.rest(), "score")
-                    }
+                    "numberformat" if args.word()? == "fixed" => self.framed(
+                        || Frame::Number,
+                        |visitor| visitor.component_argument(args.rest(), "score"),
+                    ),
                     _ => Ok(()),
                 }
             }
@@ -1245,9 +1247,10 @@ impl Visitor<'_> {
                 self.score(&mut args, if names { Does::Covers } else { Does::Asks })?;
                 match kind {
                     "name" => self.component_argument(args.rest(), "score"),
-                    "numberformat" if args.word()? == "fixed" => {
-                        self.component_argument(args.rest(), "score")
-                    }
+                    "numberformat" if args.word()? == "fixed" => self.framed(
+                        || Frame::Number,
+                        |visitor| visitor.component_argument(args.rest(), "score"),
+                    ),
                     _ => Ok(()),
                 }
             }

@@ -868,6 +868,11 @@ impl Plan {
         self.rows.iter().position(|row| *row == (lane, index))
     }
 
+    /// The row of a name on the sidebar.
+    pub fn scored(&self, name: &str) -> Option<RowId> {
+        self.scores.0.get(name).copied()
+    }
+
     /// The row each piece of `unit` is from where it stands at `place`, line
     /// by line and in the order `answer` gives them. `loose` as in
     /// [`Answers::of`].

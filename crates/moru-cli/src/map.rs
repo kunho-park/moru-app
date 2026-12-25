@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use moru_core::cause::at;
 use moru_core::scanner::Scanner;
+use moru_core::world::look::Looks;
 use moru_core::world::{patch, pictures};
 use moru_runtime::pictures::FontShelf;
 use moru_translate::job::JobDir;
@@ -51,6 +52,13 @@ pub enum MapCommand {
         /// Its translation.
         #[arg(long, requires = "key")]
         text: Option<String>,
+        /// Source locale (xx_yy).
+        #[arg(long, default_value = "en_us")]
+        source: String,
+        /// Target locale, in which the game says its own words around the
+        /// translation.
+        #[arg(long, default_value = "ko_kr")]
+        target: String,
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
@@ -88,8 +96,14 @@ pub fn run(command: MapCommand) -> Result<ExitCode, String> {
             file,
             key,
             text,
+            source,
+            target,
             json,
-        } => crate::look::run(&map, file.as_deref(), key.as_deref(), text.as_deref(), json),
+        } => {
+            let mut looks = Looks::open(&map, &source, &target)?;
+            let row = (file.as_deref(), key.as_deref());
+            crate::look::run(&mut looks, row, text.as_deref(), json)
+        }
         MapCommand::Patch {
             job,
             data_dir: data,

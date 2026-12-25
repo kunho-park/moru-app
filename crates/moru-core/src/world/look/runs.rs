@@ -87,6 +87,18 @@ impl Runs {
         }
     }
 
+    /// What the map puts there by functions of its own.
+    pub fn filled(name: &str) -> Self {
+        Runs {
+            shown: vec![Run {
+                said: value(ValueKind::Argument, name),
+                style: Style::default(),
+                at: 0,
+            }],
+            hovers: Vec::new(),
+        }
+    }
+
     /// Those of a component that has no more than `room` others around the
     /// innermost.
     pub fn of<N: Node>(component: N, room: usize) -> Parse<Self> {
@@ -262,6 +274,11 @@ fn content<N: Node>(
 }
 
 impl Style {
+    /// What `object` says itself.
+    pub fn of<N: Node>(object: N) -> Parse<Self> {
+        Style::default().within(object)
+    }
+
     /// Of what is in `object`, which is in something of this style.
     fn within<N: Node>(&self, object: N) -> Parse<Self> {
         let [
@@ -346,7 +363,7 @@ pub(super) const COLORS: [(&str, u32); 16] = [
     ("white", 0xff_ffff),
 ];
 
-fn color_of(name: &str) -> Option<u32> {
+pub(super) fn color_of(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
         return u32::from_str_radix(hex, 16)
             .ok()

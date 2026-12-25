@@ -318,3 +318,48 @@ async fn a_run_out_of_quota_keeps_what_it_read() {
     assert_eq!(kept.read.keys().collect::<Vec<_>>(), ["aa"]);
     assert_eq!(kept.unread, ["bb"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_takes_no_pictures_is_asked_a_few_times_and_the_job_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let drawn: Vec<Drawn> = (0..9).map(|n| picture(&format!("p{n}"), true)).collect();
+    let refusals = [
+        (Some(500), "Internal server error"),
+        (Some(400), "image input is not supported"),
+        (Some(404), "No endpoints found that support image input"),
+        (Some(413), "Request Entity Too Large"),
+    ];
+    for (n, (status, said)) in refusals.into_iter().enumerate() {
+        let mut job = job(dir.path(), &format!("refused-{n}"));
+        job.record.options.max_concurrent = 2;
+        let model = eye(move |_| Reply::error(status, said));
+        let read = look(&job, &drawn, None, &model).await;
+        let read = read.unwrap_or_else(|pause| panic!("{said}: {pause:?}"));
+        assert_eq!((read.read.len(), read.unread.len()), (0, 9), "{said}");
+        let asked = model.requests().len();
+        assert!(
+            (GIVE_UP_AFTER..=GIVE_UP_AFTER + 1).contains(&asked),
+            "{said}: {asked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pictures_that_say_nothing_do_not_end_the_reading_of_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path(), "some");
+    job.record.options.max_concurrent = 1;
+    let drawn: Vec<Drawn> = (0..9).map(|n| picture(&format!("p{n}"), true)).collect();
+    // Every third can be read.
+    let asked = Mutex::new(0);
+    let model = eye(move |_| {
+        let mut asked = asked.lock().unwrap();
+        *asked += 1;
+        match *asked % 5 {
+            0 => answer(&[piece("Grain", thousandths())]),
+            _ => Reply::text("no idea"),
+        }
+    });
+    let read = look(&job, &drawn, None, &model).await.unwrap();
+    assert_eq!((read.read.len(), read.unread.len()), (3, 6));
+}

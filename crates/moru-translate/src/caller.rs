@@ -89,10 +89,12 @@ impl<'a> Caller<'a> {
     /// One answer. `Err` when this call gave none and another may; `None`
     /// when the job stopped first.
     pub async fn ask(&self, messages: &Messages) -> Option<Result<String, String>> {
-        self.answered(&self.request(messages)).await
+        self.answered(&self.request(messages), false).await
     }
 
-    /// [`Self::ask`] about `picture`, for a model that sees.
+    /// [`Self::ask`] about `picture`, for a model that sees. A server that
+    /// answers with nothing but errors may take words all the same, so it
+    /// doesn't stop the job.
     pub async fn ask_about(
         &self,
         messages: &Messages,
@@ -101,14 +103,14 @@ impl<'a> Caller<'a> {
         let mut request = self.request(messages);
         let parts = vec![Part::Text(messages.user.clone()), picture.clone()];
         request.messages = vec![Message::User(UserContent::Parts(parts))];
-        self.answered(&request).await
+        self.answered(&request, true).await
     }
 
     fn request(&self, messages: &Messages) -> Request {
         model::request(&self.model_id, messages, &self.job.record.id)
     }
 
-    async fn answered(&self, request: &Request) -> Option<Result<String, String>> {
+    async fn answered(&self, request: &Request, seen: bool) -> Option<Result<String, String>> {
         let mut passed = self.limiter.passed();
         loop {
             match self.sent(request).await? {
@@ -121,6 +123,7 @@ impl<'a> Caller<'a> {
                     let (wait, alone) = match dropped {
                         Dropped::Alone(wait) => (wait, true),
                         Dropped::WithTheRest(wait) => (wait, false),
+                        Dropped::Pause(_) if seen && reached => return Some(Err(message)),
                         Dropped::Pause(pause) => {
                             self.stop_for(pause);
                             return None;

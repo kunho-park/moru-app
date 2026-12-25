@@ -1,0 +1,177 @@
+{
+	"scenario": {
+		"provider": "openai-codex",
+		"model": "gpt-6-luna",
+		"context": {
+			"systemPrompt": [
+				"You read the words in pictures of Minecraft."
+			],
+			"messages": [
+				{
+					"role": "user",
+					"timestamp": 0,
+					"content": [
+						{
+							"type": "text",
+							"text": "Which of the numbered pictures have words in them? Answer as {\"words\": [1]}."
+						},
+						{
+							"type": "image",
+							"data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAHUlEQVR42mMQsamAow9IAJc4wyDUQIwiZPFBqAEACtjmARf7LuQAAAAASUVORK5CYII=",
+							"mimeType": "image/png"
+						}
+					]
+				}
+			]
+		},
+		"options": {
+			"apiKey": "aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0X21vcnUifX0.bbb",
+			"sessionId": "moru-session-0001",
+			"reasoning": "low"
+		},
+		"response": {
+			"status": 200,
+			"body": "event: response.created\ndata: {\"type\": \"response.created\", \"response\": {\"id\": \"resp_c1\", \"status\": \"in_progress\"}}\n\nevent: response.output_item.added\ndata: {\"type\": \"response.output_item.added\", \"output_index\": 0, \"item\": {\"id\": \"rs_1\", \"type\": \"reasoning\", \"summary\": []}}\n\nevent: response.reasoning_summary_part.added\ndata: {\"type\": \"response.reasoning_summary_part.added\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"part\": {\"type\": \"summary_text\", \"text\": \"\"}}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\": \"response.reasoning_summary_text.delta\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"delta\": \"Easy.\"}\n\nevent: response.reasoning_summary_part.done\ndata: {\"type\": \"response.reasoning_summary_part.done\", \"output_index\": 0, \"item_id\": \"rs_1\", \"summary_index\": 0, \"part\": {\"type\": \"summary_text\", \"text\": \"Easy.\"}}\n\nevent: response.output_item.done\ndata: {\"type\": \"response.output_item.done\", \"output_index\": 0, \"item\": {\"id\": \"rs_1\", \"type\": \"reasoning\", \"encrypted_content\": \"enc\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"Easy.\"}]}}\n\nevent: response.output_item.added\ndata: {\"type\": \"response.output_item.added\", \"output_index\": 1, \"item\": {\"id\": \"msg_1\", \"type\": \"message\", \"role\": \"assistant\", \"status\": \"in_progress\", \"content\": []}}\n\nevent: response.output_text.delta\ndata: {\"type\": \"response.output_text.delta\", \"output_index\": 1, \"item_id\": \"msg_1\", \"content_index\": 0, \"delta\": \"다이아몬드 검\"}\n\nevent: response.output_item.done\ndata: {\"type\": \"response.output_item.done\", \"output_index\": 1, \"item\": {\"id\": \"msg_1\", \"type\": \"message\", \"role\": \"assistant\", \"status\": \"completed\", \"content\": [{\"type\": \"output_text\", \"text\": \"다이아몬드 검\", \"annotations\": []}]}}\n\nevent: response.done\ndata: {\"type\": \"response.done\", \"response\": {\"id\": \"resp_c1\", \"status\": \"completed\", \"usage\": {\"input_tokens\": 300, \"input_tokens_details\": {\"cached_tokens\": 0}, \"output_tokens\": 20, \"output_tokens_details\": {\"reasoning_tokens\": 5}, \"total_tokens\": 320}}}\n\n"
+		}
+	},
+	"expect": {
+		"request": {
+			"method": "POST",
+			"url": "https://chatgpt.com/backend-api/codex/responses",
+			"headers": {
+				"accept": "text/event-stream",
+				"authorization": "Bearer aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOiB7ImNoYXRncHRfYWNjb3VudF9pZCI6ICJhY2N0X21vcnUifX0.bbb",
+				"chatgpt-account-id": "acct_moru",
+				"content-type": "application/json",
+				"originator": "omp",
+				"session-id": "moru-session-0001",
+				"version": "0.172.0",
+				"x-client-request-id": "moru-session-0001"
+			},
+			"body": {
+				"model": "gpt-6-luna",
+				"stream": true,
+				"input": [
+					{
+						"id": "msg_0b087dca-4fe0-54c1-9b1b-0ab52cf2e280",
+						"type": "message",
+						"role": "developer",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "You read the words in pictures of Minecraft."
+							}
+						],
+						"internal_chat_message_metadata_passthrough": {
+							"content_item_kinds": [
+								"model.base_instructions"
+							]
+						}
+					},
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "Which of the numbered pictures have words in them? Answer as {\"words\": [1]}."
+							},
+							{
+								"type": "input_image",
+								"detail": "auto",
+								"image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAHUlEQVR42mMQsamAow9IAJc4wyDUQIwiZPFBqAEACtjmARf7LuQAAAAASUVORK5CYII="
+							}
+						]
+					}
+				],
+				"prompt_cache_key": "moru-session-0001",
+				"store": false,
+				"reasoning": {
+					"effort": "low",
+					"summary": "auto"
+				},
+				"include": [
+					"reasoning.encrypted_content"
+				],
+				"client_metadata": {
+					"x-codex-installation-id": "0c1eb7e9-0aae-48a7-8456-ce2c0ba357e9",
+					"session_id": "moru-session-0001",
+					"thread_id": "ae8827f1-2e5d-408a-8411-e0571a7edb7f",
+					"x-codex-window-id": "571fb6a9-d728-43ce-b414-c616b2a0b77a",
+					"turn_id": "05c65850-b64b-4c2d-a8e8-6f8cb13d576e",
+					"x-codex-turn-metadata": "{\"installation_id\":\"0c1eb7e9-0aae-48a7-8456-ce2c0ba357e9\",\"session_id\":\"moru-session-0001\",\"thread_id\":\"ae8827f1-2e5d-408a-8411-e0571a7edb7f\",\"turn_id\":\"05c65850-b64b-4c2d-a8e8-6f8cb13d576e\",\"window_id\":\"571fb6a9-d728-43ce-b414-c616b2a0b77a\",\"request_kind\":\"turn\",\"turn_started_at_unix_ms\":0}"
+				}
+			}
+		},
+		"events": [
+			{
+				"type": "start"
+			},
+			{
+				"type": "thinking_start",
+				"index": 0
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "Easy."
+			},
+			{
+				"type": "thinking_delta",
+				"index": 0,
+				"delta": "\n\n"
+			},
+			{
+				"type": "thinking_end",
+				"index": 0,
+				"content": "Easy."
+			},
+			{
+				"type": "text_start",
+				"index": 1
+			},
+			{
+				"type": "text_delta",
+				"index": 1,
+				"delta": "다이아몬드 검"
+			},
+			{
+				"type": "text_end",
+				"index": 1,
+				"content": "다이아몬드 검"
+			},
+			{
+				"type": "done",
+				"reason": "stop",
+				"message": {
+					"stopReason": "stop",
+					"content": [
+						{
+							"type": "thinking",
+							"thinking": "Easy.",
+							"signature": "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"enc\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Easy.\"}]}"
+						},
+						{
+							"type": "text",
+							"text": "다이아몬드 검"
+						}
+					],
+					"usage": {
+						"input": 300,
+						"output": 20,
+						"cacheRead": 0,
+						"cacheWrite": 0,
+						"totalTokens": 320,
+						"cost": {
+							"input": 0.000030000000000000004,
+							"output": 0.000009999999999999999,
+							"cacheRead": 0,
+							"cacheWrite": 0,
+							"total": 0.00004
+						}
+					},
+					"responseId": "resp_c1"
+				}
+			}
+		]
+	}
+}

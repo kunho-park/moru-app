@@ -126,7 +126,21 @@ impl Near {
         };
         match usual(&solid) {
             Some((colour, count)) if count > open.len() => Some((Ground::Flat(colour), count)),
-            _ => usual(&open).map(|(colour, _)| (Ground::Clear(colour), open.len())),
+            // Glass is the same all over. Where a good part is nothing at all,
+            // the rest is a glow or a shadow that ends there.
+            _ => {
+                let nothing: Vec<usize> = open
+                    .iter()
+                    .copied()
+                    .filter(|at| self.is_open(*at))
+                    .collect();
+                let behind = if nothing.len() * 5 > open.len() {
+                    &nothing
+                } else {
+                    &open
+                };
+                usual(behind).map(|(colour, _)| (Ground::Clear(colour), open.len()))
+            }
         }
     }
 
@@ -295,7 +309,8 @@ impl Near {
         among: impl Iterator<Item = usize> + Clone,
     ) -> Option<[u8; 3]> {
         let wanted = Lab::of(read.0);
-        [0.03, 0.08, 0.14, 0.2, 0.3].into_iter().find_map(|reach| {
+        let reaches = [0.03, 0.05, 0.08, 0.14, 0.2, 0.3];
+        reaches.into_iter().find_map(|reach| {
             let close = among.clone();
             let close = close.filter(|at| self.labs[*at].distance(wanted) < reach);
             let close: Vec<usize> = close.collect();

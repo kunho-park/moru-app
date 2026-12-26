@@ -2,16 +2,17 @@
 
 use std::collections::HashSet;
 
-use crate::doubt::{Doubt, contrast, is_cut};
+use crate::doubt::{Doubt, contrast, is_cut, is_other};
 use crate::draw::{Fit, bolder, draw};
 use crate::find::{Old, enough, find, line_height, reach};
 use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen, is_wide};
 use crate::frame::Frame;
 use crate::label::{self, Base};
+use crate::line::{self, Close, Moved, Part};
 use crate::mask::Mask;
 use crate::near::Ground;
 use crate::{
-    Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, block, fill, is_same,
+    Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, alone, block, fill, is_same,
 };
 
 /// Below this many pixels a letter is hard to read where pixels show.
@@ -74,6 +75,7 @@ pub(crate) fn redraw(
             (true, None) => Pixels::Art,
         },
         boxes: Boxes::of(image, &pieces, labels),
+        blocks: blocks.of.clone(),
         pieces,
         words: Vec::new(),
         texts,
@@ -148,6 +150,8 @@ struct Set<'a> {
     canvas: &'a Canvas<'a>,
     pixels: Pixels,
     pieces: Vec<Piece>,
+    /// Which of them are read as one.
+    blocks: Vec<usize>,
     texts: Vec<Option<String>>,
     boxes: Boxes,
     words: Vec<Vec<Words>>,
@@ -187,12 +191,19 @@ impl Set<'_> {
         if !stay.is_empty() {
             return Err(stay);
         }
-        olds.iter()
-            .for_each(|(at, old)| self.measure_face(*at, old));
+        olds.iter().for_each(|(at, old)| self.measure(*at, old));
         let lists = self.lists(&olds);
         let mut ready: Vec<Ready> = Vec::with_capacity(olds.len());
         for ((at, old), list) in olds.into_iter().zip(lists) {
-            let space = Space::of(image, &self.boxes, at, &old, &list, &self.pieces[at]);
+            let space = Space::of(
+                image,
+                self.pixels,
+                &self.boxes,
+                at,
+                &old,
+                &list,
+                &self.pieces[at],
+            );
             match self.fit(at, &space, None) {
                 Some(fit) => ready.push(Ready {
                     at,
@@ -206,7 +217,8 @@ impl Set<'_> {
         if !stay.is_empty() {
             return Err(stay);
         }
-        for (size, one) in sizes(&self.pieces, &ready).into_iter().zip(&mut ready) {
+        let sizes = sizes(&self.pieces, &self.blocks, &ready);
+        for (size, one) in sizes.into_iter().zip(&mut ready) {
             if (one.fit.em > size.0 * 1.01 || one.fit.squares != size.1)
                 && let Some(alike) = self.fit(one.at, &one.space, Some(size))
             {
@@ -214,19 +226,117 @@ impl Set<'_> {
             }
         }
         level(&self.pieces, &mut ready);
-        self.draw(&ready)
+        let moved = self.close_lines(&mut ready)?;
+        self.draw(&ready, &moved)
+    }
+
+    /// Bring what is beside new words up to them. Where a name stays and that
+    /// can't be done, they stay as well: a line with a hole looks broken.
+    fn close_lines(&self, ready: &mut [Ready]) -> Result<Vec<Moved>, Became> {
+        let (image, frames) = (self.canvas.image, &self.boxes.frames);
+        let stays: Vec<bool> = self.texts.iter().map(Option::is_none).collect();
+        let is_name =
+            |at: &usize| stays[*at] && matches!(self.pieces[*at].role, Role::Name | Role::Title);
+        let (mut moved, mut stay, mut seen) = (Vec::new(), Became::new(), HashSet::new());
+        for first in 0..ready.len() {
+            let line = line::of(&self.pieces, frames, &stays, ready[first].at);
+            if line.len() < 2 || !seen.insert(line[0]) {
+                continue;
+            }
+            let set = |at: &usize| ready.iter().position(|one| one.at == *at);
+            let kept: Vec<Option<Old>> = line
+                .iter()
+                .map(|at| {
+                    if set(at).is_some() {
+                        None
+                    } else {
+                        self.kept(*at)
+                    }
+                })
+                .collect();
+            let parts = line.iter().zip(&kept).map(|(at, kept)| {
+                let set = set(at).map(|n| &ready[n]);
+                Some(Part {
+                    old: kept.as_ref().or(set.map(|one| &one.old))?,
+                    frame: &frames[*at],
+                    fit: set.map(|one| &one.fit),
+                })
+            });
+            let parts: Option<Vec<Part>> = parts.collect();
+            let close = parts.map_or(Close::Unsure, |parts| line::close(image, &parts));
+            let beside: Vec<usize> = line
+                .iter()
+                .copied()
+                .filter(|at| set(at).is_some())
+                .collect();
+            match close {
+                Close::Is => {}
+                Close::Unsure if line.iter().any(is_name) => {
+                    stay.extend(beside.into_iter().map(|at| (at, Outcome::Beside)));
+                }
+                Close::Unsure => {}
+                Close::By(by) => {
+                    for ((at, by), kept) in line.iter().zip(by).zip(kept) {
+                        match (kept, ready.iter_mut().find(|one| one.at == *at)) {
+                            (Some(old), _) => moved.push(Moved {
+                                old,
+                                by: by.round() as i64,
+                                beside: beside.clone(),
+                            }),
+                            (None, Some(one)) => {
+                                one.fit.starts.iter_mut().for_each(|(x, _)| *x += by);
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                }
+            }
+        }
+        if stay.is_empty() {
+            Ok(moved)
+        } else {
+            Err(stay)
+        }
+    }
+
+    /// The letters of a piece that stays.
+    fn kept(&self, at: usize) -> Option<Old> {
+        let (boxes, piece) = (&self.boxes, &self.pieces[at]);
+        let frame = &boxes.frames[at];
+        let others = boxes.beside(at, frame.height * 3.0, |_| true);
+        find(
+            self.canvas.image,
+            piece,
+            boxes.labels[at].as_ref(),
+            frame,
+            &[],
+            &others,
+        )
     }
 
     /// Take the face and the weight the old letters have by their strokes, if
     /// somebody told others. Most of a thin line is only half of it, and can't
     /// be measured.
-    fn measure_face(&mut self, at: usize, old: &Old) {
+    fn measure(&mut self, at: usize, old: &Old) {
         let piece = &mut self.pieces[at];
+        // A title in the middle of its picture is no line of a text, which
+        // begins at the left.
+        let wide = self.canvas.image.width as f32;
+        let is_middle = (self.boxes.frames[at].x * 2.0 - wide).abs() < wide * 0.06;
+        if old.is_alone && is_middle && piece.text.lines().count() == 1 {
+            piece.align = Align::Center;
+        }
         let (told, fat) = ((piece.face, piece.weight), old.stroke / old.tall);
         if old.stroke < 2.5 {
             return;
         }
+        // On a map in the game everything is of squares. Elsewhere those of a
+        // title may be so large that a syllable of them would be thin.
+        let is_large = old.tall >= 24.0 && fat >= if old.is_alone { 0.17 } else { 0.22 };
+        let is_smooth = self.pixels != Pixels::Coarse && (!old.is_squared || is_large);
         piece.face = match piece.face {
+            Face::Pixel if is_smooth && fat >= 0.17 => Face::Block,
+            Face::Pixel if is_smooth => Face::Sans,
             Face::Block if fat < 0.17 => Face::Sans,
             face => face,
         };
@@ -263,19 +373,43 @@ impl Set<'_> {
     }
 
     /// Take the old letters out and draw the new ones, and look at both.
-    fn draw(&self, ready: &[Ready]) -> Result<(Image, Became), Became> {
+    fn draw(&self, ready: &[Ready], moved: &[Moved]) -> Result<(Image, Became), Became> {
         let Canvas { image, nearest, .. } = *self.canvas;
         // All of the old goes before any of the new comes, which may reach
         // into the next piece's place.
         let mut out = image.clone();
-        let olds: Vec<&Old> = ready.iter().map(|ready| &ready.old).collect();
-        fill::clear(&mut out, &olds, self.canvas.plate);
-        let still = ready.iter().filter(|Ready { old, .. }| {
-            old.is_in(&out) || is_cut(image, &out, &old.mask, old.letters.count())
+        let olds = ready.iter().map(|ready| &ready.old);
+        let olds: Vec<&Old> = olds.chain(moved.iter().map(|moved| &moved.old)).collect();
+        fill::clear(
+            &mut out,
+            &olds,
+            self.canvas.plate,
+            self.pixels == Pixels::Fine,
+        );
+        let still = ready.iter().filter(|Ready { at, old, .. }| {
+            let told = &self.pieces[*at];
+            old.is_in(&out)
+                || is_cut(image, &out, &old.mask, old.letters.count())
+                || is_other(image, &out, old, [told.outline, told.depth])
         });
-        let still: Became = still.map(|ready| (ready.at, Outcome::Unclear)).collect();
+        let still = still.map(|ready| (ready.at, Outcome::Unclear));
+        let cut = moved
+            .iter()
+            .filter(|Moved { old, .. }| is_cut(image, &out, &old.mask, old.letters.count()));
+        let cut = cut
+            .flat_map(|moved| &moved.beside)
+            .map(|at| (*at, Outcome::Beside));
+        let still: Became = still.chain(cut).collect();
         if !still.is_empty() {
             return Err(still);
+        }
+        for Moved { old, by, .. } in moved {
+            for (x, y) in old.mask.pixels() {
+                let to = u32::try_from(i64::from(x) + by).ok();
+                if let Some(to) = to.filter(|to| *to < out.width) {
+                    *out.at_mut(to, y) = image.at(x, y);
+                }
+            }
         }
         let (all, seen) = ([0, 0, image.width, image.height], image.seen());
         let mut parts: Vec<Mask> = Vec::with_capacity(ready.len());
@@ -291,6 +425,7 @@ impl Set<'_> {
                 &self.boxes.frames[*at],
                 edge,
                 whole,
+                self.pixels == Pixels::Coarse,
             ));
         }
         if let Some(nearest) = nearest {
@@ -370,6 +505,12 @@ pub(crate) fn olds(image: &Image, pieces: &[Piece], boxes: &Boxes) -> Vec<(usize
     let going = (0..pieces.len()).filter(|at| boxes.goes[*at]);
     let mut olds: Vec<(usize, Old)> = going.filter_map(|at| Some((at, find(at)?))).collect();
     even(pieces, &mut olds);
+    if let ([piece], [frame]) = (pieces, &boxes.frames[..])
+        && let Some(all) = alone::title(image, frame, line_height(piece, frame))
+        && let Some((at, old)) = olds.pop()
+    {
+        olds.push((at, alone::whole(image, frame, old, all)));
+    }
     olds
 }
 
@@ -455,8 +596,9 @@ struct Space {
     capital: f32,
     whole: f32,
     middle: f32,
-    /// How wide the old strokes are.
+    /// How wide the old strokes are, and whether they are made of squares.
     stroke: f32,
+    is_squared: bool,
     lines: usize,
     is_listed: bool,
 }
@@ -465,6 +607,7 @@ impl Space {
     /// `list` are the boxes of the other lines of a list this one is in.
     fn of(
         image: &Image,
+        pixels: Pixels,
         boxes: &Boxes,
         at: usize,
         old: &Old,
@@ -476,7 +619,10 @@ impl Space {
         let around = (outline + dx.abs(), outline + dy.abs());
         let frame = &boxes.frames[at];
         let others = boxes.beside(at, frame.width * 3.0, |_| true);
-        let free = |x: f32, y: f32| free(image, frame, old, (&others, list), (x, y));
+        // Letters keep away from what is drawn beside them, but on a map they
+        // need every pixel there is.
+        let share = if pixels == Pixels::Coarse { 1.0 } else { 0.6 };
+        let free = |x: f32, y: f32| free(image, frame, old, (&others, list), (x, y), share);
         // No line anybody read is less than three pixels high.
         let most = (old.whole / 3.0).max(1.0) as usize;
         Space {
@@ -490,6 +636,7 @@ impl Space {
             whole: old.whole,
             middle: old.middle,
             stroke: old.stroke,
+            is_squared: old.is_squared && piece.face != Face::Block,
             lines: piece.text.lines().count().clamp(1, most),
             is_listed: !list.is_empty(),
         }
@@ -518,13 +665,15 @@ impl Space {
 }
 
 /// How far beyond the box to one side there is nothing but its ground.
-/// `others` are the boxes around it and, once more, those of its list.
+/// `others` are the boxes around it and, once more, those of its list, and
+/// `share` is how much of the way to a drawing counts.
 fn free(
     image: &Image,
     frame: &Frame,
     old: &Old,
     (others, list): (&[Frame], &[Frame]),
     way: (f32, f32),
+    share: f32,
 ) -> f32 {
     let same = |x: u32, y: u32| match old.ground {
         Ground::Clear(_) => image.at(x, y)[3] < 128,
@@ -562,8 +711,11 @@ fn free(
             {
                 return (frame.below(next).abs() / 2.0).min(most);
             }
-            if !inside || !same(x as u32, y as u32) {
-                return far;
+            if !inside {
+                return (far - frame.height * 0.2 * (1.0 - share)).max(0.0);
+            }
+            if !same(x as u32, y as u32) {
+                return far * share;
             }
             // What is beside it may need some of the room as well.
             let (x, y) = (x as u32, y as u32);
@@ -600,7 +752,7 @@ fn fit(
     let smooth = smooth.first_mut().and_then(&mut best);
     // Squares stay sharp where a drawn letter blurs, and lettering made of
     // squares wants them at any size.
-    let made = piece.face == Face::Pixel || pixels == Pixels::Art;
+    let made = piece.face == Face::Pixel || pixels == Pixels::Art && space.is_squared;
     if !made && smooth.as_ref().is_some_and(|fit| fit.em >= 11.5) {
         return smooth;
     }
@@ -712,11 +864,19 @@ fn set(
     let one = foot - top;
     let wide = lines.iter().map(|line| line.width).fold(1.0, f32::max);
     // A syllable of many strokes needs to be higher than a capital was, and
-    // fewer lines leave each more of the place.
+    // fewer lines leave each more of the place. A paragraph stays as large as
+    // what is around it.
     let tall = if shaped.wide { 1.2 } else { 1.0 };
     let unstacked = space.is_stack(piece) && lines.len() < space.lines;
     let fewer = space.lines as f32 / lines.len() as f32;
-    let fewer = fewer.clamp(1.0, if unstacked { 2.0 } else { 1.4 });
+    let fewer = fewer.clamp(
+        1.0,
+        match space.lines {
+            _ if unstacked => 2.0,
+            ..=2 => 1.4,
+            _ => 1.1,
+        },
+    );
     let mut high = space.capital * tall * fewer / one;
     // Whoever is far from a map sees only some of its pixels, and thin
     // letters fall apart. Squares as wide as the old strokes do not.
@@ -728,7 +888,8 @@ fn set(
     let title = display(piece.face);
     if title {
         let empty = 1.0 - wide * high / space.width;
-        high *= 1.0 + 0.6 * (empty - 0.2).clamp(0.0, 0.5);
+        let much = if pixels == Pixels::Coarse { 0.6 } else { 0.3 };
+        high *= 1.0 + much * (empty - 0.2).clamp(0.0, 0.5);
     }
     // A map in the game is seen from afar.
     let least = if pixels == Pixels::Coarse { 12.0 } else { 0.0 } / size;
@@ -893,19 +1054,24 @@ fn even(pieces: &[Piece], olds: &mut [(usize, Old)]) {
 }
 
 /// Pieces of one look get the size and the squares, if any, of the smallest of
-/// them, unless that one is far smaller than the rest.
-fn sizes(pieces: &[Piece], ready: &[Ready]) -> Vec<(f32, Option<f32>)> {
+/// them. One that is far smaller than the rest only counts for those it is
+/// read with, and only as long as they can still be read.
+fn sizes(pieces: &[Piece], blocks: &[usize], ready: &[Ready]) -> Vec<(f32, Option<f32>)> {
     ready
         .iter()
         .map(|this| {
             let alike = ready
                 .iter()
                 .filter(|other| is_alike(pieces, (this.at, &this.old), (other.at, &other.old)))
-                .map(|other| (other.fit.em, other.fit.squares));
-            let largest = alike.clone().map(|(em, _)| em).fold(0.0, f32::max);
-            let near = alike.filter(|(em, _)| *em >= largest * 0.7);
+                .map(|other| (other.fit.em, other.fit.squares, blocks[other.at]));
+            let largest = alike.clone().map(|(em, ..)| em).fold(0.0, f32::max);
+            let near = alike.filter(|(em, _, block)| {
+                *em >= largest * 0.7 || *em >= SMALL && *block == blocks[this.at]
+            });
             let smallest = near.min_by(|a, b| a.0.total_cmp(&b.0));
-            smallest.unwrap_or((this.fit.em, this.fit.squares))
+            smallest.map_or((this.fit.em, this.fit.squares), |(em, squares, _)| {
+                (em, squares)
+            })
         })
         .collect()
 }

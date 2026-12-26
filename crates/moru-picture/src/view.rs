@@ -91,6 +91,8 @@ impl View {
             middle: old.middle * by,
             stroke: old.stroke * by,
             tall: old.tall * by,
+            is_squared: old.is_squared,
+            is_alone: old.is_alone,
         }
     }
 

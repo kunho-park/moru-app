@@ -2,11 +2,12 @@
 //! letters, or without what they stood on, is worse than one in a language
 //! somebody can't read.
 
-use crate::Image;
 use crate::colour::{Lab, main_colour, median};
+use crate::find::Old;
 use crate::frame::Frame;
 use crate::mask::Mask;
 use crate::near::Near;
+use crate::{Colour, Image};
 
 /// Why the letters that were found had better stay.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +85,33 @@ pub(crate) fn is_cut(old: &Image, new: &Image, went: &Mask, letters: usize) -> b
     share(rim) > share(usual) + 0.3 && rim.0 * 8 > letters.max(100)
 }
 
+/// Whether what is now where letters were is like nothing that was right around
+/// them: what they stood on went as well. What somebody saw as a line or a
+/// shadow of theirs, `told`, is no ground.
+pub(crate) fn is_other(old: &Image, new: &Image, letters: &Old, told: [Option<Colour>; 2]) -> bool {
+    let look = &letters.look;
+    let outline = look.outline.map_or(0.0, |(_, width)| width);
+    let by = look.depth.map_or((0.0, 0.0), |(_, by)| by);
+    let edge = letters
+        .letters
+        .grown(outline.round() as usize + 1, |_| true);
+    let edge = edge.swept(by);
+    let around = edge.grown(2, |_| true).less(&edge);
+    let main = |image: &Image, some: &Mask| {
+        let some = some.pixels().map(|(x, y)| image.at(x, y));
+        let some = some.filter_map(|[r, g, b, a]| (a >= 128).then_some([r, g, b]));
+        median(some.collect()).map(Lab::of)
+    };
+    match (main(old, &around), main(new, &letters.letters)) {
+        (Some(before), Some(now)) => {
+            let mut told = told.iter().flatten();
+            let is_side = told.any(|side| Lab::of(side.0).distance(before) < 0.15);
+            before.distance(now) > 0.25 && !is_side
+        }
+        _ => false,
+    }
+}
+
 /// The letters of a piece as they were found.
 pub(crate) struct Found<'a> {
     pub near: &'a Near,
@@ -101,6 +129,8 @@ pub(crate) struct Found<'a> {
     /// What goes, and what else is drawn in and around the box.
     pub mask: &'a Mask,
     pub rest: &'a Mask,
+    /// Which pixels are in or at the box of another piece that goes as well.
+    pub goes: &'a [bool],
     /// The colours of the letters and of what is on their sides.
     pub fill: Vec<Lab>,
     pub sides: Vec<Lab>,
@@ -115,6 +145,8 @@ impl Found<'_> {
         match () {
             () if self.is_left() || self.hues() > 0.15 => Some(Doubt::Colours),
             () if self.is_plate() || self.is_short() => Some(Doubt::Unclear),
+            () if self.is_joined() || self.is_cut() || self.goes_on() => Some(Doubt::Unclear),
+            () if self.has_a_frame() => Some(Doubt::Unclear),
             () if self.thick() as f32 > letters * if self.is_known { 1.0 } else { 0.3 } => {
                 Some(Doubt::Unclear)
             }
@@ -139,6 +171,97 @@ impl Found<'_> {
                 && (stroke * 0.4..stroke * 2.5).contains(&wide);
         });
         is_left
+    }
+
+    /// Whether what goes is more than what is in the box: a drawing that touches
+    /// the letters, or one of the next words.
+    fn is_joined(&self) -> bool {
+        let (near, line) = (self.near, self.line);
+        let far = (line * 0.4).max(3.0);
+        let is_beyond = |at: usize, far: f32| near.beyond[at] > far && !self.goes[at];
+        let solid = self.mask.indices().filter(|at| near.solid(*at));
+        let out = solid.filter(|at| is_beyond(*at, far)).count();
+        let mut is_next = false;
+        self.mask.each(|part| {
+            let solid = part.iter().filter(|at| near.solid(**at));
+            let out = solid.clone().filter(|at| is_beyond(**at, 1.0)).count();
+            is_next |=
+                out * 2 > solid.count() && out as f32 > (self.stroke * self.capital * 0.5).max(8.0);
+        });
+        out * 8 > self.letters.count() || is_next
+    }
+
+    /// Whether something that goes is as wide as half of the box and has no
+    /// letter in it: a frame around them, or a line.
+    fn has_a_frame(&self) -> bool {
+        let mut has = false;
+        self.mask.each(|part| {
+            let solid = part.iter().copied().filter(|at| self.near.solid(*at));
+            let solid: Vec<usize> = solid.collect();
+            let [left, _, right, _] = self.near.ends(&solid, self.frame);
+            let is_letter = solid.iter().any(|at| self.letters.on[*at]);
+            has |= !is_letter && right - left > (self.frame.width * 0.5).max(self.line);
+        });
+        self.is_known && has
+    }
+
+    /// Whether a letter ends in the middle, with the rest of it staying.
+    fn is_cut(&self) -> bool {
+        let near = self.near;
+        let is_end = |at: &&usize| {
+            let (x, y) = self.letters.place(**at);
+            let (x, y) = (i64::from(x), i64::from(y));
+            let beside = [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)];
+            let mut beside = beside.iter().filter_map(|(x, y)| self.mask.index(*x, *y));
+            beside.any(|other| {
+                let is_like = near.labs[other].distance(near.labs[**at]) < 0.05;
+                !self.mask.on[other] && near.solid(other) && is_like
+            })
+        };
+        let mut is_cut = false;
+        self.letters.each(|part| {
+            let [_, top, _, bottom] = near.ends(part, self.frame);
+            let is_letter = bottom - top > self.capital * 0.5;
+            let ends = part.iter().filter(is_end).count();
+            is_cut |= is_letter && ends as f32 > self.stroke.max(2.0);
+        });
+        self.is_known && is_cut
+    }
+
+    /// Whether words go on where the box ends, in a colour they have there.
+    fn goes_on(&self) -> bool {
+        let (near, frame, line) = (self.near, self.frame, self.line);
+        let half = frame.width / 2.0;
+        [-1.0, 1.0].into_iter().any(|way: f32| {
+            let along = |at: usize| {
+                let (x, y) = near.place(at);
+                frame.upright(x as f32 + 0.5, y as f32 + 0.5).0 * way
+            };
+            let last = self.mask.indices();
+            let last = last.filter(|at| near.solid(*at) && along(*at) > half - line);
+            let last: Vec<Lab> = last.map(|at| near.labs[at]).collect();
+            // A dot before a line is none of its words.
+            let (mut much, mut count) = (0.0, 0);
+            self.rest.each(|part| {
+                let [left, top, right, bottom] = near.ends(part, frame);
+                let from = if way > 0.0 { left } else { -right };
+                let is_one = top > self.rows.0 - line * 0.25
+                    && bottom < self.rows.1 + line * 0.25
+                    && bottom - top > self.capital * 0.6
+                    && (-line * 0.2..line * 1.2).contains(&(from - half))
+                    && right - left < line * 1.5;
+                let main = main_colour(part.iter().map(|at| near.rgb(*at)));
+                let is_like = main.is_some_and(|(colour, _)| {
+                    let colour = Lab::of(colour);
+                    let like = last.iter().filter(|other| other.distance(colour) < 0.06);
+                    like.count() * 6 > last.len()
+                });
+                if is_one && is_like {
+                    (much, count) = (much + right - left, count + 1);
+                }
+            });
+            count > 1 && much > self.capital
+        })
     }
 
     /// The ends of all letters, how wide the widest is and how many are high.

@@ -11,11 +11,16 @@ use crate::view::View;
 
 /// Take the old letters out of `image` and put there what was behind them:
 /// nothing, one colour, the picture without its lettering, or else more of
-/// what is around them.
-pub(crate) fn clear(image: &mut Image, olds: &[&Old], plate: Option<&Image>) {
+/// what is around them. Where pixels are `fine`, one colour has its shades.
+pub(crate) fn clear(image: &mut Image, olds: &[&Old], plate: Option<&Image>, fine: bool) {
     let mut holes: Vec<&Old> = Vec::new();
     for old in olds {
         match (old.ground, plate) {
+            (Ground::Flat(colour), _) if fine => {
+                let around = Around::of(image, old, &[]);
+                let (place, cells) = (around.place(), around.shaded(colour));
+                paint(image, &old.mask, |x, y| cells[place(x, y)]);
+            }
             (Ground::Clear(colour) | Ground::Flat(colour), _) => {
                 paint(image, &old.mask, |_, _| colour);
             }
@@ -29,11 +34,8 @@ pub(crate) fn clear(image: &mut Image, olds: &[&Old], plate: Option<&Image>) {
     let mut left = ALL_TEXTURED;
     for (at, old) in holes.iter().enumerate() {
         let around = Around::of(image, old, &holes[at + 1..]);
-        let (from, by, width) = ((around.left, around.top), around.by, around.width);
-        let cells = around.filled(&mut left);
-        paint(image, &old.mask, |x, y| {
-            cells[((y - from.1) / by) as usize * width + ((x - from.0) / by) as usize]
-        });
+        let (place, cells) = (around.place(), around.filled(&mut left));
+        paint(image, &old.mask, |x, y| cells[place(x, y)]);
     }
 }
 
@@ -122,6 +124,36 @@ impl Around {
                 Some(view) => view.image.pixels,
                 None => places.map(|(x, y)| image.at(x, y)).collect(),
             },
+        }
+    }
+
+    /// Which cell a pixel of the picture is in.
+    fn place(&self) -> impl Fn(u32, u32) -> usize + use<> {
+        let (left, top, by, width) = (self.left, self.top, self.by, self.width);
+        move |x, y| ((y - top) / by) as usize * width + ((x - left) / by) as usize
+    }
+
+    /// The cells with the hole filled with one colour, or with its shades where
+    /// it has some beside the hole. What else is there does not go on in it.
+    fn shaded(mut self, flat: [u8; 4]) -> Vec<[u8; 4]> {
+        let lab = |[r, g, b, _]: [u8; 4]| Lab::of([r, g, b]);
+        let colour = lab(flat);
+        for (missing, cell) in self.missing.iter_mut().zip(&self.cells) {
+            *missing |= lab(*cell).distance(colour) > 0.08;
+        }
+        let hole = Mask {
+            left: 0,
+            top: 0,
+            width: self.width,
+            height: self.height,
+            on: self.hole.clone(),
+        };
+        let beside = hole.grown(3, |_| true).less(&hole);
+        let known = beside.indices().filter(|at| !self.missing[*at]);
+        let same = known.clone().filter(|at| self.cells[*at] == flat).count();
+        match same * 2 >= known.count() {
+            true => vec![flat; self.cells.len()],
+            false => self.smooth(),
         }
     }
 

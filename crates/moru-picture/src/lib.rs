@@ -4,6 +4,7 @@
 //!
 //! Nothing here knows what the picture is for, reads a file or asks a model.
 
+mod alone;
 mod art;
 mod block;
 mod colour;
@@ -14,6 +15,7 @@ mod find;
 mod fonts;
 mod frame;
 mod label;
+mod line;
 mod mask;
 mod near;
 mod set;

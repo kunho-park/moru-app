@@ -654,13 +654,12 @@ fn lines_of_a_list_stay_alike() {
         }
     }
 
-    // A text too long for its place makes no other small.
-    let long = "나무 다리 마을 ".repeat(3);
+    // They are read as one: a longer text makes all of them smaller.
+    let long = "나무 다리 마을 나무 다리 마을";
     let alone = set(&image, &read, &["나무"; 4]).1;
-    let beside = set(&image, &read, &["나무", &long, "나무", "나무"]).1;
-    assert!(height(beside[1]) < height(alone[1]) * 0.6);
-    assert_eq!(beside[0], alone[0]);
-    assert_eq!(beside[2], alone[2]);
+    let beside = set(&image, &read, &["나무", long, "나무", "나무"]).1;
+    assert!(height(beside[1]) < height(alone[1]) * 0.9);
+    assert_eq!(beside, [beside[0]; 4]);
 }
 
 #[test]

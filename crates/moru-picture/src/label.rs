@@ -75,6 +75,15 @@ fn off(image: &Image, piece: &Piece) -> (Piece, Option<Base>) {
     let Some(mut seen) = Seen::of(image, &piece) else {
         return (piece, None);
     };
+    let framed = seen.in_a_frame(&piece);
+    if let Some(ends) = framed {
+        let frame = Frame::of(&piece, image.width, image.height);
+        let mut inner = piece.clone();
+        bound(&mut inner, &frame, ends.map(|end| end * seen.by), image);
+        if let Some(closer) = Seen::of(image, &inner) {
+            (piece, seen) = (inner, closer);
+        }
+    }
     if let Some(right) = seen.the_other_way_round(image, &piece) {
         (piece, seen) = right;
     }
@@ -86,7 +95,10 @@ fn off(image: &Image, piece: &Piece) -> (Piece, Option<Base>) {
         }
     }
     [piece.outline, piece.depth] = seen.own_sides(&piece);
-    if let Some((ends, label)) = seen.on_a_label(&piece) {
+    // The letters in a frame are known already.
+    if framed.is_none()
+        && let Some((ends, label)) = seen.on_a_label(&piece)
+    {
         let mut close = piece.clone();
         let mut to = |frame: &Frame, ends: Ends| {
             bound(&mut close, frame, ends.map(|end| end * seen.by), image);
@@ -133,6 +145,24 @@ fn rings(letters: &Mask) -> Vec<(Vec<usize>, Vec<usize>)> {
         }
     });
     parts.into_iter().zip(around).collect()
+}
+
+/// Give all of `some` that is joined to `at` the number `of`. Not from corner to
+/// corner: there the steps of a round frame meet.
+fn fill(some: &Mask, at: usize, field: &mut [usize], of: usize) {
+    field[at] = of;
+    let mut open = vec![at];
+    while let Some(at) = open.pop() {
+        let (x, y) = some.place(at);
+        let (x, y) = (i64::from(x), i64::from(y));
+        let beside = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+        for at in beside.iter().filter_map(|(x, y)| some.index(*x, *y)) {
+            if some.on[at] && field[at] == 0 {
+                field[at] = of;
+                open.push(at);
+            }
+        }
+    }
 }
 
 /// How many letters somebody read.
@@ -321,6 +351,75 @@ impl Seen {
             ends,
             rim,
         })
+    }
+
+    /// The ends of the letters, if a line around what is behind them keeps that
+    /// apart from the rest and the box holds it as well: it is a frame, and no
+    /// lettering.
+    fn in_a_frame(&self, piece: &Piece) -> Option<Ends> {
+        let near = &self.near;
+        let parts = rings(&self.letters);
+        let around = parts.iter().flat_map(|(_, around)| around).copied();
+        let around = around.filter(|at| near.solid(*at));
+        let behind = Lab::of(main_colour(around.clone().map(|at| near.rgb(at)))?.0);
+        let ground = near.those(|at| near.solid(at) && near.labs[at].distance(behind) < 0.03);
+        // The one field of it that most of the letters are on.
+        let mut field = vec![0; ground.on.len()];
+        let mut on = vec![0];
+        for at in around {
+            if ground.on[at] && field[at] == 0 {
+                on.push(0);
+                fill(&ground, at, &mut field, on.len() - 1);
+            }
+            on[field[at]] += usize::from(field[at] > 0);
+        }
+        let (most, _) = on.iter().enumerate().max_by_key(|(_, count)| **count)?;
+        let held: Vec<usize> = ground.indices().filter(|at| field[*at] == most).collect();
+        let is_rim = |at: &usize| {
+            let (x, y) = (at % ground.width, at / ground.width);
+            x == 0 || y == 0 || x + 1 == ground.width || y + 1 == ground.height
+        };
+        if most == 0 || held.iter().any(is_rim) {
+            return None;
+        }
+        let ends = near.ends(&held, &self.frame);
+        let [left, top, right, bottom] = ends;
+        let (w, h) = (self.frame.width / 2.0, self.frame.height / 2.0);
+        let is_inner = [
+            left > 1.0 - w,
+            top > 1.0 - h,
+            right < w - 1.0,
+            bottom < h - 1.0,
+        ];
+        let is_on = |part: &[usize]| {
+            let [l, t, r, b] = near.ends(part, &self.frame);
+            l > left && t > top && r < right && b < bottom
+        };
+        let on: Vec<usize> = parts
+            .iter()
+            .filter(|(part, _)| is_on(part))
+            .flat_map(|(part, _)| part)
+            .copied()
+            .collect();
+        let letters = parts.iter().filter(|(part, _)| is_on(part)).count();
+        // A line around letters on nothing is no frame, but one of their own.
+        let around = (0..near.labs.len()).filter(|at| {
+            let [l, t, r, b] = near.ends(&[*at], &self.frame);
+            let is_near = r > left - 2.0 && b > top - 2.0 && l < right + 2.0 && t < bottom + 2.0;
+            is_near && !(l > left - 0.5 && t > top - 0.5 && r < right + 0.5 && b < bottom + 0.5)
+        });
+        let is_closed =
+            around.clone().filter(|at| near.solid(*at)).count() * 10 > around.count() * 9;
+        let is_frame = is_closed && is_inner.iter().filter(|is_inner| **is_inner).count() >= 3;
+        // There is nothing in a frame but the letters and what is behind them.
+        let written = self.letters.grown(2, |_| true);
+        let is_in = |at: &usize| is_on(std::slice::from_ref(at));
+        let within = (0..near.labs.len()).filter(is_in);
+        let odd = within
+            .clone()
+            .filter(|at| !ground.on[*at] && !written.on[*at]);
+        (is_frame && letters * 3 >= count(piece) * 2 && odd.count() * 20 < within.count())
+            .then(|| near.ends(&on, &self.frame))
     }
 
     /// The ends of the letters, if they stand on something that the box holds

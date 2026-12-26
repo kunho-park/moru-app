@@ -76,8 +76,10 @@ fn only_letters_of_squares_need_the_largest_squares() {
     let pixel = names("ko_kr", look(Face::Pixel, Weight::Regular));
     // As it is for tilted lettering, which is drawn like any other.
     assert_eq!(pixel[0], ("Galmuri14", Face::Pixel, None));
-    assert_eq!(pixel[2..5], small);
-    assert_eq!(pixel[5..], [("Galmuri14", Face::Pixel, Some(15.0))]);
+    // And for letters that are none of squares after all.
+    assert_eq!(pixel[2], ("Do Hyeon", Face::Block, None));
+    assert_eq!(pixel[3..6], small);
+    assert_eq!(pixel[6..], [("Galmuri14", Face::Pixel, Some(15.0))]);
     // Where it is the only one it has to do for small letters too.
     let thai = names("th_th", look(Face::Brush, Weight::Regular));
     assert_eq!(thai[2..], [("Unifont", Face::Pixel, Some(16.0))]);

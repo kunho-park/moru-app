@@ -45,6 +45,10 @@ pub(crate) struct Old {
     pub stroke: f32,
     /// How high its letters are one by one, as a line of them may be bent.
     pub tall: f32,
+    /// Whether they are made of squares.
+    pub is_squared: bool,
+    /// Whether nothing else is drawn in the picture.
+    pub is_alone: bool,
 }
 
 impl Old {
@@ -271,6 +275,15 @@ fn look(
         part.fold(1.0, f32::min) * near.cover(at)
     };
     let sides = sides(&near, &core, &beside, piece, line, known, part);
+    let behind_them = frame.is_level().then(|| games_shadow(&near, &core, letter));
+    let behind_them = behind_them.flatten();
+    let sides = match &behind_them {
+        Some((colour, by, _)) => Sides {
+            outline: None,
+            depth: Some((*colour, (*by, *by))),
+        },
+        None => sides,
+    };
     let soft = match art {
         Some(_) => 0,
         None => (line / 24.0).round().max(1.0) as usize,
@@ -321,31 +334,45 @@ fn look(
                 let mixed = |look: &Lab| here.is_mixed(&[*look, colour]);
                 here.distance(colour) < 0.15 && looks.iter().any(mixed)
             }
-            None => !near.solid(at),
+            None => !near.is_open(at) && !near.solid(at),
         };
         // A line drawn under the words in a colour of its own is none of
-        // theirs, though a tail may touch it.
+        // theirs, though a tail may touch it. A pattern may go across them.
         let is_own = |at: usize| {
             let here = near.labs[at];
             here.is_mixed(&own) || own.iter().any(|colour| here.distance(*colour) < 0.12)
         };
+        let rows = core
+            .pixels()
+            .map(|(x, y)| frame.upright(x as f32, y as f32).1);
+        let foot = rows.fold(f32::MIN, f32::max) - line * 0.3;
         let under = near.those(|at| drawn.on[at] && near.solid(at) && !is_own(at));
         let under = under.parts(|part| {
             let [left, top, right, bottom] = near.ends(part, frame);
-            right - left > line * 3.0 && bottom - top < line * 0.4
+            right - left > line * 3.0 && bottom - top < line * 0.4 && top > foot
         });
+        // A blurred shadow or a glow gets weaker until nothing is seen of it.
+        let shows = |at: usize| faint(at) && (behind.is_none() || !is_ground(at));
+        let much = |at: usize| match behind {
+            Some(colour) => near.labs[at].distance(colour),
+            None => near.cover(at),
+        };
         let mask = apart
             .or(&joined)
             .grown(soft + 1, |at| close.on[at] && faint(at))
+            .grown_from(line as usize, |from, at| {
+                close.on[at] && shows(at) && much(at) <= much(from)
+            })
             .less(&under);
         (mask, near.those(|_| false))
     } else {
         // What is joined to the letters and like nothing around them was
         // drawn on them. More of a side's colour is more of the side, or as
-        // dark a ground, which comes back as dark.
+        // dark a ground, which comes back as dark. The game's shadow is known
+        // to the last pixel.
         let colour = sides.depth.map(|(colour, _)| colour);
         let colour = colour.or(sides.outline.map(|(colour, _)| colour));
-        let colour = colour.map(Lab::of);
+        let colour = colour.filter(|_| behind_them.is_none()).map(Lab::of);
         let more = |at: usize| {
             own.on[at] || colour.is_some_and(|colour| near.labs[at].distance(colour) < 0.1)
         };
@@ -375,7 +402,17 @@ fn look(
         let some = (line * 0.3).powi(2).max(4.0) as usize;
         (mask, drawing.parts(|part| part.len() >= some))
     };
+    let (mask, drawing) = match behind_them {
+        Some((_, _, shadow)) => (mask.or(&shadow), drawing.less(&shadow)),
+        None => (mask, drawing),
+    };
     let letters = count(piece);
+    // The letters of the next line may stick out of their box.
+    let going: Vec<Frame> = going
+        .iter()
+        .map(|other| other.sized(other.width + line * 0.6, other.height + line * 0.6))
+        .collect();
+    let goes_too = near.held_by(&going);
     let [capital, whole, middle] = heights(&core, frame, line, letters);
     let stroke = core.stroke();
     let found = [sides.outline.map(|(c, _)| c), sides.depth.map(|(c, _)| c)];
@@ -392,6 +429,7 @@ fn look(
         with_sides: &over,
         mask: &mask,
         rest: &near.those(|at| drawn.on[at] && !mask.on[at] && mine(at)),
+        goes: &goes_too,
         fill: labs,
         sides: told.iter().copied().chain(found).collect(),
         is_known: known,
@@ -410,6 +448,8 @@ fn look(
         middle,
         stroke,
         tall: tall.get(tall.len() / 2).copied().unwrap_or(capital),
+        is_squared: core.is_of_squares(),
+        is_alone: false,
         letters: core,
         doubt,
         mask,
@@ -422,6 +462,39 @@ fn look(
             depth: sides.depth,
         },
     })
+}
+
+/// The shadow the game puts behind its own texts: the same letters a square
+/// further right and down, in a quarter of their colour. On something as dark
+/// hardly anything tells it from there, but where it has to be is known. The
+/// answer is its colour, how far it is moved, and what is seen of it.
+fn games_shadow(near: &Near, letters: &Mask, letter: [u8; 3]) -> Option<([u8; 3], f32, Mask)> {
+    let colour = letter.map(|c| c / 4);
+    let dark = Lab::of(colour);
+    let moved = |by: i64| {
+        let mut on = vec![false; letters.on.len()];
+        for (x, y) in letters.pixels() {
+            let at = letters.index(i64::from(x) + by, i64::from(y) + by);
+            if let Some(at) = at.filter(|at| !letters.on[*at]) {
+                on[at] = true;
+            }
+        }
+        letters.with(on)
+    };
+    let share = |some: &Mask| {
+        let like = |at: &usize| near.solid(*at) && near.labs[*at].distance(dark) < 0.045;
+        some.indices().filter(like).count() as f32 / some.count().max(1) as f32
+    };
+    // Letters of many corners measure thinner than their squares are.
+    let most = (letters.stroke() * 2.0).round() as i64;
+    let ways = (1..=most).filter_map(|by| {
+        let there = moved(by);
+        // To the other side is what the picture itself has of that colour.
+        let (seen, other) = (share(&there), share(&moved(-by).less(&there)));
+        (seen > 0.7 && other < 0.3).then_some((seen - other, by, there))
+    });
+    let (_, by, there) = ways.max_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some((colour, by as f32, there))
 }
 
 /// The parts of what is drawn that lie in the box, or in it and in those of
@@ -573,7 +646,7 @@ fn heights(core: &Mask, frame: &Frame, line: f32, letters: usize) -> [f32; 3] {
 
 /// The colour of the letters in each band of the box, one band when they are
 /// all alike.
-fn bands(
+pub(crate) fn bands(
     near: &Near,
     core: &Mask,
     frame: &Frame,
@@ -687,11 +760,16 @@ fn sides(
     };
     let ways = [(1, 0), (-1, 0), (0, 1), (0, -1)].map(far);
     let usual = |way: &[f32]| way.get(way.len() / 2).copied().unwrap_or(0.0);
-    let outline = match known || piece.outline.is_some() {
-        true => ways.iter().map(|way| usual(way)).fold(f32::MAX, f32::min),
+    // Letters side by side may leave no room to tell to the right and left.
+    let told = ways.iter().filter(|way| !way.is_empty());
+    let outline = match (known || piece.outline.is_some()) && told.clone().count() > 1 {
+        true => told.map(|way| usual(way)).fold(f32::MAX, f32::min),
         false => 0.0,
     };
     let by = |one: &[f32], other: &[f32]| {
+        if one.is_empty() || other.is_empty() {
+            return 0.0;
+        }
         let (far, less) = (usual(one), usual(other));
         // A picture may have its colour here and there, but as often to one
         // side as to the other.
@@ -705,8 +783,25 @@ fn sides(
         }
     };
     let by = (by(&ways[0], &ways[1]), by(&ways[2], &ways[3]));
+    // Where a thin line begins, a pixel is part line and part letter, and that
+    // may be the colour somebody read.
+    let letter = main_colour(letters.indices().map(|at| near.rgb(at)));
+    let letter = letter.map(|(colour, _)| Lab::of(colour));
+    let like = |colour: Lab| {
+        let some = around.indices();
+        some.filter(|at| near.labs[*at].distance(colour) < 0.06)
+            .count()
+    };
+    let is_edge = letter.is_some_and(|letter| {
+        labs[1].is_mixed(&[letter, labs[0]]) && like(labs[1]) < like(labs[0])
+    });
+    let colour = if is_edge {
+        side
+    } else {
+        asked[1].unwrap_or(side)
+    };
     Sides {
-        outline: (outline >= 0.4).then(|| (asked[1].unwrap_or(side), outline)),
+        outline: (outline >= 0.4).then_some((colour, outline)),
         depth: (by != (0.0, 0.0)).then_some((side, by)),
     }
 }

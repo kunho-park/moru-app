@@ -660,10 +660,14 @@ impl Catalogue {
         let squares = squares
             .iter()
             .map(|(size, font)| (font, Face::Pixel, Some(*size)));
-        // The sans stands behind every other font, for letters it lacks.
+        // What somebody took for squares may turn out to be only fat, and the
+        // sans stands behind every other font, for letters it lacks.
+        let fat = (look.face == Face::Pixel).then(|| self.smooth(Face::Block, look.weight));
+        let fat = fat.filter(|(face, _)| *face == Face::Block);
         [look.face, Face::Sans]
             .map(|face| self.smooth(face, look.weight))
             .into_iter()
+            .chain(fat)
             .map(|(face, font)| (font, face, None))
             .chain(squares)
     }

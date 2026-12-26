@@ -87,7 +87,9 @@ impl Lettering {
             missing.find(|(other, _)| other.sha256 == font.sha256)
         };
         let (own, _) = self.catalogue.smooth(look.face, look.weight);
-        let (font, why) = [own, Face::Pixel].into_iter().find_map(|face| {
+        let faces = self.catalogue.fonts(look).map(|(_, face, _)| face);
+        let mut faces = faces.filter(|face| *face == own || *face != Face::Sans);
+        let (font, why) = faces.find_map(|face| {
             let fonts = self.catalogue.fonts(look);
             let mut fonts = fonts.filter(|(_, other, _)| *other == face);
             let (font, ..) = fonts.next()?;

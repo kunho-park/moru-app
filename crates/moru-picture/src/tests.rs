@@ -1,6 +1,7 @@
 //! Pictures drawn here, lettered here and read as well as can be, so that it
 //! is known to the pixel what has to come out.
 
+mod around;
 mod block;
 mod font;
 mod gone;
@@ -38,7 +39,7 @@ fn surely_out(image: &Image, reading: &Reading) -> Option<Image> {
     let olds = olds(image, &pieces, &boxes);
     let olds: Vec<_> = olds.iter().map(|(_, old)| old).collect();
     let mut out = image.clone();
-    fill::clear(&mut out, &olds, None);
+    fill::clear(&mut out, &olds, None, true);
     let is_sure = |old: &&find::Old| old.doubt.is_none() && !old.is_in(&out);
     (olds.len() == pieces.len() && olds.iter().all(is_sure)).then_some(out)
 }
@@ -51,7 +52,7 @@ fn taken_out(image: &Image, reading: &Reading, plate: Option<&Image>) -> Image {
     assert_eq!(olds.len(), reading.pieces.len(), "letters found");
     let olds: Vec<_> = olds.iter().map(|(_, old)| old).collect();
     let mut out = image.clone();
-    fill::clear(&mut out, &olds, plate);
+    fill::clear(&mut out, &olds, plate, true);
     out
 }
 

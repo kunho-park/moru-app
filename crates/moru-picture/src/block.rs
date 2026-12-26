@@ -1,6 +1,7 @@
 //! Pieces that are read as one: the lines of a list, a heading and what is
 //! said right below it.
 
+use crate::frame::Frame;
 use crate::{Piece, Role};
 
 /// The room between two lines of a block, in the height of the larger one.
@@ -45,6 +46,16 @@ impl Lines {
         let (small, large) = (self.line.min(other.line), self.line.max(other.line));
         shared >= shorter * BELOW && gap <= large * GAP && large <= small * LARGER
     }
+}
+
+/// Whether two boxes hold parts of one line: side by side with no more room
+/// between them than between two words.
+pub(crate) fn in_line(one: &Frame, other: &Frame) -> bool {
+    let high = one.height.min(other.height);
+    let shared = (one.height + other.height) / 2.0 - (one.y - other.y).abs();
+    let gap = (one.x - other.x).abs() - (one.width + other.width) / 2.0;
+    let is_level = one.is_level() && other.is_level();
+    is_level && shared > high * 0.6 && (-high * 0.3..high).contains(&gap)
 }
 
 /// A number for each of `pieces`, the same for those of one block.

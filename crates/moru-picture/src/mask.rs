@@ -133,13 +133,18 @@ impl Mask {
     /// With the pixels up to `steps` around it that `may` says yes to, by
     /// their index.
     pub fn grown(&self, steps: usize, may: impl Fn(usize) -> bool) -> Self {
+        self.grown_from(steps, |_, at| may(at))
+    }
+
+    /// The same where it also matters which pixel one is reached from.
+    pub fn grown_from(&self, steps: usize, may: impl Fn(usize, usize) -> bool) -> Self {
         let mut on = self.on.clone();
         let mut edge: Vec<usize> = (0..on.len()).filter(|at| on[*at]).collect();
         for _ in 0..steps {
             let mut next = Vec::new();
             for at in edge {
                 for near in self.around(at) {
-                    if !on[near] && may(near) {
+                    if !on[near] && may(at, near) {
                         on[near] = true;
                         next.push(near);
                     }
@@ -222,9 +227,38 @@ impl Mask {
         2.0 * area as f32 / rim.max(1) as f32
     }
 
-    /// How wide the narrow gaps in its rows and columns are: a quarter of all
-    /// are no wider.
-    pub fn gaps(&self) -> f32 {
+    /// Whether it is made of squares one can see, and not only of the pixels
+    /// that every line has: its edges go straight on for a good part of a
+    /// stroke before they turn. Where strokes are thin, nobody can tell.
+    pub fn is_of_squares(&self) -> bool {
+        let stroke = self.stroke();
+        if stroke < 2.5 {
+            return true;
+        }
+        let rows = (1..self.height).map(|y| (y * self.width, 1, self.width, self.width));
+        let columns = (1..self.width).map(|x| (x, self.width, self.height, 1));
+        let (mut short, mut all) = (0, 0);
+        for (start, step, count, back) in rows.chain(columns) {
+            // On which side of the edge the letter is, if there is one.
+            let side = |at: usize| {
+                let (here, there) = (self.on[at], self.on[at - back]);
+                (here != there).then_some(here)
+            };
+            let sides: Vec<_> = (0..count).map(|at| side(start + at * step)).collect();
+            for edge in sides
+                .chunk_by(|a, b| a == b)
+                .filter(|edge| edge[0].is_some())
+            {
+                all += 1;
+                short += usize::from(edge.len() as f32 * 3.0 < stroke);
+            }
+        }
+        short * 4 <= all
+    }
+
+    /// How wide the narrow gaps in its rows and columns are: of so many, one is
+    /// no wider.
+    pub fn gaps(&self, of: usize) -> f32 {
         let rows = (0..self.height).map(|y| (y * self.width, 1, self.width));
         let columns = (0..self.width).map(|x| (x, self.width, self.height));
         let mut gaps = Vec::new();
@@ -235,10 +269,10 @@ impl Mask {
                 last = Some(at);
             }
         }
-        let quarter = gaps.len() / 4;
+        let narrow = gaps.len() / of;
         match gaps.is_empty() {
             true => f32::MAX,
-            false => *gaps.select_nth_unstable(quarter).1 as f32,
+            false => *gaps.select_nth_unstable(narrow).1 as f32,
         }
     }
 

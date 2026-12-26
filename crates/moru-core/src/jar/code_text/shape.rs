@@ -59,7 +59,7 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
           | [\w\-%\x01]*\*?\.[a-z0-9]{2,5}                 # files of a kind
           | [IVXLCDM]{1,6}                                 # a Roman number
           | [\#0-9A-Fa-f\x01x]*[\#0-9\x01][\#0-9A-Fa-f\x01x]* # a number, a colour
-          | [0-9A-F]{6}|[0-9A-F]{8}|[0-9a-f]{6}|[0-9a-f]{8}
+          | [A-F]+|[A-F][a-f]|[a-f]{1,2}|[a-f]{6}|[a-f]{8}      # and one without digits
         )$",
     )
     .expect("code pattern compiles")
@@ -112,6 +112,8 @@ mod tests {
             "XIV",
             "#FF00AA",
             "ffccee",
+            "FFEEDD",
+            "FE",
             "/dh help",
             "https://moru.gg/a",
             "epicDrop",
@@ -137,6 +139,7 @@ mod tests {
             "Add",
             "Axe",
             "Facade",
+            "dead",
             "Run '/dh help' for more",
             "e.g. a pump",
             "§aOn",

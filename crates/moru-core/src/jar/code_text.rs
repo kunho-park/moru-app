@@ -129,15 +129,17 @@ static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
     .expect("library pattern compiles")
 });
 
-/// Classes that write a mod's data files while it is built.
-static WRITES_FILES: LazyLock<Regex> = LazyLock::new(|| {
+/// Classes that write a mod's data files while it is built, and what is drawn
+/// over the game for whoever looks for a bug in the mod.
+static NOT_FOR_PLAYERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
         (?:^|/)(?i:datagen|data/(?:gen|generators?|recipes?|advancements?|providers?))/
         | DataGen\w*$
-        | (?:Lang|Language|Recipe|Advancement|Model|BlockState|Tag|Loot\w*|Book)s?(?:Generator|Provider|Gen)$",
+        | (?:Lang|Language|Recipe|Advancement|Model|BlockState|Tag|Loot\w*|Book)s?(?:Generator|Provider|Gen)$
+        | Debug\w*(?:Overlay|H(?i:ud))$",
     )
-    .expect("writer pattern compiles")
+    .expect("developer pattern compiles")
 });
 
 /// What a class is called that somebody tries things with. Some are part of
@@ -420,7 +422,7 @@ fn for_developers(classes: &[ClassFile], texts: &mut [(TextUse, flow::Text)]) {
     for (used, text) in texts {
         let class = outermost(text.class);
         if *used == TextUse::Shown
-            && (WRITES_FILES.is_match(class)
+            && (NOT_FOR_PLAYERS.is_match(class)
                 || TRIES.is_match(class)
                     && tried
                         .get_or_insert_with(|| only_tried(classes))
@@ -439,7 +441,7 @@ fn only_tried<'a>(classes: &[ClassFile<'a>]) -> HashSet<&'a str> {
         let to = leads.entry(outermost(class.name)).or_default();
         to.extend(class.pool.classes().map(outermost));
     }
-    let is_part = |class: &&str| !TRIES.is_match(class) && !WRITES_FILES.is_match(class);
+    let is_part = |class: &&str| !TRIES.is_match(class) && !NOT_FOR_PLAYERS.is_match(class);
     let mut next: Vec<&str> = leads.keys().copied().filter(is_part).collect();
     let mut reached: HashSet<&str> = next.iter().copied().collect();
     while let Some(class) = next.pop() {

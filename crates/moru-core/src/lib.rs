@@ -28,6 +28,7 @@ pub mod literal;
 pub mod lock;
 pub mod mcmeta;
 pub mod notes;
+pub mod order;
 #[cfg(feature = "native")]
 pub mod output;
 #[cfg(feature = "native")]

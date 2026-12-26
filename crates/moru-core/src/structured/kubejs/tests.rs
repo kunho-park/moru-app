@@ -488,6 +488,11 @@ StartupEvents.registry('block', e => {
 StartupEvents.registry('fluid', e => {
   e.create('market_dye').tint(0xFEDCBA).formattedDisplayName(Text.gold('Market Dye'))
 })
+onEvent('block.registry', e => {
+  e.create('stall', 'slab').material('wood').hardness(2).box(0, 0, 0, 16, 8, 16, true).displayName('Market Stall')
+  e.create('counter').displayName('Market Counter')
+  e.create('safe').material('metal').build().displayName('Not the builder any more')
+})
 StartupEvents.registry('item', e => {
   e.create('market_permit').tooltip('Shop opens at 12:00.').translationKey('moru.internal.key')
 })
@@ -497,6 +502,8 @@ StartupEvents.registry('item', e => {
         entries([
             ("display_name.0001", "Market Pillar"),
             ("display_name_component.0001", "Market Dye"),
+            ("display_name_component.0002", "Market Stall"),
+            ("display_name.0002", "Market Counter"),
             ("tooltip.0001", "Shop opens at 12:00."),
         ])
     );

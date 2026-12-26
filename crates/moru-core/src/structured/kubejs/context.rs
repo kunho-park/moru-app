@@ -135,6 +135,8 @@ pub(super) enum Value {
     Unknown,
     Registry(ItemRegistry),
     Builder(ItemRegistry),
+    /// A builder behind a method that isn't in [`builder_method`].
+    BuilderOn(ItemRegistry),
     Tooltip,
     ModifyTooltips,
     DynamicTooltips,
@@ -542,6 +544,11 @@ impl<'tree, 'a> Context<'tree, 'a> {
                         Value::Builder(kind)
                     }
                     (Value::Builder(kind), method) if builder_method(kind, method) => receiver,
+                    (Value::Builder(kind) | Value::BuilderOn(kind), method)
+                        if kind != ItemRegistry::Menu && !ends_builder(method) =>
+                    {
+                        Value::BuilderOn(kind)
+                    }
                     (
                         Value::Stack,
                         "copy" | "withCount" | "withNBT" | "withName" | "withCustomName"
@@ -744,6 +751,11 @@ fn property(receiver: Value, name: &str) -> Value {
         (Value::Minecraft, "gui") => Value::Gui,
         _ => Value::Unknown,
     }
+}
+
+/// What a builder is made into. All its other methods give it back.
+fn ends_builder(method: &str) -> bool {
+    matches!(method, "build" | "get" | "createObject")
 }
 
 fn builder_method(kind: ItemRegistry, method: &str) -> bool {

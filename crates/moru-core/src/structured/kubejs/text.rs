@@ -169,7 +169,15 @@ impl<'tree> Collector<'tree, '_> {
                     self.text(field, arg);
                 }
             }
-            (Value::Builder(ItemRegistry::Item), "tooltip") => self.single(Field::Tooltip, call),
+            // Not among the numbers of the plain names, which finished
+            // translations know their lines by.
+            (Value::BuilderOn(_), "displayName" | "formattedDisplayName") => {
+                self.single(Field::DisplayNameComponent, call);
+            }
+            (
+                Value::Builder(ItemRegistry::Item) | Value::BuilderOn(ItemRegistry::Item),
+                "tooltip",
+            ) => self.single(Field::Tooltip, call),
             // KubeJS 2001 ItemStackKJS; KubeJS 7.2+ /concepts/item-stack.
             (
                 Value::Stack,

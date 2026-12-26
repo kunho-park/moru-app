@@ -203,6 +203,10 @@ fn look(
             }
         }
     };
+    let some = match label {
+        Some(label) if !known && art.is_none() => some.less(&label.rim(&near, frame, &some)),
+        _ => some,
+    };
     if some.count() < 4 {
         return None;
     }

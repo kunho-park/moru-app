@@ -26,6 +26,26 @@ impl Base {
         self.shades.have(colour)
     }
 
+    /// What has the letters' colour, but is above or below all of them that are
+    /// on it and only beside it: its rim, or a corner that is folded over.
+    pub fn rim(&self, near: &Near, frame: &Frame, letters: &Mask) -> Mask {
+        let parts = rings(letters).into_iter().map(|(part, around)| {
+            let is = |at: &&usize| near.solid(**at) && self.has(near.labs[**at]);
+            let is_on = around.iter().filter(is).count() * 10 >= around.len() * 7;
+            (near.ends(&part, frame), part, is_on)
+        });
+        let (on, beside): (Vec<_>, Vec<_>) = parts.partition(|(.., is_on)| *is_on);
+        let top = on.iter().map(|(ends, ..)| ends[1]).fold(f32::MAX, f32::min);
+        let bottom = on.iter().map(|(ends, ..)| ends[3]).fold(f32::MIN, f32::max);
+        let mut rim = vec![false; letters.on.len()];
+        for ([_, t, _, b], part, _) in beside {
+            if b.min(bottom) - t.max(top) < (b - t) * 0.5 {
+                part.iter().for_each(|at| rim[*at] = true);
+            }
+        }
+        letters.with(rim)
+    }
+
     /// Whether it is about the one most of it has, in any light.
     pub fn is_mostly(&self, colour: Lab) -> bool {
         colour.distance(self.main) < 0.12 || colour.is_shade_of(self.main)
@@ -99,6 +119,20 @@ fn off(image: &Image, piece: &Piece) -> (Piece, Option<Base>) {
     let base = seen.label(&piece).map(|label| label.base);
     let base = base.filter(|base| !sides.iter().any(|side| base.has(*side)));
     (piece, base)
+}
+
+/// The parts of some letters, and what is around each past the half pixels at
+/// its edge.
+fn rings(letters: &Mask) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    letters.each(|part| parts.push(part.to_vec()));
+    let mut around: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+    letters.spread(&parts, 3, |part, step, at| {
+        if step > 1 {
+            around[part].push(at);
+        }
+    });
+    parts.into_iter().zip(around).collect()
 }
 
 /// How many letters somebody read.
@@ -223,16 +257,9 @@ impl Seen {
     fn label(&self, piece: &Piece) -> Option<Label> {
         let (near, letters) = (&self.near, &self.letters);
         let high = |ends: &Ends| ends[3] - ends[1];
-        let mut parts: Vec<Vec<usize>> = Vec::new();
-        letters.each(|part| parts.push(part.to_vec()));
-        // Past the half pixels at its edge, a letter has the label all around
-        // it, and the rim of the label has it to one side.
-        let mut around: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
-        letters.spread(&parts, 3, |part, step, at| {
-            if step > 1 {
-                around[part].push(at);
-            }
-        });
+        // A letter has the label all around it, and the rim of the label has it
+        // to one side.
+        let (parts, around): (Vec<_>, Vec<_>) = rings(letters).into_iter().unzip();
         let ends: Vec<Ends> = parts.iter().map(|p| near.ends(p, &self.frame)).collect();
         let some: Vec<usize> = (0..parts.len())
             .filter(|at| around[*at].len() > 3)

@@ -4,7 +4,10 @@
 use super::picture::*;
 use super::{fonts, plain, set, surely_out};
 use crate::doubt::is_cut;
+use crate::frame::Frame;
+use crate::label::all_off;
 use crate::mask::Mask;
+use crate::near::Near;
 use crate::{Colour, Face, Image, Outcome, Piece, Role, redraw, settle};
 
 const SIZE: (u32, u32) = (170, 70);
@@ -117,6 +120,58 @@ fn a_label_told_as_the_letters_stays() {
             }
         }
     }
+}
+
+/// A corner of the label is folded over, and its back is as white as the
+/// letters below it.
+#[test]
+fn a_folded_corner_stays() {
+    let one = Lettering {
+        soft: true,
+        angle: -9.0,
+        ..words("HOTEL", 54.0, 28.0, 2.0, WHITE)
+    };
+    let [left, top, right, bottom] = one.bounds();
+    let middle = ((left + right) / 2.0, (top + bottom) / 2.0);
+    let (sin, cos) = one.angle.to_radians().sin_cos();
+    let from_middle = |u: f32, v: f32| {
+        let (x, y) = (u * cos + v * sin, v * cos - u * sin);
+        (middle.0 + x, middle.1 + y)
+    };
+    let ground = Image::textured(SIZE.0, SIZE.1);
+    let mut plate = ground.clone();
+    plate.label(middle, (43.0, 18.0), one.angle, WHITE);
+    plate.label(middle, (41.0, 16.0), one.angle, RED);
+    // The picture shows where the corner was, and its back lies on the rest.
+    let mut cut = ground.clone();
+    cut.label(from_middle(-38.0, -15.0), (7.0, 4.0), one.angle, PINK);
+    for (x, y) in cut.unlike(&ground) {
+        *plate.at_mut(x, y) = ground.at(x, y);
+    }
+    let flat = plate.clone();
+    plate.label(from_middle(-33.5, -13.0), (2.5, 2.0), one.angle, WHITE);
+    let image = plate.clone().with(&[&one]);
+    let read = reading(&image, &[&one]);
+    let (out, outcomes) = set(&image, &read, &["나무"]);
+    assert!(is_set(outcomes[0]), "{outcomes:?}");
+    let mut folded = plate.unlike(&flat);
+    assert!(folded.all(|(x, y)| out.at(x, y) == plate.at(x, y)));
+    // Of all that is white, the letters alone are no part of the label.
+    let (piece, base) = all_off(&image, &read.pieces).remove(0);
+    let frame = Frame::of(&piece, SIZE.0, SIZE.1);
+    let near = Near::of(&image, &frame, 14.0);
+    let white = near.those(|at| {
+        let (x, y) = near.place(at);
+        apart(image.at(x, y), WHITE) < 40
+    });
+    let rim = base.unwrap().rim(&near, &frame, &white);
+    let is_rim = |(x, y): (u32, u32)| rim.has(x.into(), y.into());
+    assert!(plate.unlike(&flat).all(is_rim));
+    let letters = white
+        .pixels()
+        .filter(|(x, y)| plate.at(*x, *y) != image.at(*x, *y));
+    assert!(letters.clone().count() > 100);
+    assert_eq!(letters.filter(|at| is_rim(*at)).count(), 0);
 }
 
 /// The tail of a letter may touch a line under the words.

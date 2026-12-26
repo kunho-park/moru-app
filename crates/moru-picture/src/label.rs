@@ -2,6 +2,8 @@
 //! a part of the letters: tell its colour as that of a line around them, or
 //! where all of it is. The pixels know better.
 
+use std::collections::HashMap;
+
 use crate::colour::{Lab, Shades, main_colour};
 use crate::find::{enough, line_height};
 use crate::frame::Frame;
@@ -11,8 +13,27 @@ use crate::settle::{Ends, bound, nearest, rows};
 use crate::view::View;
 use crate::{Colour, Image, Piece};
 
-/// Each of `pieces` as far as it is letters.
-pub(crate) fn all_off(image: &Image, pieces: &[Piece]) -> Vec<Piece> {
+/// What letters stand on, by its colours: a ribbon, or a board of a button.
+#[derive(Clone)]
+pub(crate) struct Base {
+    shades: Shades,
+    /// The one most of it has.
+    pub main: Lab,
+}
+
+impl Base {
+    pub fn has(&self, colour: Lab) -> bool {
+        self.shades.have(colour)
+    }
+
+    /// Whether it is about the one most of it has, in any light.
+    pub fn is_mostly(&self, colour: Lab) -> bool {
+        colour.distance(self.main) < 0.12 || colour.is_shade_of(self.main)
+    }
+}
+
+/// Each of `pieces` as far as it is letters, and what those stand on.
+pub(crate) fn all_off(image: &Image, pieces: &[Piece]) -> Vec<(Piece, Option<Base>)> {
     let mut left = enough(image);
     let one = |piece: &Piece| {
         let frame = Frame::of(piece, image.width, image.height);
@@ -21,7 +42,7 @@ pub(crate) fn all_off(image: &Image, pieces: &[Piece]) -> Vec<Piece> {
                 left = rest;
                 off(image, piece)
             }
-            None => piece.clone(),
+            None => (piece.clone(), None),
         }
     };
     pieces.iter().map(one).collect()
@@ -29,11 +50,21 @@ pub(crate) fn all_off(image: &Image, pieces: &[Piece]) -> Vec<Piece> {
 
 /// `piece` in a box round its letters alone, and with no line or shadow but
 /// what is their own.
-fn off(image: &Image, piece: &Piece) -> Piece {
+fn off(image: &Image, piece: &Piece) -> (Piece, Option<Base>) {
     let mut piece = piece.clone();
     let Some(mut seen) = Seen::of(image, &piece) else {
-        return piece;
+        return (piece, None);
     };
+    if let Some(right) = seen.the_other_way_round(image, &piece) {
+        (piece, seen) = right;
+    }
+    if seen.is_turned_back(&piece) {
+        piece.angle = -piece.angle;
+        match Seen::of(image, &piece) {
+            Some(turned) => seen = turned,
+            None => return (piece, None),
+        }
+    }
     [piece.outline, piece.depth] = seen.own_sides(&piece);
     if let Some((ends, label)) = seen.on_a_label(&piece) {
         let mut close = piece.clone();
@@ -42,7 +73,7 @@ fn off(image: &Image, piece: &Piece) -> Piece {
             Seen::of(image, &close)
         };
         let Some(closer) = to(&Frame::of(&piece, image.width, image.height), ends) else {
-            return piece;
+            return (piece, None);
         };
         // Some of a picture's own colours may be like that of a shadow, those
         // of a label that ends in the box are not.
@@ -62,7 +93,31 @@ fn off(image: &Image, piece: &Piece) -> Piece {
             piece.outline = Some(line);
         }
     }
-    piece
+    // What is a line or a shadow of theirs is not what they stand on.
+    let sides = [piece.outline, piece.depth].into_iter().flatten();
+    let sides: Vec<Lab> = sides.filter_map(|side| seen.real(side)).collect();
+    let base = seen.label(&piece).map(|label| label.base);
+    let base = base.filter(|base| !sides.iter().any(|side| base.has(*side)));
+    (piece, base)
+}
+
+/// How many letters somebody read.
+pub(crate) fn count(piece: &Piece) -> usize {
+    piece.text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Letters on what they stand on.
+struct Label {
+    base: Base,
+    /// Whether all of it is in the box.
+    is_in_box: bool,
+    /// The pixels of what is on it, its ends, and how high the highest is.
+    letters: Vec<usize>,
+    ends: Vec<Ends>,
+    tallest: f32,
+    /// The ends of what else has their colour, and how much of what is
+    /// around that is the label.
+    rim: Vec<(Ends, f32)>,
 }
 
 /// Letters by their colour alone, and what is around them.
@@ -117,9 +172,22 @@ impl Seen {
     }
 
     /// The line and the shadow somebody saw around the letters, without what
-    /// goes on behind them.
+    /// goes on behind them or is what they stand on in another light.
     fn own_sides(&self, piece: &Piece) -> [Option<Colour>; 2] {
-        [piece.outline, piece.depth].map(|side| side.filter(|side| !self.goes_on(*side)))
+        let sides = [piece.outline, piece.depth];
+        if sides == [None, None] {
+            return sides;
+        }
+        let line = self.line_around().map(|line| Lab::of(line.0));
+        let main = self.label(piece).map(|label| label.base.main);
+        sides.map(|side| {
+            side.filter(|read| {
+                let side = self.real(*read).unwrap_or(Lab::of(read.0));
+                let is_shade = |main| side.is_shade_of(main) || Lab::of(read.0).is_shade_of(main);
+                line.is_some_and(|line| line.distance(side) < 0.1)
+                    || !main.is_some_and(is_shade) && !self.goes_on(*read)
+            })
+        })
     }
 
     /// The letters with `sides`.
@@ -151,10 +219,8 @@ impl Seen {
         far.max(3.0).round() as usize
     }
 
-    /// The ends of the letters, if they stand on something that the box holds
-    /// with them: all of it, and then in which colours, or only its rim that
-    /// has theirs.
-    fn on_a_label(&self, piece: &Piece) -> Option<(Ends, Option<Shades>)> {
+    /// What the letters stand on, if they are as many as the text has.
+    fn label(&self, piece: &Piece) -> Option<Label> {
         let (near, letters) = (&self.near, &self.letters);
         let high = |ends: &Ends| ends[3] - ends[1];
         let mut parts: Vec<Vec<usize>> = Vec::new();
@@ -191,14 +257,14 @@ impl Seen {
             let on = around[at].iter().filter(|at| is_label(**at)).count();
             on as f32 / around[at].len() as f32
         };
-        let shares: Vec<(usize, f32)> = some.iter().map(|at| (*at, share(*at))).collect();
-        let of = |yes: &dyn Fn(f32) -> bool| -> Vec<usize> {
-            let some = shares.iter().filter(|(_, share)| yes(*share));
-            some.map(|(at, _)| *at).collect()
-        };
-        let [on, rim] = [of(&|share| share >= 0.7), of(&|share| share < 0.7)];
-        let count = piece.text.chars().filter(|c| !c.is_whitespace()).count();
-        if on.len() * 3 < count * 2 {
+        let (mut on, mut rim) = (Vec::new(), Vec::new());
+        for at in some.iter().copied() {
+            match share(at) {
+                share if share >= 0.7 => on.push(at),
+                share => rim.push((ends[at], share)),
+            }
+        }
+        if on.len() * 3 < count(piece) * 2 {
             return None;
         }
         // Half of a letter may have another colour, or a line around it.
@@ -216,11 +282,35 @@ impl Seen {
                     }
                 }
             });
-        let on: Vec<Ends> = on.iter().map(|at| whole[*at]).collect();
-        let tallest = on.iter().map(high).fold(0.0, f32::max);
+        let ends: Vec<Ends> = on.iter().map(|at| whole[*at]).collect();
+        Some(Label {
+            tallest: ends.iter().map(high).fold(0.0, f32::max),
+            letters: on.iter().flat_map(|at| &parts[*at]).copied().collect(),
+            base: Base {
+                main: Lab::of(main_colour(middle.iter().map(|at| near.rgb(*at)))?.0),
+                shades: label,
+            },
+            is_in_box,
+            ends,
+            rim,
+        })
+    }
+
+    /// The ends of the letters, if they stand on something that the box holds
+    /// with them: all of it, and then in which colours, or only its rim that
+    /// has theirs.
+    fn on_a_label(&self, piece: &Piece) -> Option<(Ends, Option<Shades>)> {
+        let Label {
+            base,
+            is_in_box,
+            ends,
+            tallest,
+            rim,
+            ..
+        } = self.label(piece)?;
         let Frame { width, height, .. } = self.frame;
         let all = [-width / 2.0, -height / 2.0, width / 2.0, height / 2.0];
-        let (rows, lines) = (rows(on, tallest), piece.text.lines().count().max(1));
+        let (rows, lines) = (rows(ends, tallest), piece.text.lines().count().max(1));
         if rows.len() < lines {
             return None;
         }
@@ -228,23 +318,95 @@ impl Seen {
         let [left, top, right, bottom] = new;
         // The rim of a label is higher than the letters on it, or above or
         // below them. What is neither may be a letter that touches it.
-        let is_rim = |at: &usize| {
-            let [_, t, _, b] = ends[*at];
+        let is_rim = |[_, t, _, b]: &Ends| {
             b - t > tallest * 1.3 || b.min(bottom) - t.max(top) < (b - t) * 0.5
         };
         // One that is on the label for the most part may be a letter as well.
-        let unsure = shares
-            .iter()
-            .filter(|(_, share)| (0.55..0.7).contains(share));
+        let is_letter = |(ends, share): &(Ends, f32)| *share >= 0.55 && !is_rim(ends);
         let most = match () {
-            () if unsure.clone().any(|(at, _)| !is_rim(at)) => return None,
-            () if !rim.is_empty() && rim.iter().all(is_rim) => 0.75,
+            () if rim.iter().any(is_letter) => return None,
+            () if !rim.is_empty() && rim.iter().all(|(ends, _)| is_rim(ends)) => 0.75,
             () if is_in_box => 0.5,
             () => return None,
         };
         let is_small = right - left >= width * 0.45
             && (right - left) * (bottom - top) <= width * height * most;
-        is_small.then_some((new, is_in_box.then_some(label)))
+        is_small.then_some((new, is_in_box.then_some(base.shades)))
+    }
+
+    /// The piece with the colour its letters have, when somebody told that of
+    /// what they stand on: that goes on from one end of the box to the other,
+    /// and something in it looks like as many letters as the text has.
+    fn the_other_way_round(&self, image: &Image, piece: &Piece) -> Option<(Piece, Self)> {
+        let near = &self.near;
+        let mut widest = 0.0_f32;
+        self.letters.each(|part| {
+            let [left, _, right, _] = near.ends(part, &self.frame);
+            widest = widest.max(right - left);
+        });
+        if count(piece) < 3 || widest < self.frame.width * 0.8 {
+            return None;
+        }
+        // Rather one that is nowhere around the box.
+        let usual = near.usual(|at| near.beyond[at] > 0.0);
+        let other = |strange: bool| {
+            let some = (0..near.labs.len()).filter(|at| {
+                let is_in = near.beyond[*at] <= 0.0 && near.solid(*at);
+                let is_new = !strange || !usual.have(near.labs[*at]);
+                is_in && is_new && near.labs[*at].distance(self.letter) > 0.2
+            });
+            main_colour(some.map(|at| near.rgb(at))).map(|(colour, _)| Colour(colour))
+        };
+        let ways = [piece.outline, piece.depth, other(true), other(false)];
+        let mut ways = ways.into_iter().flatten();
+        ways.find_map(|color| {
+            let sides = [piece.outline, piece.depth].map(|side| side.filter(|side| *side != color));
+            let right = Piece {
+                color,
+                outline: sides[0],
+                depth: sides[1],
+                ..piece.clone()
+            };
+            let seen = Self::of(image, &right)?;
+            let label = seen.label(&right)?;
+            // What is within fat letters is narrow and far apart.
+            let wide: f32 = label.ends.iter().map(|ends| ends[2] - ends[0]).sum();
+            let left = label
+                .ends
+                .iter()
+                .map(|ends| ends[0])
+                .fold(f32::MAX, f32::min);
+            let end = label
+                .ends
+                .iter()
+                .map(|ends| ends[2])
+                .fold(f32::MIN, f32::max);
+            let is_text = wide >= (end - left) * 0.5;
+            (is_text && label.base.has(self.letter)).then_some((right, seen))
+        })
+    }
+
+    /// Whether the letters stand in rows when the box is turned the other way
+    /// and not as somebody told it.
+    fn is_turned_back(&self, piece: &Piece) -> bool {
+        if self.frame.angle.abs() < 3.0 {
+            return false;
+        }
+        let Some(label) = self.label(piece) else {
+            return false;
+        };
+        let rows = |way: f32| {
+            let mut rows = HashMap::<i32, usize>::new();
+            for at in &label.letters {
+                let (x, y) = self.near.place(*at);
+                let (sin, cos) = (self.frame.angle * way).to_radians().sin_cos();
+                *rows
+                    .entry((y as f32 * cos - x as f32 * sin) as i32)
+                    .or_default() += 1;
+            }
+            rows.values().map(|count| count * count).sum::<usize>() as f32
+        };
+        rows(-1.0) > rows(1.0) * 1.25
     }
 
     /// Whether a colour somebody saw around the letters goes on behind them:

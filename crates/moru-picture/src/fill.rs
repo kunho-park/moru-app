@@ -29,10 +29,10 @@ pub(crate) fn clear(image: &mut Image, olds: &[&Old], plate: Option<&Image>) {
     let mut left = ALL_TEXTURED;
     for (at, old) in holes.iter().enumerate() {
         let around = Around::of(image, old, &holes[at + 1..]);
+        let (from, by, width) = ((around.left, around.top), around.by, around.width);
         let cells = around.filled(&mut left);
         paint(image, &old.mask, |x, y| {
-            let (x, y) = ((x - around.left) / around.by, (y - around.top) / around.by);
-            cells[y as usize * around.width + x as usize]
+            cells[((y - from.1) / by) as usize * width + ((x - from.0) / by) as usize]
         });
     }
 }
@@ -52,9 +52,11 @@ struct Around {
     width: usize,
     height: usize,
     cells: Vec<[u8; 4]>,
-    /// Which are to be filled, and which else are not known.
+    /// Which are to be filled, which else are not known, and which are around
+    /// the label the letters are on.
     hole: Vec<bool>,
     missing: Vec<bool>,
+    off_label: Vec<bool>,
 }
 
 /// Up to this many pixels are filled with the texture around them; a larger
@@ -98,6 +100,11 @@ impl Around {
             let mut unknown = unknown.iter();
             unknown.any(|other| other.has(i64::from(x), i64::from(y)))
         };
+        let is_off = |(x, y): (u32, u32)| {
+            let [r, g, b, a] = image.at(x.min(image.width - 1), y.min(image.height - 1));
+            let label = old.label.as_ref();
+            a >= 128 && label.is_some_and(|label| !label.has(Lab::of([r, g, b])))
+        };
         let hole: Vec<bool> = places.clone().map(|at| any(&in_hole, at)).collect();
         let missing = places.clone().zip(&hole);
         Around {
@@ -110,6 +117,7 @@ impl Around {
                 .map(|(at, hole)| *hole || any(&in_any, at))
                 .collect(),
             hole,
+            off_label: places.clone().map(|at| any(&is_off, at)).collect(),
             cells: match view {
                 Some(view) => view.image.pixels,
                 None => places.map(|(x, y)| image.at(x, y)).collect(),
@@ -119,20 +127,27 @@ impl Around {
 
     /// The cells with the hole filled. Of the `left` pixels that may get a
     /// texture, its own are taken.
-    fn filled(&self, left: &mut usize) -> Vec<[u8; 4]> {
+    fn filled(mut self, left: &mut usize) -> Vec<[u8; 4]> {
         let holes = self.hole.iter().filter(|hole| **hole).count();
-        let known = self.cells.iter().zip(&self.missing);
-        let mut known = known
-            .filter(|(_, missing)| !**missing)
-            .map(|(cell, _)| cell);
-        let mut colours = HashSet::new();
-        let mut are_few = || {
-            known.all(|cell| {
-                colours.insert(cell);
-                colours.len() <= FEW
-            })
+        let is_drawn = |around: &Self| {
+            let known = around.cells.iter().zip(&around.missing);
+            let mut known = known.filter(|(_, missing)| !**missing);
+            let mut colours = HashSet::new();
+            let mut are_few = || {
+                known.all(|(cell, _)| {
+                    colours.insert(cell);
+                    colours.len() <= FEW
+                })
+            };
+            around.by == 1 && holes <= DRAWN && are_few()
         };
-        if self.by == 1 && holes <= DRAWN && are_few() {
+        if is_drawn(&self) {
+            return self.nearest();
+        }
+        // What is around a label does not go on in it.
+        let off = self.missing.iter_mut().zip(&self.off_label);
+        off.for_each(|(missing, off)| *missing |= off);
+        if is_drawn(&self) {
             return self.nearest();
         }
         let smooth = self.smooth();

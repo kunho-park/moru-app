@@ -1,17 +1,21 @@
 //! New letters in the place and the look of the old ones.
 
-use crate::doubt::{Doubt, contrast};
+use std::collections::HashSet;
+
+use crate::doubt::{Doubt, contrast, is_cut};
 use crate::draw::{Fit, bolder, draw};
 use crate::find::{Old, enough, find, line_height, reach};
-use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen};
+use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen, is_wide};
 use crate::frame::Frame;
-use crate::label;
+use crate::label::{self, Base};
 use crate::mask::Mask;
 use crate::near::Ground;
-use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Weight, fill};
+use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, block, fill};
 
 /// Below this many pixels a letter is hard to read where pixels show.
 const SMALL: f32 = 9.0;
+/// And below this many a syllable is a spot, and then a letter.
+const SPOT: [f32; 2] = [8.0, 5.0];
 
 /// What pixels are to whoever sees the picture.
 #[derive(Clone, Copy, PartialEq)]
@@ -40,16 +44,26 @@ pub(crate) fn redraw(
 ) -> (Image, Vec<Outcome>) {
     let image = canvas.image;
     let mut outcomes = vec![Outcome::Kept; reading.pieces.len()];
-    let text = |at: usize, piece: &Piece| {
-        let text = texts.get(at).copied().flatten().map(seen);
-        text.filter(|text| is_seen(text) && *text != seen(&piece.text))
+    let text = |(at, piece): (usize, &Piece)| {
+        let text = texts.get(at).copied().flatten();
+        let text = text.map(|text| with_signs(&seen(text)));
+        text.filter(|text| is_seen(text) && piece.role != Role::Unsure)
     };
-    let pieces = reading.pieces.iter().enumerate();
-    let texts: Vec<Option<String>> = pieces.map(|(at, piece)| text(at, piece)).collect();
+    let pieces = &reading.pieces;
+    let mut texts: Vec<Option<String>> = pieces.iter().enumerate().map(text).collect();
+    let mut blocks = Blocks {
+        of: block::blocks((image.width, image.height), pieces),
+        stays: texts.iter().map(Option::is_none).collect(),
+    };
+    // What is the same in both languages is not set anew.
+    for (text, piece) in texts.iter_mut().zip(pieces) {
+        text.take_if(|text| *text == seen(&piece.text));
+    }
     if texts.iter().all(Option::is_none) {
         return (image.clone(), outcomes);
     }
-    let pieces = label::all_off(image, &reading.pieces);
+    let (pieces, labels): (Vec<_>, Vec<_>) =
+        label::all_off(image, &reading.pieces).into_iter().unzip();
     let mut set = Set {
         canvas,
         pixels: match (canvas.coarse, canvas.nearest) {
@@ -57,7 +71,7 @@ pub(crate) fn redraw(
             (true, Some(_)) => Pixels::Coarse,
             (true, None) => Pixels::Art,
         },
-        boxes: Boxes::of(image, &pieces),
+        boxes: Boxes::of(image, &pieces, labels),
         pieces,
         words: Vec::new(),
         texts,
@@ -71,11 +85,13 @@ pub(crate) fn redraw(
         *became = match (&words, set.boxes.goes[at]) {
             (None, _) => Outcome::Kept,
             (Some(_), false) => Outcome::NoFont,
-            // Until it is found.
-            (Some(_), true) => Outcome::NotFound,
+            // Until it is set.
+            (Some(_), true) => Outcome::Unclear,
         };
+        blocks.stays[at] |= *became == Outcome::NoFont;
         set.words.push(words.unwrap_or_default());
     }
+    blocks.keep_whole(&mut set.boxes.goes, &mut outcomes);
     // One that had better stay as it was is another neighbour to the rest,
     // which are set once more with that in mind.
     for _ in 0..5 {
@@ -90,14 +106,36 @@ pub(crate) fn redraw(
                 for (at, why) in stay {
                     outcomes[at] = why;
                     set.boxes.goes[at] = false;
+                    blocks.stays[at] = true;
                 }
+                blocks.keep_whole(&mut set.boxes.goes, &mut outcomes);
             }
         }
     }
-    let left = outcomes.iter_mut().zip(&set.boxes.goes);
-    left.filter(|(_, goes)| **goes)
-        .for_each(|(outcome, _)| *outcome = Outcome::Unclear);
     (image.clone(), outcomes)
+}
+
+/// Which pieces are read as one, and which stay as they were.
+struct Blocks {
+    of: Vec<usize>,
+    stays: Vec<bool>,
+}
+
+impl Blocks {
+    /// Half of a list in another language looks broken: where a line stays,
+    /// so do those it is read with.
+    fn keep_whole(&mut self, goes: &mut [bool], outcomes: &mut [Outcome]) {
+        let stays = self.of.iter().zip(&self.stays);
+        let stay: HashSet<usize> = stays
+            .filter(|(_, stays)| **stays)
+            .map(|(of, _)| *of)
+            .collect();
+        for (at, goes) in goes.iter_mut().enumerate() {
+            if *goes && stay.contains(&self.of[at]) {
+                (*goes, self.stays[at], outcomes[at]) = (false, true, Outcome::Beside);
+            }
+        }
+    }
 }
 
 /// What became of some pieces, by their place among all.
@@ -140,6 +178,10 @@ impl Set<'_> {
             Some((*at, why))
         });
         let mut stay: Became = doubts.collect();
+        let found: HashSet<usize> = olds.iter().map(|(at, _)| *at).collect();
+        let goes = self.boxes.goes.iter().enumerate();
+        let lost = goes.filter(|(at, goes)| **goes && !found.contains(at));
+        stay.extend(lost.map(|(at, _)| (at, Outcome::NotFound)));
         if !stay.is_empty() {
             return Err(stay);
         }
@@ -226,7 +268,9 @@ impl Set<'_> {
         let mut out = image.clone();
         let olds: Vec<&Old> = ready.iter().map(|ready| &ready.old).collect();
         fill::clear(&mut out, &olds, self.canvas.plate);
-        let still = ready.iter().filter(|ready| ready.old.is_in(&out));
+        let still = ready.iter().filter(|Ready { old, .. }| {
+            old.is_in(&out) || is_cut(image, &out, &old.mask, old.letters.count())
+        });
         let still: Became = still.map(|ready| (ready.at, Outcome::Unclear)).collect();
         if !still.is_empty() {
             return Err(still);
@@ -263,7 +307,10 @@ impl Set<'_> {
         }
         let faint = ready.iter().zip(&parts).filter(|(ready, new)| {
             let (new, old) = (contrast(&out, new), contrast(image, &ready.old.letters));
-            new.is_some_and(|new| new < old.unwrap_or(0.0).clamp(0.16, 0.4) * 0.5)
+            let is_faint = |new| new < old.unwrap_or(0.0).clamp(0.16, 0.4) * 0.5;
+            let mut text = self.texts[ready.at].iter().flat_map(|text| text.chars());
+            let least = if text.any(is_wide) { SPOT[0] } else { SPOT[1] };
+            ready.fit.em < least || new.is_some_and(is_faint)
         });
         let faint: Became = faint.map(|(ready, _)| (ready.at, Outcome::Faint)).collect();
         if !faint.is_empty() {
@@ -278,18 +325,20 @@ impl Set<'_> {
     }
 }
 
-/// Where every piece is, and whether its letters go.
+/// Where every piece is, what it stands on, and whether its letters go.
 pub(crate) struct Boxes {
     frames: Vec<Frame>,
+    labels: Vec<Option<Base>>,
     pub goes: Vec<bool>,
 }
 
 impl Boxes {
     /// All of them, and none goes yet.
-    pub fn of(image: &Image, pieces: &[Piece]) -> Self {
+    pub fn of(image: &Image, pieces: &[Piece], labels: Vec<Option<Base>>) -> Self {
         let frame = |piece| Frame::of(piece, image.width, image.height);
         Boxes {
             frames: pieces.iter().map(frame).collect(),
+            labels,
             goes: vec![false; pieces.len()],
         }
     }
@@ -313,7 +362,8 @@ pub(crate) fn olds(image: &Image, pieces: &[Piece], boxes: &Boxes) -> Vec<(usize
         left = left.checked_sub(frame.area(reach(line), image))?;
         let going = boxes.beside(at, frame.height * 3.0, |goes| goes);
         let staying = boxes.beside(at, frame.height * 3.0, |goes| !goes);
-        find(image, &pieces[at], frame, &going, &staying)
+        let label = boxes.labels[at].as_ref();
+        find(image, &pieces[at], label, frame, &going, &staying)
     };
     let going = (0..pieces.len()).filter(|at| boxes.goes[*at]);
     let mut olds: Vec<(usize, Old)> = going.filter_map(|at| Some((at, find(at)?))).collect();
@@ -337,6 +387,19 @@ fn seen(text: &str) -> String {
     text.chars()
         .filter(|c| *c == '\n' || !c.is_control())
         .collect()
+}
+
+/// A text whose signs are all behind words: no line has nothing else.
+pub(crate) fn with_signs(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let is_signs = is_seen(line) && !line.contains(char::is_alphanumeric);
+        match lines.last_mut() {
+            Some(last) if is_signs => last.push_str(line.trim()),
+            _ => lines.push(line.to_owned()),
+        }
+    }
+    lines.join("\n")
 }
 
 fn is_seen(text: &str) -> bool {

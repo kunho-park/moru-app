@@ -6,6 +6,7 @@ use crate::art::{Colours, own_letters};
 use crate::colour::{Lab, main_colour, median};
 use crate::doubt::{Doubt, Found};
 use crate::frame::Frame;
+use crate::label::{Base, count};
 use crate::mask::Mask;
 use crate::near::{Ground, Near};
 use crate::view::View;
@@ -31,6 +32,8 @@ pub(crate) struct Old {
     /// What speaks against taking them out.
     pub doubt: Option<Doubt>,
     pub ground: Ground,
+    /// What they stand on, where that is known on a picture.
+    pub label: Option<Base>,
     pub look: Look,
     /// How high its capitals are, without what hangs below a line.
     pub capital: f32,
@@ -92,10 +95,11 @@ pub(crate) fn enough(image: &Image) -> usize {
 
 /// Find the letters of `piece` in the box `frame`, beside the boxes of
 /// lettering that goes as well and of what stays. `None` when nothing in it
-/// has the letters' colour.
+/// has the letters' colour. `label` is what they stand on, if it is known.
 pub(crate) fn find(
     image: &Image,
     piece: &Piece,
+    label: Option<&Base>,
     frame: &Frame,
     going: &[Frame],
     staying: &[Frame],
@@ -103,16 +107,24 @@ pub(crate) fn find(
     let line = line_height(piece, frame);
     let bounds = frame.bounds(reach(line), image.width, image.height);
     let Some(view) = View::of(image, bounds, line) else {
-        return look(image, piece, frame, going, staying);
+        return look(image, piece, label, frame, going, staying);
     };
     let (going, staying) = (view.frames(going), view.frames(staying));
-    let old = look(&view.image, piece, &view.frame(frame), &going, &staying)?;
+    let old = look(
+        &view.image,
+        piece,
+        label,
+        &view.frame(frame),
+        &going,
+        &staying,
+    )?;
     Some(view.whole(old))
 }
 
 fn look(
     image: &Image,
     piece: &Piece,
+    label: Option<&Base>,
     frame: &Frame,
     going: &[Frame],
     staying: &[Frame],
@@ -125,7 +137,13 @@ fn look(
     let close = near.those(|at| near.beyond[at] <= margin && mine(at));
     let inside = near.those(|at| near.beyond[at] <= (line * 0.15).max(1.0) && mine(at));
 
-    let ground = near.ground(piece, frame, line, mine);
+    let on_it = |colour: Lab| label.is_some_and(|label| label.has(colour));
+    let is_label = |at: usize| label.is_some_and(|label| label.has(near.labs[at]));
+    // What is around a label is not behind the letters on it.
+    let ground = match near.ground(piece, frame, line, mine) {
+        ground if label.is_some() && !ground.colour().is_some_and(on_it) => Ground::Picture,
+        ground => ground,
+    };
     let known = ground != Ground::Picture;
     let behind = ground.colour();
     let around = near.shades(|at| close.on[at] && !inside.on[at]);
@@ -139,7 +157,13 @@ fn look(
             let letter = Lab::of(near.real(piece.color, least, solid.clone())?);
             let told = near.told(read.clone(), solid.clone());
             let colours = Colours::of(&near, frame, letter, &told, mine);
-            colours.map(|colours| colours.drawn(&near, line, (letter, &told), &inside))
+            colours.map(|colours| {
+                let mut art = colours.drawn(&near, line, (letter, &told), &inside);
+                // A ribbon may have a colour of its own as well.
+                let is_base = |at| label.is_some_and(|label| label.is_mostly(near.labs[at]));
+                art.letters = near.those(|at| art.letters.on[at] && !is_base(at));
+                art
+            })
         }
     };
     let drawn = match &art {
@@ -149,7 +173,7 @@ fn look(
             near.solid(at)
                 && match known {
                     true => !is_ground(at),
-                    false => !around.have(near.labs[at]),
+                    false => !around.have(near.labs[at]) && !is_label(at),
                 }
         }),
     };
@@ -295,9 +319,21 @@ fn look(
             }
             None => !near.solid(at),
         };
+        // A line drawn under the words in a colour of its own is none of
+        // theirs, though a tail may touch it.
+        let is_own = |at: usize| {
+            let here = near.labs[at];
+            here.is_mixed(&own) || own.iter().any(|colour| here.distance(*colour) < 0.12)
+        };
+        let under = near.those(|at| drawn.on[at] && near.solid(at) && !is_own(at));
+        let under = under.parts(|part| {
+            let [left, top, right, bottom] = near.ends(part, frame);
+            right - left > line * 3.0 && bottom - top < line * 0.4
+        });
         let mask = apart
             .or(&joined)
-            .grown(soft + 1, |at| close.on[at] && faint(at));
+            .grown(soft + 1, |at| close.on[at] && faint(at))
+            .less(&under);
         (mask, near.those(|_| false))
     } else {
         // What is joined to the letters and like nothing around them was
@@ -328,7 +364,21 @@ fn look(
         let some = (line * 0.3).powi(2).max(4.0) as usize;
         (mask, drawing.parts(|part| part.len() >= some))
     };
-    let letters = piece.text.chars().filter(|c| !c.is_whitespace()).count();
+    // Beyond the end of a label there is nothing of a letter on it, but for
+    // the half pixels at its edge.
+    let mask = match label.filter(|_| !known) {
+        Some(label) => {
+            let own: Vec<Lab> = labs.iter().copied().chain([label.main]).collect();
+            let edge = core.grown(1, |_| true);
+            let is_theirs = |at: usize| {
+                let here = near.labs[at];
+                edge.on[at] || label.has(here) || here.is_mixed(&own)
+            };
+            near.those(|at| mask.on[at] && is_theirs(at))
+        }
+        None => mask,
+    };
+    let letters = count(piece);
     let [capital, whole, middle] = heights(&core, frame, line, letters);
     let stroke = core.stroke();
     let found = [sides.outline.map(|(c, _)| c), sides.depth.map(|(c, _)| c)];
@@ -337,6 +387,7 @@ fn look(
         near: &near,
         frame,
         line,
+        count: letters,
         capital,
         rows: (middle - whole / 2.0, middle + whole / 2.0),
         stroke,
@@ -367,6 +418,7 @@ fn look(
         mask,
         drawing,
         ground,
+        label: label.filter(|_| !known).cloned(),
         look: Look {
             fill,
             outline: sides.outline,

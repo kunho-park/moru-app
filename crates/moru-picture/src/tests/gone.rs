@@ -2,7 +2,7 @@
 
 use super::picture::*;
 use super::{fonts, plain, taken_out};
-use crate::{Image, Outcome, redraw, settle};
+use crate::{Image, Outcome, Role, redraw, settle};
 
 const SIZE: (u32, u32) = (170, 70);
 
@@ -256,6 +256,8 @@ fn lettering_beside_it_that_stays_is_left_alone() {
         let mut read = reading(&image, &[&one, &two]);
         // The first box reaches over the tops of the second line.
         read.pieces[0].bounds[3] += 7.0 * 1000.0 / SIZE.1 as f32;
+        // A name is no part of the block above it.
+        read.pieces[1].role = Role::Title;
         for (other, why) in [(None, Outcome::Kept), (Some("漢"), Outcome::NoFont)] {
             let texts = [Some("LINE"), other];
             let (out, outcomes) = redraw(&plain(&image), &read, &texts, &mut fonts());

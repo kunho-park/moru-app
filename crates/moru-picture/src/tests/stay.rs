@@ -3,7 +3,9 @@
 
 use super::picture::*;
 use super::{fonts, plain, set, surely_out};
-use crate::{Colour, Face, Image, Outcome, Piece, redraw, settle};
+use crate::doubt::is_cut;
+use crate::mask::Mask;
+use crate::{Colour, Face, Image, Outcome, Piece, Role, redraw, settle};
 
 const SIZE: (u32, u32) = (170, 70);
 
@@ -69,6 +71,174 @@ fn a_ribbon_is_no_part_of_the_letters_on_it() {
     }
 }
 
+/// Who reads may tell the colour of a label for that of the letters on it,
+/// theirs for that of a line, and the turn of both the wrong way round.
+#[test]
+fn a_label_told_as_the_letters_stays() {
+    for angle in [0.0, 9.0] {
+        let one = Lettering {
+            angle,
+            soft: true,
+            ..words("HOTEL", 56.0, 28.0, 2.0, WHITE)
+        };
+        let [left, top, right, bottom] = one.bounds();
+        let middle = ((left + right) / 2.0, (top + bottom) / 2.0);
+        for (ground, mut plate) in grounds() {
+            plate.label(middle, (47.0, 18.0), angle, WHITE);
+            plate.label(middle, (45.0, 16.0), angle, RED);
+            let image = plate.clone().with(&[&one]);
+            for (outline, turn) in [
+                (Some(Colour(WHITE)), 1.0),
+                (Some(Colour(WHITE)), -1.0),
+                (None, 1.0),
+            ] {
+                let case = format!("{angle} degrees told {turn}, {outline:?}, on {ground}");
+                let mut read = reading(&image, &[&one]);
+                let piece = &mut read.pieces[0];
+                piece.bounds = told([34.0, 12.0, 136.0, 60.0]);
+                (piece.color, piece.outline) = (Colour(RED), outline);
+                piece.angle *= turn;
+                settle(&image, &mut read);
+                assert_eq!(read.pieces[0].angle, angle, "{case}");
+                let (out, outcomes) = set(&image, &read, &["나무"]);
+                assert!(is_set(outcomes[0]), "{case}: {outcomes:?}");
+                // All that is new is on the label and white or red.
+                let is_red = |[r, g, b, _]: [u8; 4]| r > 180 && g.abs_diff(b) < 30;
+                let odd = out
+                    .unlike(&plate)
+                    .find(|(x, y)| !is_red(out.at(*x, *y)) || !is_red(plate.at(*x, *y)));
+                assert_eq!(odd, None, "{case}");
+                let red = out
+                    .pixels
+                    .iter()
+                    .filter(|pixel| apart(**pixel, RED) < 20)
+                    .count();
+                assert!(red > 2000, "{case}: {red} red pixels");
+            }
+        }
+    }
+}
+
+/// The tail of a letter may touch a line under the words.
+#[test]
+fn a_line_under_the_words_stays() {
+    let plain = Image::flat(SIZE.0, SIZE.1, [250, 250, 250]);
+    let one = words("HOpEL", 40.0, 20.0, 3.0, [20, 20, 24]);
+    let bottom = one.bounds()[3] as u32;
+    let mut plate = plain.clone();
+    plate.block([30, bottom - 1, 140, bottom + 3], BLUE);
+    let image = plain.with(&[&one]);
+    let mut lined = image.clone();
+    lined.block([30, bottom - 1, 140, bottom + 3], BLUE);
+    let read = reading(&lined, &[&one]);
+    let (out, outcomes) = set(&lined, &read, &["나무"]);
+    assert!(is_set(outcomes[0]), "{outcomes:?}");
+    let blue = |of: &Image| {
+        of.pixels
+            .iter()
+            .filter(|pixel| apart(**pixel, BLUE) == 0)
+            .count()
+    };
+    assert_eq!(blue(&out), blue(&plate));
+}
+
+/// A letter that is of a colour the picture has as well, and that ends beyond
+/// its box, looks like a part of the picture but for the line around it.
+#[test]
+fn a_word_stays_when_one_letter_was_not_found() {
+    let of = |text, x, colour| Lettering {
+        outline: Some((BLACK, 2.0)),
+        ..words(text, x, 20.0, 3.0, colour)
+    };
+    let (most, last) = (of("HOTE", 20.0, YELLOW), of("L", 92.0, BLUE));
+    let mut plate = Image::textured(SIZE.0, SIZE.1);
+    plate.block([104, 10, 150, 60], BLUE);
+    let image = plate.with(&[&most, &last]);
+    let mut read = reading(&image, &[&most]);
+    read.pieces[0].text = "HOTEL".into();
+    read.pieces[0].bounds = told([18.0, 18.0, 104.0, 43.0]);
+    let (out, outcomes) = set(&image, &read, &["나무"]);
+    assert!(!is_set(outcomes[0]), "{outcomes:?}");
+    assert!(out == image);
+}
+
+#[test]
+fn what_is_cut_through_shows() {
+    let plate = Image::textured(SIZE.0, SIZE.1);
+    let mut ribbon = plate.clone();
+    ribbon.block([20, 20, 150, 50], RED);
+    let went = |image: &Image, [left, top, right, bottom]: [u32; 4]| {
+        let all = [0, 0, SIZE.0, SIZE.1];
+        let is_in = |x, y| (left..right).contains(&x) && (top..bottom).contains(&y);
+        let (mask, mut out) = (Mask::of(all, is_in), image.clone());
+        for (x, y) in mask.pixels() {
+            *out.at_mut(x, y) = plate.at(x, y);
+        }
+        is_cut(image, &out, &mask, 300)
+    };
+    assert!(went(&ribbon, [60, 20, 110, 50]), "the middle of a ribbon");
+    assert!(!went(&ribbon, [20, 20, 150, 50]), "all of it");
+    assert!(!went(&plate, [60, 20, 110, 50]), "nothing but the picture");
+}
+
+/// Lines that are read as one have one language: where one can't be set, or
+/// nobody knows what it is in the other, none is.
+#[test]
+fn a_list_is_set_whole_or_not_at_all() {
+    let list = [
+        words("HOTEL", 12.0, 6.0, 2.0, WHITE),
+        words("THE MILL", 12.0, 26.0, 2.0, WHITE),
+        words("MOON", 12.0, 46.0, 2.0, WHITE),
+    ];
+    let apart = words("LINE", 128.0, 28.0, 2.0, WHITE);
+    let all = [&list[0], &list[1], &list[2], &apart];
+    let image = Image::flat(SIZE.0, SIZE.1, BLUE).with(&all);
+    let read = reading(&image, &all);
+    let one = Some("나무");
+    let after = |read, texts: [Option<&str>; 4]| {
+        let (out, outcomes) = redraw(&plain(&image), read, &texts, &mut fonts());
+        assert!(is_set(outcomes[3]), "what is beside them: {outcomes:?}");
+        let is_whole = !out.unlike(&image).any(|(x, _)| x < 120);
+        assert_eq!(is_whole, !is_set(outcomes[0]), "{outcomes:?}");
+        [outcomes[0], outcomes[1], outcomes[2]]
+    };
+    assert!(after(&read, [one; 4]).into_iter().all(is_set));
+    let beside = |of| [Outcome::Beside, of, Outcome::Beside];
+    // No font has the second, or it has no text, or nobody is sure of it.
+    assert_eq!(
+        after(&read, [one, Some("漢"), one, one]),
+        beside(Outcome::NoFont)
+    );
+    assert_eq!(after(&read, [one, None, one, one]), beside(Outcome::Kept));
+    let mut unsure = read.clone();
+    unsure.pieces[1].role = Role::Unsure;
+    assert_eq!(after(&unsure, [one; 4]), beside(Outcome::Kept));
+    // Or it is not there.
+    let mut lost = read.clone();
+    lost.pieces[1].color = Colour([250, 40, 60]);
+    assert_eq!(after(&lost, [one; 4]), beside(Outcome::NotFound));
+    // A name is the same in both.
+    let same = after(&read, [one, Some("THE MILL"), one, one]);
+    assert!(
+        is_set(same[0]) && same[1] == Outcome::Kept && is_set(same[2]),
+        "{same:?}"
+    );
+}
+
+/// A syllable of a few pixels is a spot, whatever its contrast.
+#[test]
+fn letters_too_small_to_read_stay() {
+    let one = Lettering {
+        soft: true,
+        ..words("HOTEL", 30.0, 20.0, 0.6, WHITE)
+    };
+    let image = Image::flat(SIZE.0, SIZE.1, BLUE).with(&[&one]);
+    let read = reading(&image, &[&one]);
+    let (out, outcomes) = set(&image, &read, &["나무"]);
+    assert_eq!(outcomes[0], Outcome::Faint);
+    assert!(out == image);
+}
+
 /// The same colour around letters is a line when it is as wide as one.
 #[test]
 fn a_line_as_red_as_a_ribbon_stays_a_line() {
@@ -98,7 +268,7 @@ fn a_word_in_many_colours_stays() {
     let letters: Vec<Lettering> = letters
         .map(|(at, (letter, colour))| words(letter, 12.0 + at as f32 * 18.0, 10.0, 3.0, colour))
         .collect();
-    let beside = words("MILL", 12.0, 45.0, 2.0, WHITE);
+    let beside = words("MILL", 112.0, 45.0, 2.0, WHITE);
     for (ground, plate) in [
         ("a picture", Image::textured(SIZE.0, SIZE.1)),
         ("one colour", Image::flat(SIZE.0, SIZE.1, [225, 225, 230])),
@@ -120,7 +290,7 @@ fn a_word_in_many_colours_stays() {
         let (out, outcomes) = set(&image, &read, &["나무", "다리"]);
         assert_eq!(outcomes[0], Outcome::Colours, "on {ground}");
         assert!(is_set(outcomes[1]), "{outcomes:?} on {ground}");
-        assert!(out.unlike(&image).all(|(_, y)| y > 38), "on {ground}");
+        assert!(out.unlike(&image).all(|(x, _)| x > 104), "on {ground}");
     }
 }
 

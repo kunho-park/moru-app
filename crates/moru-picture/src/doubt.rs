@@ -49,11 +49,48 @@ pub(crate) fn contrast(image: &Image, letters: &Mask) -> Option<f32> {
     (!around.is_empty()).then(|| *around.select_nth_unstable_by(middle, f32::total_cmp).1)
 }
 
+/// Whether what went ends in the middle of something that stayed, as when a
+/// shadow was left or a ribbon went as far as the letters: its rim stands out
+/// from what is beside it, more than pixels do that always were side by side.
+pub(crate) fn is_cut(old: &Image, new: &Image, went: &Mask, letters: usize) -> bool {
+    let lab = |[r, g, b, a]: [u8; 4]| (a >= 128).then(|| Lab::of([r, g, b]));
+    let is_odd = |one: [u8; 4], other: [u8; 4]| match (lab(one), lab(other)) {
+        // Nobody tells apart what is nearly black.
+        (Some(a), Some(b)) => {
+            let channels = one.iter().zip(other).take(3);
+            a.distance(b) > 0.1 && channels.map(|(a, b)| a.abs_diff(b)).max() > Some(36)
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    let (mut rim, mut usual) = ((0, 0), (0, 0));
+    for (at, is_in) in went.on.iter().enumerate() {
+        let (x, y) = went.place(at);
+        for (x2, y2) in [(x + 1, y), (x, y + 1)] {
+            if x2 >= new.width || y2 >= new.height {
+                continue;
+            }
+            let [one, other] = [new.at(x, y), new.at(x2, y2)];
+            let is_new = [one != old.at(x, y), other != old.at(x2, y2)];
+            let count = match ([*is_in, went.has(x2.into(), y2.into())], is_new) {
+                ([true, false], [true, false]) | ([false, true], [false, true]) => &mut rim,
+                ([false, false], [false, false]) => &mut usual,
+                _ => continue,
+            };
+            count.0 += usize::from(is_odd(one, other));
+            count.1 += 1;
+        }
+    }
+    let share = |(odd, all): (usize, usize)| odd as f32 / all.max(1) as f32;
+    share(rim) > share(usual) + 0.3 && rim.0 * 8 > letters.max(100)
+}
+
 /// The letters of a piece as they were found.
 pub(crate) struct Found<'a> {
     pub near: &'a Near,
     pub frame: &'a Frame,
     pub line: f32,
+    /// How many letters there should be.
+    pub count: usize,
     pub capital: f32,
     /// From the top of the first line's letters to the foot of the last one's.
     pub rows: (f32, f32),
@@ -77,6 +114,7 @@ impl Found<'_> {
         let letters = self.letters.count() as f32;
         match () {
             () if self.is_left() || self.hues() > 0.15 => Some(Doubt::Colours),
+            () if self.is_plate() || self.is_short() => Some(Doubt::Unclear),
             () if self.thick() as f32 > letters * if self.is_known { 1.0 } else { 0.3 } => {
                 Some(Doubt::Unclear)
             }
@@ -86,7 +124,8 @@ impl Found<'_> {
     }
 
     /// Whether something that stays looks like one more of the letters: as
-    /// high as the rest, beside them and made of lines as wide.
+    /// high as the rest, beside them and made of lines as wide. The box may
+    /// end in the middle of it.
     fn is_left(&self) -> bool {
         let (frame, line, stroke) = (self.frame, self.line, self.stroke);
         let mut is_left = false;
@@ -95,12 +134,61 @@ impl Found<'_> {
             let wide = self.rest.stroke_of(part.iter().copied());
             is_left |= top > self.rows.0 - line * 0.25
                 && bottom < self.rows.1 + line * 0.25
-                && left > -frame.width * 0.52
-                && right < frame.width * 0.52
+                && (left + right).abs() < frame.width * 1.04
                 && bottom - top > self.capital * 0.7
                 && (stroke * 0.4..stroke * 2.5).contains(&wide);
         });
         is_left
+    }
+
+    /// The ends of all letters, how wide the widest is and how many are high.
+    fn sizes(&self) -> ([f32; 4], f32, usize) {
+        let mut all = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let (mut widest, mut count) = (0.0_f32, 0);
+        self.letters.each(|part| {
+            let [left, top, right, bottom] = self.near.ends(part, self.frame);
+            all = [
+                all[0].min(left),
+                all[1].min(top),
+                all[2].max(right),
+                all[3].max(bottom),
+            ];
+            widest = widest.max(right - left);
+            count += usize::from(bottom - top > self.capital * 0.5);
+        });
+        (all, widest, count)
+    }
+
+    /// Whether what was found is one thing from end to end that is mostly
+    /// full, as is what letters stand on.
+    fn is_plate(&self) -> bool {
+        let ([left, top, right, bottom], widest, _) = self.sizes();
+        let full = self.letters.count() as f32 / ((right - left) * (bottom - top)).max(1.0);
+        self.count > 2 && widest > self.frame.width * 0.8 && full > 0.5
+    }
+
+    /// Whether a letter is missing at one end of the box. On a picture, one in
+    /// a colour that is also around the box looks like a part of it, but the
+    /// line or the shadow it has is the same as that of the others.
+    fn is_short(&self) -> bool {
+        let ([left, _, right, _], _, count) = self.sizes();
+        let half = self.frame.width / 2.0;
+        let near = self.near;
+        let (from, to) = match half - right > left + half {
+            true => (right, half),
+            false => (-half, left),
+        };
+        if self.is_known || count >= self.count || to - from < self.capital * 0.5 {
+            return false;
+        }
+        let of_side = (0..near.labs.len()).filter(|at| {
+            let (x, y) = near.place(*at);
+            let (u, v) = self.frame.upright(x as f32 + 0.5, y as f32 + 0.5);
+            let is_there = (from..to).contains(&u) && (self.rows.0..self.rows.1).contains(&v);
+            let mut sides = self.sides.iter();
+            is_there && sides.any(|side| near.labs[*at].distance(*side) < 0.12)
+        });
+        of_side.count() as f32 > (to - from) * self.capital * 0.15
     }
 
     /// How far apart the hues of two letters are at the most. Light and dark

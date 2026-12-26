@@ -23,6 +23,7 @@ use serde::Serialize;
 use crate::archive;
 use crate::cause::{at, cause};
 use crate::handlers::{self, Handler};
+use crate::jar::code_text;
 use crate::lines;
 use crate::lock::{self, Lock, LockEntry, Modpack, Origin};
 pub use crate::mcmeta::{
@@ -553,11 +554,17 @@ fn build_lock(
             *skipped += entries.len();
             continue;
         }
-        match archive::read_path_over(
+        let source = archive::read_path_over(
             Path::new(&config.modpack_root),
             &file.source_path,
             config.overlay.as_deref(),
-        ) {
+        )
+        .or_else(|error| {
+            // The texts in a mod's code make a file where the mod has none.
+            let is_code = file.full.keys().all(|key| code_text::is_key(key));
+            is_code.then(Vec::new).ok_or(error)
+        });
+        match source {
             Ok(bytes) => lock.insert_file(id, &bytes, entries),
             // The translation is in the pack; only its record is missing.
             Err(_) => *skipped += entries.len(),

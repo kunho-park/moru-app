@@ -90,7 +90,7 @@ impl Archive<Cursor<Vec<u8>>> {
 }
 
 impl<R: Read + Seek> Archive<R> {
-    pub(crate) fn new(reader: R) -> io::Result<Self> {
+    pub fn new(reader: R) -> io::Result<Self> {
         Ok(Archive {
             zip: ZipArchive::new(reader)?,
         })

@@ -284,8 +284,6 @@ export type Scan = LanguagePair & {
   pending: number;
   unsupported: string[];
   manual_review: string[];
-  /** Mods whose classes hold display text no language file reaches; the biggest first. */
-  hardcoded?: Hardcoded[];
   minecraft_version: string | null;
   /** The whole pack by mod and kind; the numbers above are without what `scope` leaves out. */
   units?: ScopeUnit[];
@@ -462,10 +460,7 @@ export type RunResult = {
   job: Job;
   stats: Stats;
   unsupported_files: string[];
-  hardcoded?: Hardcoded[];
 };
-/** A mod's display text compiled into its classes: the count and up to five short samples. */
-export type Hardcoded = { mod_id: string; jar: string; count: number; samples: string[] };
 /** A job `delete_jobs` left in place, and why. */
 export type JobRefusal = { id: string; reason: 'invalid' | 'missing' | 'running' | 'busy' | 'applied' | 'failed'; detail?: string };
 /** `remote_left`: deleted jobs whose batches still out could not be cancelled; the provider may still bill them.

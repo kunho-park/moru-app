@@ -17,7 +17,6 @@ pub struct Args {
     pub json: bool,
     pub cache_dir: Option<PathBuf>,
     pub timings: bool,
-    pub hardcoded: bool,
     pub pictures: bool,
 }
 
@@ -148,21 +147,6 @@ fn print_report(report: &Value) {
             );
         }
     }
-    if let Some(mods) = report["hardcoded"].as_array() {
-        println!("[hardcoded] ({})", mods.len());
-        for found in mods {
-            println!(
-                "  {} {} version={} count={}",
-                text(&found["mod_id"]),
-                text(&found["jar"]),
-                text(&found["version"]),
-                text(&found["count"])
-            );
-            for string in items(&found["strings"]) {
-                println!("    [{}] {}", text(&string["kind"]), text(&string["text"]));
-            }
-        }
-    }
 }
 
 fn print_map(map: &Value) {
@@ -252,7 +236,6 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         cache_dir: args.cache_dir.clone(),
     };
     let (result, timings) = Scanner::new(&args.source, &args.target, &[])
-        .with_hardcoded_text(args.hardcoded)
         .with_map_pack(args.resource_pack.as_deref())
         .with_pictures(args.pictures)
         .scan_with(&args.modpack, &options)
@@ -262,25 +245,6 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         report["map"] = json!(map);
     } else if args.resource_pack.is_some() {
         return Err("--resource-pack is for a map".to_owned());
-    }
-    if args.hardcoded {
-        report["hardcoded"] = result
-            .hardcoded
-            .iter()
-            .map(|found| {
-                json!({
-                    "mod_id": found.mod_id,
-                    "jar": found.jar,
-                    "version": found.version,
-                    "count": found.count,
-                    "strings": found.strings.iter().map(|string| json!({
-                        "text": string.text,
-                        "class": string.class_name,
-                        "kind": string.kind,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
     }
     if args.pictures {
         report["pictures"] = result

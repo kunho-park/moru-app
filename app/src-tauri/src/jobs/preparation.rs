@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use moru_core::glossary::GlossaryStore;
-use moru_core::jar::HardcodedMod;
 use moru_runtime::pictures::readings_dir;
 use moru_translate::budget::Metered;
 use moru_translate::model::fallback::{ChainRole, FallbackModel};
@@ -520,7 +519,6 @@ impl<'a> Run<'a> {
             job: self.wb.view(&job, false)?,
             stats: translated.stats,
             unsupported_files: translated.unsupported,
-            hardcoded: hardcoded::views(&translated.hardcoded),
         })
     }
 }
@@ -532,8 +530,6 @@ pub(super) struct Translated {
     pub(super) stats: Stats,
     /// Source files it could not read.
     pub(super) unsupported: Vec<String>,
-    /// Mods whose classes hold display text.
-    pub(super) hardcoded: Vec<HardcodedMod>,
 }
 
 /// A role's models, asked with one call first when nobody asked for the run.
@@ -700,7 +696,6 @@ impl Run<'_> {
             completed: outcome.stop == Stop::Completed,
             stats: outcome.stats,
             unsupported: scan.unsupported,
-            hardcoded: scan.hardcoded,
         }))
     }
 

@@ -903,6 +903,25 @@ fn overrides_only_export_writes_the_lock_without_a_pack() {
     );
 }
 
+/// A mod without a language file has one here once its code has a text.
+#[test]
+fn text_in_the_code_of_a_mod_without_a_lang_file_is_in_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = code_text::key("sample", "Quit");
+    let mut translated = file(
+        "mods/sample.jar!/assets/sample/lang/en_us.json",
+        &[(&key, "끝내기")],
+        &[(&key, "끝내기")],
+        "sample",
+    );
+    translated.source = entries(&[(&key, "Quit")]);
+    let result = generate(&config(tmp.path()), &[translated]).unwrap();
+    let lock = result.lock.unwrap();
+    assert_eq!((lock.entry_count(), result.lock_skipped), (1, 0));
+    let written = read_json(&result.resourcepack_files[0]);
+    assert_eq!(written.get(&key).map(String::as_str), Some("끝내기"));
+}
+
 #[test]
 fn a_lang_path_shared_by_two_sources_locks_the_first() {
     let tmp = tempfile::tempdir().unwrap();

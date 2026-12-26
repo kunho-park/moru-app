@@ -1,0 +1,12 @@
+window {
+    size(256,236)
+    panel('','positional') {
+        button('apply','Apply') {
+            tooltips('Send the recipe','to the machine')
+        }
+        button('clear','Clear') { // everything
+            tooltips('Don\'t keep what','is in there')
+        }
+        togglebutton('channel1','1')
+    }
+}

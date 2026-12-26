@@ -83,10 +83,6 @@ enum Command {
         /// Print where the time went, on stderr.
         #[arg(long)]
         timings: bool,
-        /// Also read mod jars' classes for display text no language file
-        /// reaches.
-        #[arg(long)]
-        hardcoded: bool,
         /// Also list the pictures of menus, screens and guide books that may
         /// have words in them.
         #[arg(long)]
@@ -223,7 +219,6 @@ fn dispatch(
             json,
             cache_dir,
             timings,
-            hardcoded,
             pictures,
         } => scan::run(&scan::Args {
             modpack: modpack_path,
@@ -233,7 +228,6 @@ fn dispatch(
             json,
             cache_dir,
             timings,
-            hardcoded,
             pictures,
         }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),

@@ -23,6 +23,7 @@ use serde::Serialize;
 use crate::archive;
 use crate::cause::{at, cause};
 use crate::handlers::{self, Handler};
+use crate::jar::code_text;
 use crate::lines;
 use crate::lock::{self, Lock, LockEntry, Modpack, Origin};
 pub use crate::mcmeta::{
@@ -54,6 +55,9 @@ pub enum Route {
     SkipExtracted,
     /// Rows of a map, which only its translated copy takes.
     World,
+    /// Names in a file with a player's own settings. The rows are in the lock
+    /// for the game mod, and the file stays with the player.
+    GameMod,
 }
 
 impl Route {
@@ -64,6 +68,7 @@ impl Route {
             Route::SkipJarData => "skip_jar_data",
             Route::SkipExtracted => "skip_extracted",
             Route::World => "world",
+            Route::GameMod => "game_mod",
         }
     }
 }
@@ -100,6 +105,9 @@ pub fn route_for(source_path: &str) -> Route {
     // A page's folder may be named like one the override markers match.
     if in_archive && crate::structured::guide::accepts(&norm) {
         return Route::ResourcePack;
+    }
+    if crate::structured::datapack::has_settings(&norm) {
+        return Route::GameMod;
     }
     if crate::structured::datapack::accepts(&norm) {
         return if !in_archive || server_pack::location(&norm).is_some() {
@@ -307,7 +315,7 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
                 }
                 continue;
             }
-            Route::SkipExtracted | Route::World => continue,
+            Route::SkipExtracted | Route::World | Route::GameMod => continue,
             Route::ResourcePack | Route::Override => {}
         }
         if file.fresh.is_empty() {
@@ -474,7 +482,7 @@ pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Opt
             "{RESOURCEPACK_DIRNAME}/{}",
             lang_pack_path(config, source_path, namespace)
         ),
-        Route::Override => format!(
+        Route::Override | Route::GameMod => format!(
             "{OVERRIDES_DIRNAME}/{}",
             override_pack_path(config, source_path)
         ),
@@ -554,11 +562,17 @@ fn build_lock(
             *skipped += entries.len();
             continue;
         }
-        match archive::read_path_over(
+        let source = archive::read_path_over(
             Path::new(&config.modpack_root),
             &file.source_path,
             config.overlay.as_deref(),
-        ) {
+        )
+        .or_else(|error| {
+            // The texts in a mod's code make a file where the mod has none.
+            let is_code = file.full.keys().all(|key| code_text::is_key(key));
+            is_code.then(Vec::new).ok_or(error)
+        });
+        match source {
             Ok(bytes) => lock.insert_file(id, &bytes, entries),
             // The translation is in the pack; only its record is missing.
             Err(_) => *skipped += entries.len(),

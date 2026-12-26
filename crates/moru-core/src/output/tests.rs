@@ -945,6 +945,42 @@ fn overrides_only_export_writes_the_lock_without_a_pack() {
     );
 }
 
+/// The file also says where this player's chat window is.
+#[test]
+fn names_beside_the_settings_of_a_player_are_only_in_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = "config/chatplus/chatplus-v2.7.0.json";
+    write(&tmp.path().join("modpack").join(path), "{}");
+    let key = "chatWindows.0.tabSettings.tabs.0.name.0001";
+    let result = generate(
+        &config(tmp.path()),
+        &[locked_file(path, &[(key, "전리품")], &[(key, "Loot")], "")],
+    )
+    .unwrap();
+    assert!(result.override_files.is_empty() && result.left_out.is_empty());
+    let lock = result.lock.unwrap();
+    assert!(lock.files().contains_key(&format!("overrides/{path}")));
+}
+
+/// A mod without a language file has one here once its code has a text.
+#[test]
+fn text_in_the_code_of_a_mod_without_a_lang_file_is_in_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = code_text::key("sample", "Quit");
+    let mut translated = file(
+        "mods/sample.jar!/assets/sample/lang/en_us.json",
+        &[(&key, "끝내기")],
+        &[(&key, "끝내기")],
+        "sample",
+    );
+    translated.source = entries(&[(&key, "Quit")]);
+    let result = generate(&config(tmp.path()), &[translated]).unwrap();
+    let lock = result.lock.unwrap();
+    assert_eq!((lock.entry_count(), result.lock_skipped), (1, 0));
+    let written = read_json(&result.resourcepack_files[0]);
+    assert_eq!(written.get(&key).map(String::as_str), Some("끝내기"));
+}
+
 #[test]
 fn a_lang_path_shared_by_two_sources_locks_the_first() {
     let tmp = tempfile::tempdir().unwrap();

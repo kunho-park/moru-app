@@ -93,9 +93,52 @@ fn pages_and_their_language_folders() {
         "mods/o.jar!/assets/oracle_index/books/oritech/data/oritech/properties/item.json",
         "mods/o.jar!/assets/oracle_index/books/oritech/assets/oritech/a.mdx",
         "mods/x.jar!/assets/x/lang/en_us.json",
+        "mods/create.jar!/assets/create/lang/README.md",
+        "mods/x.jar!/assets/x/credits.md",
         "config/notes/readme.md",
     ] {
         assert!(!accepts(other), "{other}");
+    }
+}
+
+#[test]
+fn a_guide_in_a_folder_its_mod_has_named() {
+    const PAGE: &str =
+        "mods/mi.jar!/assets/modern_industrialization/mi_guidebook/lategame/fusion.md";
+    let korean = PAGE.replace("mi_guidebook/", "mi_guidebook/_ko_kr/");
+    assert!(accepts(PAGE) && accepts(&korean));
+    assert_eq!(
+        locale_slot(&korean),
+        locale_slot(PAGE).map(|(base, _)| (base, "ko_kr".to_owned()))
+    );
+    assert_eq!(target_path(PAGE, "ko_kr").as_deref(), Some(korean.as_str()));
+
+    let found = |page: &str| {
+        crate::structured::extract(Handler::Guide, PAGE, page.as_bytes()).expect("a page")
+    };
+    let page = "---\r
+item_ids:\r
+  - modern_industrialization:fusion_reactor\r
+navigation:\r
+  title: \"Fusion\"\r
+---\r
+\r
+Needs a lot of power.\r
+";
+    assert_eq!(
+        found(page),
+        entries(&[
+            ("navigation.title", "Fusion"),
+            ("text.1", "Needs a lot of power.")
+        ])
+    );
+    // What else can lie there: notes for translators, books of other mods.
+    for other in [
+        "# Actions\n\nEvery mode has four.\n",
+        "---\ntitle: Notes\n---\n\nnavigation:\n",
+        "",
+    ] {
+        assert_eq!(found(other), Entries::new(), "{other}");
     }
 }
 

@@ -1,336 +1,473 @@
-//! A Java class file's header and constant pool, and nothing after them:
-//! every string literal written in the source is in the pool, so methods,
-//! fields and bytecode are never read.
+//! A Java class file, as far as the text in its code needs it: its constants,
+//! its fields and methods with their code, how calls that are linked at run
+//! time are made, and the annotations that say what a class is for.
+//!
+//! Jars come from anywhere. A file that is not what the format says is no
+//! class at all, and no number in one makes room for more than it brings.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 
 use simd_cesu8::mutf8;
 
 const MAGIC: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
-/// Literal bytes one class may contribute; real classes hold far less.
-const MAX_LITERAL_BYTES: usize = 1024 * 1024;
-/// Class and member names past this are not real names.
-const MAX_NAME_BYTES: usize = 512;
+/// Annotations within annotations; real ones go two or three deep.
+const MAX_NESTED: usize = 8;
 
-/// Payload bytes after the tag byte, per `CONSTANT_*` tag (JVMS 4.4).
-/// `CONSTANT_Utf8` (1) is length-prefixed instead.
-fn fixed_size(tag: u8) -> Option<usize> {
-    Some(match tag {
-        3 | 4 => 4,   // Integer, Float
-        5 | 6 => 8,   // Long, Double
-        7 | 8 => 2,   // Class, String
-        9..=12 => 4,  // Field/Method/InterfaceMethodref, NameAndType
-        15 => 3,      // MethodHandle
-        16 => 2,      // MethodType
-        17 | 18 => 4, // Dynamic, InvokeDynamic
-        19 | 20 => 2, // Module, Package
-        _ => return None,
+pub const ACC_STATIC: u16 = 0x0008;
+
+#[derive(Clone)]
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Reader { data, at: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let bytes = self.data.get(self.at..self.at.checked_add(len)?)?;
+        self.at += len;
+        Some(bytes)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|bytes| bytes[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2)
+            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Option<usize> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().ok()?;
+        usize::try_from(u32::from_be_bytes(bytes)).ok()
+    }
+}
+
+/// One constant, by where it is or by the places it points to.
+#[derive(Clone, Copy)]
+enum Constant {
+    Other,
+    Utf8 { start: u32, len: u16 },
+    String(u16),
+    Class(u16),
+    Member(u16, u16),
+    NameAndType(u16, u16),
+    Handle(u8, u16),
+    MethodType(u16),
+    Dynamic(u16, u16),
+}
+
+/// The constants of a class.
+pub struct Pool<'a> {
+    data: &'a [u8],
+    constants: Vec<Constant>,
+}
+
+/// A field or a method, as code names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Member<'a> {
+    pub owner: &'a str,
+    pub name: &'a str,
+    pub desc: &'a str,
+}
+
+impl<'a> Pool<'a> {
+    fn read(reader: &mut Reader<'a>) -> Option<Self> {
+        let count = usize::from(reader.u16()?);
+        let mut constants = vec![Constant::Other];
+        while constants.len() < count {
+            let constant = match reader.u8()? {
+                1 => {
+                    let len = reader.u16()?;
+                    let start = u32::try_from(reader.at).ok()?;
+                    reader.take(usize::from(len))?;
+                    Constant::Utf8 { start, len }
+                }
+                3 | 4 => {
+                    reader.take(4)?;
+                    Constant::Other
+                }
+                5 | 6 => {
+                    reader.take(8)?;
+                    // A long or a double takes two places.
+                    constants.push(Constant::Other);
+                    Constant::Other
+                }
+                7 => Constant::Class(reader.u16()?),
+                8 => Constant::String(reader.u16()?),
+                9..=11 => Constant::Member(reader.u16()?, reader.u16()?),
+                12 => Constant::NameAndType(reader.u16()?, reader.u16()?),
+                15 => Constant::Handle(reader.u8()?, reader.u16()?),
+                16 => Constant::MethodType(reader.u16()?),
+                19 | 20 => {
+                    reader.take(2)?;
+                    Constant::Other
+                }
+                17 | 18 => Constant::Dynamic(reader.u16()?, reader.u16()?),
+                _ => return None,
+            };
+            constants.push(constant);
+        }
+        Some(Pool {
+            data: reader.data,
+            constants,
+        })
+    }
+
+    fn get(&self, at: u16) -> Constant {
+        let constant = self.constants.get(usize::from(at)).copied();
+        constant.unwrap_or(Constant::Other)
+    }
+
+    fn utf8(&self, at: u16) -> Option<&'a [u8]> {
+        match self.get(at) {
+            Constant::Utf8 { start, len } => {
+                let start = start as usize;
+                self.data.get(start..start + usize::from(len))
+            }
+            _ => None,
+        }
+    }
+
+    /// A name or a descriptor; empty for what can't be one.
+    pub fn name(&self, at: u16) -> &'a str {
+        let bytes = self.utf8(at).unwrap_or_default();
+        std::str::from_utf8(bytes).unwrap_or_default()
+    }
+
+    pub fn class(&self, at: u16) -> &'a str {
+        match self.get(at) {
+            Constant::Class(name) => self.name(name),
+            _ => "",
+        }
+    }
+
+    /// Every class it names; an array by its descriptor.
+    pub fn classes(&self) -> impl Iterator<Item = &'a str> {
+        self.constants
+            .iter()
+            .filter_map(|constant| match *constant {
+                Constant::Class(name) => Some(self.name(name)),
+                _ => None,
+            })
+    }
+
+    /// A text written in the source. One that is no text, but bytes somebody
+    /// keeps in a string, is none.
+    pub fn text(&self, at: u16) -> Option<Cow<'a, str>> {
+        match self.get(at) {
+            Constant::String(text) => mutf8::decode(self.utf8(text)?).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn member(&self, at: u16) -> Option<Member<'a>> {
+        let Constant::Member(owner, member) = self.get(at) else {
+            return None;
+        };
+        let (name, desc) = self.name_and_type(member)?;
+        let owner = self.class(owner);
+        Some(Member { owner, name, desc })
+    }
+
+    fn name_and_type(&self, at: u16) -> Option<(&'a str, &'a str)> {
+        match self.get(at) {
+            Constant::NameAndType(name, desc) => Some((self.name(name), self.name(desc))),
+            _ => None,
+        }
+    }
+
+    /// A method somebody holds on to, with whether a call needs an object.
+    pub fn handle(&self, at: u16) -> Option<(Member<'a>, bool)> {
+        const INVOKE_STATIC: u8 = 6;
+        const NEW_INVOKE_SPECIAL: u8 = 8;
+        match self.get(at) {
+            Constant::Handle(kind, member) => {
+                let of_object = !matches!(kind, INVOKE_STATIC | NEW_INVOKE_SPECIAL);
+                Some((self.member(member)?, of_object))
+            }
+            _ => None,
+        }
+    }
+
+    /// The descriptor a function is called with.
+    pub fn method_type(&self, at: u16) -> &'a str {
+        match self.get(at) {
+            Constant::MethodType(desc) => self.name(desc),
+            _ => "",
+        }
+    }
+
+    /// A call linked at run time: which of [`ClassFile::links`] makes it, its
+    /// name and its descriptor.
+    pub fn dynamic(&self, at: u16) -> Option<(u16, &'a str, &'a str)> {
+        match self.get(at) {
+            Constant::Dynamic(link, member) => {
+                let (name, desc) = self.name_and_type(member)?;
+                Some((link, name, desc))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub struct Method<'a> {
+    pub access: u16,
+    pub name: &'a str,
+    pub desc: &'a str,
+    pub code: Option<Code<'a>>,
+}
+
+pub struct Code<'a> {
+    pub stack: u16,
+    pub locals: u16,
+    pub bytes: &'a [u8],
+    pub handlers: Vec<Handler>,
+}
+
+/// Where the code goes on when something between two places fails.
+#[derive(Debug, Clone, Copy)]
+pub struct Handler {
+    pub start: u16,
+    pub end: u16,
+    pub target: u16,
+}
+
+/// How a call is linked: the method that does it and what it is told.
+pub struct Link<'a> {
+    pub method: u16,
+    args: &'a [u8],
+}
+
+impl Link<'_> {
+    pub fn arg(&self, index: usize) -> Option<u16> {
+        let bytes = self.args.get(index * 2..index * 2 + 2)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+}
+
+/// A value of an annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value<'a> {
+    Text(Cow<'a, str>),
+    /// The descriptor of a class.
+    Class(&'a str),
+    List(Vec<Value<'a>>),
+    Other,
+}
+
+impl<'a> Value<'a> {
+    /// The value itself, or each of a list.
+    pub fn each(&self) -> impl Iterator<Item = &Value<'a>> {
+        match self {
+            Value::List(values) => values.as_slice(),
+            value => std::slice::from_ref(value),
+        }
+        .iter()
+    }
+}
+
+pub struct Annotation<'a> {
+    pub desc: &'a str,
+    pub values: Vec<(&'a str, Value<'a>)>,
+}
+
+pub struct ClassFile<'a> {
+    pub pool: Pool<'a>,
+    pub name: &'a str,
+    /// Empty for `java/lang/Object`.
+    pub superclass: &'a str,
+    pub interfaces: Vec<&'a str>,
+    /// Their names.
+    pub fields: Vec<&'a str>,
+    pub methods: Vec<Method<'a>>,
+    pub links: Vec<Link<'a>>,
+    /// Those of the class that `wanted` asked for.
+    pub annotations: Vec<Annotation<'a>>,
+}
+
+impl<'a> ClassFile<'a> {
+    /// The class in `data`, or `None` for anything that is not one from its
+    /// first byte to its last.
+    pub fn read(data: &'a [u8], wanted: impl Fn(&str) -> bool) -> Option<Self> {
+        let mut reader = Reader::new(data);
+        if reader.take(4)? != MAGIC {
+            return None;
+        }
+        reader.take(4)?; // the version
+        let pool = Pool::read(&mut reader)?;
+        reader.take(2)?; // what it is: public, an interface, an enum
+        let name = pool.class(reader.u16()?);
+        if name.is_empty() {
+            return None;
+        }
+        let superclass = pool.class(reader.u16()?);
+        let mut interfaces = Vec::new();
+        for _ in 0..reader.u16()? {
+            interfaces.push(pool.class(reader.u16()?));
+        }
+        let mut fields = Vec::new();
+        for _ in 0..reader.u16()? {
+            reader.take(2)?;
+            fields.push(pool.name(reader.u16()?));
+            reader.take(2)?;
+            attributes(&mut reader, &pool, |_, _| Some(()))?;
+        }
+        let mut methods = Vec::new();
+        for _ in 0..reader.u16()? {
+            let access = reader.u16()?;
+            let (name, desc) = (pool.name(reader.u16()?), pool.name(reader.u16()?));
+            let mut code = None;
+            attributes(&mut reader, &pool, |kind, value| {
+                if kind == "Code" {
+                    code = Some(Code::read(value)?);
+                }
+                Some(())
+            })?;
+            methods.push(Method {
+                access,
+                name,
+                desc,
+                code,
+            });
+        }
+        let mut links = Vec::new();
+        let mut annotations = Vec::new();
+        attributes(&mut reader, &pool, |kind, mut value| {
+            match kind {
+                "BootstrapMethods" => {
+                    for _ in 0..value.u16()? {
+                        let method = value.u16()?;
+                        let count = usize::from(value.u16()?);
+                        let args = value.take(count * 2)?;
+                        links.push(Link { method, args });
+                    }
+                }
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    for _ in 0..value.u16()? {
+                        let found = annotation(&mut value, &pool, &wanted, MAX_NESTED)?;
+                        annotations.extend(found);
+                    }
+                }
+                _ => {}
+            }
+            Some(())
+        })?;
+        Some(ClassFile {
+            pool,
+            name,
+            superclass,
+            interfaces,
+            fields,
+            methods,
+            links,
+            annotations,
+        })
+    }
+}
+
+/// Shows `each` attribute, by its name, and passes them.
+fn attributes<'a>(
+    reader: &mut Reader<'a>,
+    pool: &Pool<'a>,
+    mut each: impl FnMut(&'a str, Reader<'a>) -> Option<()>,
+) -> Option<()> {
+    for _ in 0..reader.u16()? {
+        let name = pool.name(reader.u16()?);
+        let len = reader.u32()?;
+        each(name, Reader::new(reader.take(len)?))?;
+    }
+    Some(())
+}
+
+impl<'a> Code<'a> {
+    fn read(mut reader: Reader<'a>) -> Option<Self> {
+        let (stack, locals) = (reader.u16()?, reader.u16()?);
+        let len = reader.u32()?;
+        if len > usize::from(u16::MAX) {
+            return None;
+        }
+        let bytes = reader.take(len)?;
+        let mut handlers = Vec::new();
+        for _ in 0..reader.u16()? {
+            let (start, end, target) = (reader.u16()?, reader.u16()?, reader.u16()?);
+            reader.take(2)?;
+            handlers.push(Handler { start, end, target });
+        }
+        Some(Code {
+            stack,
+            locals,
+            bytes,
+            handlers,
+        })
+    }
+}
+
+/// The next annotation, passed whether `wanted` or not.
+fn annotation<'a>(
+    reader: &mut Reader<'a>,
+    pool: &Pool<'a>,
+    wanted: &dyn Fn(&str) -> bool,
+    nested: usize,
+) -> Option<Option<Annotation<'a>>> {
+    let desc = pool.name(reader.u16()?);
+    let keep = wanted(desc);
+    let mut values = Vec::new();
+    for _ in 0..reader.u16()? {
+        let name = pool.name(reader.u16()?);
+        let value = element(reader, pool, keep, nested)?;
+        if keep {
+            values.push((name, value));
+        }
+    }
+    Some(keep.then_some(Annotation { desc, values }))
+}
+
+fn element<'a>(
+    reader: &mut Reader<'a>,
+    pool: &Pool<'a>,
+    keep: bool,
+    nested: usize,
+) -> Option<Value<'a>> {
+    let nested = nested.checked_sub(1)?;
+    Some(match reader.u8()? {
+        b's' => {
+            let at = reader.u16()?;
+            let text = || mutf8::decode(pool.utf8(at)?).ok();
+            match keep.then(text).flatten() {
+                Some(text) => Value::Text(text),
+                None => Value::Other,
+            }
+        }
+        b'c' => Value::Class(pool.name(reader.u16()?)),
+        b'e' => {
+            reader.take(4)?;
+            Value::Other
+        }
+        b'@' => {
+            annotation(reader, pool, &|_| false, nested)?;
+            Value::Other
+        }
+        b'[' => {
+            let mut values = Vec::new();
+            for _ in 0..reader.u16()? {
+                let value = element(reader, pool, keep, nested)?;
+                if keep {
+                    values.push(value);
+                }
+            }
+            Value::List(values)
+        }
+        _ => {
+            reader.take(2)?;
+            Value::Other
+        }
     })
 }
 
-/// Java's modified UTF-8: NUL is `C0 80` and astral characters are
-/// surrogate pairs. Anything else undecodable becomes U+FFFD.
-pub fn decode_mutf8(raw: &[u8]) -> Cow<'_, str> {
-    mutf8::decode_lossy(raw)
-}
-
-/// The parts of one class file's constant pool the hardcoded-text finder
-/// acts on.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClassConstants {
-    /// Values of the `CONSTANT_Utf8` entries a `CONSTANT_String` points
-    /// at: the string literals written in the source, in pool order.
-    pub literals: Vec<String>,
-    /// `Owner.member` for every Field/Method/InterfaceMethodref, which
-    /// tells what kind of class this is without decoding any bytecode.
-    pub refs: BTreeSet<String>,
-}
-
-#[derive(Clone, Copy)]
-enum Slot {
-    Empty,
-    Utf8 { start: usize, len: usize },
-    Class(u16),
-    NameAndType(u16),
-}
-
-fn u16_at(data: &[u8], at: usize) -> u16 {
-    u16::from_be_bytes([data[at], data[at + 1]])
-}
-
-/// The pool of `data`, or `None` for anything that is not a class file
-/// read to the end of its pool: truncated data, another magic number, an
-/// unknown tag. A misparsed pool yields confident nonsense, while a class
-/// that is skipped merely goes unreported.
-pub fn parse_constant_pool(data: &[u8]) -> Option<ClassConstants> {
-    if data.len() < 10 || data[..4] != MAGIC {
-        return None;
-    }
-    // 4..8 minor and major version (the pool format never changed), 8..10
-    // constant_pool_count; valid indices are 1..count.
-    let count = usize::from(u16_at(data, 8));
-    let end = data.len();
-    let mut pos = 10;
-    let mut slots = vec![Slot::Empty; count.max(1)];
-    let mut strings = Vec::new();
-    let mut members = Vec::new();
-    let mut index = 1;
-    while index < count {
-        let &tag = data.get(pos)?;
-        pos += 1;
-        if tag == 1 {
-            if pos + 2 > end {
-                return None;
-            }
-            let len = usize::from(u16_at(data, pos));
-            pos += 2;
-            if pos + len > end {
-                return None;
-            }
-            slots[index] = Slot::Utf8 { start: pos, len };
-            pos += len;
-        } else {
-            let size = fixed_size(tag)?;
-            if pos + size > end {
-                return None;
-            }
-            match tag {
-                8 => strings.push(u16_at(data, pos)),
-                7 => slots[index] = Slot::Class(u16_at(data, pos)),
-                12 => slots[index] = Slot::NameAndType(u16_at(data, pos)),
-                9..=11 => members.push((u16_at(data, pos), u16_at(data, pos + 2))),
-                _ => {}
-            }
-            pos += size;
-            // JVMS 4.4.5: a Long or Double takes two slots. Missing this
-            // shifts every later index by one without failing.
-            if matches!(tag, 5 | 6) {
-                index += 1;
-            }
-        }
-        index += 1;
-    }
-    // A hostile pool can point 65k String entries at one 64 KiB Utf8 entry:
-    // each target is decoded once, the literal bytes are capped, and owner or
-    // member names longer than any real one are not decoded at all.
-    let utf8 = |at: u16, max: usize| match slots.get(usize::from(at)) {
-        Some(&Slot::Utf8 { start, len }) if len <= max => {
-            Some(decode_mutf8(&data[start..start + len]))
-        }
-        _ => None,
-    };
-    let mut taken = vec![false; slots.len()];
-    let mut budget = MAX_LITERAL_BYTES;
-    let mut literals = Vec::new();
-    for at in strings {
-        let Some(seen) = taken.get_mut(usize::from(at)) else {
-            continue;
-        };
-        let Some(&Slot::Utf8 { len, .. }) = slots.get(usize::from(at)) else {
-            continue;
-        };
-        if *seen || len > budget {
-            continue;
-        }
-        *seen = true;
-        budget -= len;
-        literals.extend(utf8(at, len).map(Cow::into_owned));
-    }
-    let mut refs = BTreeSet::new();
-    for (class, name_and_type) in members {
-        let owner = match slots.get(usize::from(class)) {
-            Some(&Slot::Class(name)) => utf8(name, MAX_NAME_BYTES),
-            _ => None,
-        };
-        let member = match slots.get(usize::from(name_and_type)) {
-            Some(&Slot::NameAndType(name)) => utf8(name, MAX_NAME_BYTES),
-            _ => None,
-        };
-        if let (Some(owner), Some(member)) = (owner, member)
-            && !owner.is_empty()
-            && !member.is_empty()
-        {
-            let simple = owner.rsplit('/').next().unwrap_or(&owner);
-            refs.insert(format!("{simple}.{member}"));
-        }
-    }
-    Some(ClassConstants { literals, refs })
-}
-
 #[cfg(test)]
-pub(crate) mod fixtures {
-    //! Class files built byte by byte: a synthesized pool is the only way
-    //! to test what the parser promises without shipping compiled jars.
-
-    pub fn utf8(text: &str) -> Vec<u8> {
-        let raw = simd_cesu8::mutf8::encode(text);
-        let mut out = vec![1];
-        out.extend_from_slice(&u16::try_from(raw.len()).unwrap().to_be_bytes());
-        out.extend_from_slice(&raw);
-        out
-    }
-
-    pub fn string(utf8_index: u16) -> Vec<u8> {
-        let mut out = vec![8];
-        out.extend_from_slice(&utf8_index.to_be_bytes());
-        out
-    }
-
-    pub fn class_entry(utf8_index: u16) -> Vec<u8> {
-        let mut out = vec![7];
-        out.extend_from_slice(&utf8_index.to_be_bytes());
-        out
-    }
-
-    pub fn name_and_type(name_index: u16) -> Vec<u8> {
-        let mut out = vec![12];
-        out.extend_from_slice(&name_index.to_be_bytes());
-        out.extend_from_slice(&name_index.to_be_bytes());
-        out
-    }
-
-    pub fn methodref(class_index: u16, nat_index: u16) -> Vec<u8> {
-        let mut out = vec![10];
-        out.extend_from_slice(&class_index.to_be_bytes());
-        out.extend_from_slice(&nat_index.to_be_bytes());
-        out
-    }
-
-    pub fn long(value: i64) -> Vec<u8> {
-        let mut out = vec![5];
-        out.extend_from_slice(&value.to_be_bytes());
-        out
-    }
-
-    /// A class file whose pool holds `entries`. `tail` stands in for
-    /// access_flags onward, which the parser must never read.
-    pub fn class_file(entries: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
-        let count: u16 = 1 + entries
-            .iter()
-            .map(|entry| if matches!(entry[0], 5 | 6) { 2 } else { 1 })
-            .sum::<u16>();
-        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65];
-        out.extend_from_slice(&count.to_be_bytes());
-        for entry in entries {
-            out.extend_from_slice(entry);
-        }
-        out.extend_from_slice(tail);
-        out
-    }
-
-    /// A class file whose only string literals are `literals`.
-    pub fn literal_class(literals: &[&str]) -> Vec<u8> {
-        let mut entries = Vec::new();
-        for text in literals {
-            entries.push(utf8(text));
-            entries.push(string(u16::try_from(entries.len()).unwrap()));
-        }
-        class_file(&entries, &[0x00, 0x21])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fixtures::*;
-    use super::*;
-
-    /// A Utf8 entry is a literal only when a CONSTANT_String points at it:
-    /// method names, field names and descriptors live in the same pool.
-    #[test]
-    fn only_string_constants_become_literals() {
-        let parsed = parse_constant_pool(&class_file(
-            &[
-                utf8("a real literal"),
-                utf8("getDisplayName"),
-                utf8("()Ljava/lang/String;"),
-                string(1),
-            ],
-            &[0x00, 0x21],
-        ))
-        .unwrap();
-        assert_eq!(parsed.literals, ["a real literal"]);
-    }
-
-    /// Miscounting a Long's two slots does not fail: it silently resolves
-    /// literals to the wrong Utf8 entries.
-    #[test]
-    fn long_constant_consumes_two_pool_slots() {
-        let parsed = parse_constant_pool(&class_file(
-            &[long(1234), utf8("after the long"), string(3)],
-            &[0x00, 0x21],
-        ))
-        .unwrap();
-        assert_eq!(parsed.literals, ["after the long"]);
-    }
-
-    #[test]
-    fn member_refs_resolve_to_owner_dot_member() {
-        let parsed = parse_constant_pool(&class_file(
-            &[
-                utf8("net/minecraft/network/chat/Component"),
-                class_entry(1),
-                utf8("literal"),
-                name_and_type(3),
-                methodref(2, 4),
-            ],
-            &[0x00, 0x21],
-        ))
-        .unwrap();
-        assert!(parsed.refs.contains("Component.literal"));
-    }
-
-    #[test]
-    fn parser_stops_before_access_flags() {
-        let parsed =
-            parse_constant_pool(&class_file(&[utf8("hello there"), string(1)], &[0xFF; 64]))
-                .unwrap();
-        assert_eq!(parsed.literals, ["hello there"]);
-    }
-
-    #[test]
-    fn unparseable_input_returns_none() {
-        let header = |count: u16| {
-            let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65];
-            out.extend_from_slice(&count.to_be_bytes());
-            out
-        };
-        let mut bad_magic = b"PK\x03\x04".to_vec();
-        bad_magic.extend([0; 32]);
-        let mut unknown_tag = header(2);
-        unknown_tag.extend([99, 0, 0]);
-        for (label, data) in [
-            ("empty", Vec::new()),
-            ("bad magic", bad_magic),
-            ("truncated pool", header(40)),
-            ("unknown tag", unknown_tag),
-        ] {
-            assert_eq!(parse_constant_pool(&data), None, "{label}");
-        }
-    }
-
-    #[test]
-    fn modified_utf8_null_is_decoded() {
-        assert_eq!(decode_mutf8(b"a\xc0\x80b"), "a\0b");
-        assert_eq!(decode_mutf8("책".as_bytes()), "책");
-        // Astral characters arrive as surrogate pairs.
-        assert_eq!(decode_mutf8(&simd_cesu8::mutf8::encode("📖")), "📖");
-    }
-
-    /// 65,533 String entries all naming one 64 KiB Utf8 entry would expand
-    /// to 4 GiB of literals; the parser decodes it once.
-    fn pathological() -> Vec<u8> {
-        let page = format!(r#"{{"text":"{}"}}"#, "word ".repeat(13_000));
-        let mut entries = vec![utf8(&page)];
-        entries.extend(std::iter::repeat_n(string(1), 65_533));
-        class_file(&entries, &[0x00, 0x21])
-    }
-
-    #[test]
-    fn repeated_string_entries_decode_once() {
-        let started = std::time::Instant::now();
-        let parsed = parse_constant_pool(&pathological()).unwrap();
-        assert_eq!(parsed.literals.len(), 1);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-    }
-}
+mod tests;

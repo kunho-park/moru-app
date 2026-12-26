@@ -82,6 +82,11 @@ info:
     that leads outside its folder or a decompression bomb answers 400 with
     `refused` beside `error` (RefusedUpload) and is deleted from storage.
     Every translation the app exports passes.
+    Since app 2.2.1 a `resource_pack` may bring the words in pictures too: a
+    `moru.pictures.json` at its top says how to draw them over the player's
+    own pictures (PictureRecipes), and nothing of the pictures themselves is
+    uploaded. An older app sends none; a server that doesn't know the file
+    leaves it where it is, as the game does.
     Every `source_lang` / `target_lang` / `lang` / `source` locale is one of
     the locales Minecraft ships (any language to any other; the server keeps
     the list from the game's pack.mcmeta, currently 145 codes from 26.3,
@@ -539,7 +544,8 @@ paths:
         mod's `resource_pack` has a `moru.lock` at its top, with the rows of
         its own files: a digest of the source text beside each translation,
         and neither the modpack nor the model. A server that doesn't read it
-        leaves it where it is, as the game does.
+        leaves it where it is, as the game does. Since app 2.2.1 it may have
+        a `moru.pictures.json` there too (PictureRecipes).
       security: [{ apiToken: [] }]
       requestBody:
         required: true
@@ -956,12 +962,19 @@ components:
             kind: { type: string, description: the file kind as sent }
             reason:
               type: string
-              enum: [program, path, encrypted, bomb, format, size, missing]
+              enum: [program, path, encrypted, bomb, format, size, missing, pictures]
               description: >
                 format = another kind of archive or no gzip file; size = over
                 the limit of its kind; missing = nothing was uploaded under the
-                key.
-            path: { type: [string, "null"], description: "the file inside the archive, null when it is the archive itself" }
+                key; pictures = its `moru.pictures.json` breaks a rule of
+                PictureRecipes, and `error` says which.
+            path:
+              type: [string, "null"]
+              description: >
+                The file inside the archive, null when it is the archive itself.
+                With `pictures` the picture the recipe is for,
+                `<namespace>/<path>` or its path in the game's folder, or
+                `moru.pictures.json` when it is about all of them.
     CurseForgeSearchResult:
       type: object
       properties:
@@ -1230,7 +1243,9 @@ components:
                   variant with `?variant=plain|bilingual` (absent = plain).
                   v8 `moru_lock` is the run's lock file, not an archive: at
                   least one archive must come with it, and it does not carry
-                  forward to later versions.
+                  forward to later versions. Since app 2.2.1 `resource_pack`
+                  may have a `moru.pictures.json` at its top
+                  (PictureRecipes); the bilingual one doesn't get it.
               object_key: { type: string }
               size:
                 type: integer
@@ -1243,6 +1258,86 @@ components:
           description: which compiled DSPy artifact produced this pack
         stats: { $ref: "#/components/schemas/PackStats" }
         stats_v2: { $ref: "#/components/schemas/StatsV2" }
+    PictureRecipes:
+      type: object
+      description: >
+        `moru.pictures.json` at the top of a plain `resource_pack`: JSON in
+        UTF-8, at most 8 MB. It says how to draw the words in pictures in the
+        target language, over the pictures the player has installed. A
+        registration with a recipe that breaks a rule below is refused
+        (RefusedUpload, reason `pictures`). Fields that are not listed here
+        are ignored. `pictures` and `files` have at most 2000 recipes
+        together. A translation without any picture leaves the file out.
+      required: [version]
+      properties:
+        version: { const: 1 }
+        pictures:
+          type: object
+          description: >
+            By namespace, then by the picture's path under
+            `assets/<namespace>/`. The game takes only such paths, and no `..`
+            or empty step may be in one.
+          additionalProperties:
+            type: object
+            propertyNames: { pattern: '^[a-z0-9_./-]{1,200}\.png$' }
+            additionalProperties: { $ref: "#/components/schemas/PictureRecipe" }
+        files:
+          type: object
+          description: >
+            Pictures in the game's folder that belong to no namespace, by their
+            path there in lower case, with `/`.
+          propertyNames: { maxLength: 204, example: config/fancymenu/assets/exit.png }
+          additionalProperties: { $ref: "#/components/schemas/PictureRecipe" }
+    PictureRecipe:
+      type: object
+      required: [of, pieces]
+      properties:
+        of:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: sha256 of the original PNG file; the recipe is used for no other
+        coarse: { type: boolean, default: false, description: single pixels show in the picture }
+        pieces:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items: { $ref: "#/components/schemas/PicturePiece" }
+    PicturePiece:
+      type: object
+      description: Lettering of one look - a heading, a paragraph, a name.
+      required: [box, color, was]
+      properties:
+        box:
+          type: array
+          items: { type: number }
+          minItems: 4
+          maxItems: 4
+          description: >
+            Left, top, right and bottom in thousandths of the picture. A tilted
+            piece is measured upright, turned about its middle.
+        angle: { type: number, default: 0, description: degrees counter-clockwise }
+        align: { type: string, default: left, description: "left, center or right" }
+        role: { type: string, default: words, description: "words, title, name, code, number or unsure" }
+        face: { type: string, description: "the kind of lettering: pixel, sans, condensed, rounded, serif, blackletter, hand, brush, block" }
+        weight: { type: string, description: "regular, bold or black" }
+        color: { type: string, pattern: "^#[0-9a-fA-F]{6}$" }
+        outline: { type: [string, "null"], description: "a line around the letters, as #rrggbb" }
+        depth: { type: [string, "null"], description: "a shadow or the side of raised letters, as #rrggbb" }
+        was:
+          type: string
+          maxLength: 4000
+          description: >
+            The original with an `x` for every letter and digit of any script,
+            its spaces, line breaks and signs as they are. Any other letter or
+            digit gets the upload refused: the original's words stay with the
+            player.
+        text:
+          type: string
+          maxLength: 4000
+          description: >
+            The translation. Without it the piece stays as it is, and so do the
+            pieces that stand with it as one block. The same as `was`: its
+            pixels stay, and the others may change.
     MapTranslationCreate:
       type: object
       required: [target_lang]

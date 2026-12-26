@@ -861,6 +861,18 @@ fn values_of(text: &str, spans: &[(usize, &str, Kind)], by_line: bool) -> Vec<Op
     spans.iter().map(value).collect()
 }
 
+/// Whether the game puts the same values into both, each as often and written
+/// the same, wherever they stand.
+pub(crate) fn has_same_values(source: &str, candidate: &str) -> bool {
+    let values = |text: &str| {
+        let values = values_of(text, &wide_spans(text), false).into_iter();
+        let mut values: Vec<_> = values.flatten().map(|it| (it.place, it.form)).collect();
+        values.sort_unstable();
+        values
+    };
+    values(source) == values(candidate)
+}
+
 /// Whether `candidate` has the codes of `source`, and each value as often and
 /// written the same, in whatever order they stand. `by_line`: the game fills
 /// in each line for itself.

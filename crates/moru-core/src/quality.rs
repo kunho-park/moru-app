@@ -8,7 +8,6 @@ mod korean;
 mod left_out;
 mod letters;
 mod names;
-mod order;
 mod spacing;
 #[cfg(test)]
 mod tests;
@@ -21,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::glossary::miner::{is_name_key, name_key_prefix};
 use crate::glossary::{LangPair, TermRule};
+use crate::order;
 use crate::placeholder::plain;
 
 pub use left_out::left_out;

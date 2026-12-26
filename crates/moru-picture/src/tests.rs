@@ -7,9 +7,10 @@ mod odd;
 mod picture;
 mod set;
 mod settle;
+mod stay;
 
 use crate::set::{Boxes, olds};
-use crate::{Canvas, Face, Fonts, Image, Outcome, Reading, fill, redraw};
+use crate::{Canvas, Face, Fonts, Image, Outcome, Reading, fill, find, label, redraw};
 
 fn fonts() -> Fonts {
     let mut fonts = Fonts::new(false);
@@ -25,6 +26,19 @@ fn plain(image: &Image) -> Canvas<'_> {
         nearest: None,
         coarse: false,
     }
+}
+
+/// The same when there is no doubt about any of it.
+fn surely_out(image: &Image, reading: &Reading) -> Option<Image> {
+    let pieces = label::all_off(image, &reading.pieces);
+    let mut boxes = Boxes::of(image, &pieces);
+    boxes.goes.fill(true);
+    let olds = olds(image, &pieces, &boxes);
+    let olds: Vec<_> = olds.iter().map(|(_, old)| old).collect();
+    let mut out = image.clone();
+    fill::clear(&mut out, &olds, None);
+    let is_sure = |old: &&find::Old| old.doubt.is_none() && !old.is_in(&out);
+    (olds.len() == pieces.len() && olds.iter().all(is_sure)).then_some(out)
 }
 
 /// `image` with all that `reading` tells of taken out and nothing set.

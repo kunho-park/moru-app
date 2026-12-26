@@ -96,7 +96,8 @@ fn thicker(fit: &Fit, stroke: f32) -> f32 {
 }
 
 /// Draw `fit` in the look of `old`, inside of `edge`: left, top, right and
-/// bottom. Where pixels are `whole`, none has a part of two things.
+/// bottom. Where pixels are `whole`, none has a part of two things. The answer
+/// are the letters themselves.
 pub(crate) fn draw(
     out: &mut Image,
     fit: &Fit,
@@ -104,7 +105,7 @@ pub(crate) fn draw(
     frame: &Frame,
     edge: [u32; 4],
     whole: bool,
-) {
+) -> Mask {
     let look = &old.look;
     let outline = look.outline.map_or(0.0, |(_, width)| width);
     let (dx, dy) = look.depth.map_or((0.0, 0.0), |(_, by)| by);
@@ -153,7 +154,7 @@ pub(crate) fn draw(
     ];
     let [left, top, right, bottom] = part;
     if right <= left || bottom <= top {
-        return;
+        return Mask::of(part, |_, _| false);
     }
     let middle = (x + right_by, y + down_by);
     if fit.squares.is_some() {
@@ -162,14 +163,48 @@ pub(crate) fn draw(
     let more = more / fit.scale;
     // What is too much for one sheet is drawn some rows at a time.
     let rows = ((SHEET / (right - left) as f32) as u32).max(1);
+    let mut on = Vec::with_capacity(((right - left) * (bottom - top)) as usize);
     for top in (top..bottom).step_by(rows as usize) {
         let part = [left, top, right, (top + rows).min(bottom)];
         draw_smooth(out, fit, look, frame, middle, (more, whole), part);
+        on.extend(cover(fit, frame, middle, more, part));
     }
+    Mask::of(part, |_, _| false).with(on)
 }
 
 /// How many pixels a sheet to draw on has at the most.
 const SHEET: f32 = 24_000_000.0;
+
+/// Which pixels of `part` are letters for the most part, row by row.
+fn cover(
+    fit: &Fit,
+    frame: &Frame,
+    (x, y): (f32, f32),
+    more: f32,
+    [left, top, right, bottom]: [u32; 4],
+) -> Vec<bool> {
+    let Some(mut sheet) = Pixmap::new(right - left, bottom - top) else {
+        return Vec::new();
+    };
+    let paint = Paint::default();
+    for (line, (u, v)) in fit.lines.iter().zip(&fit.starts) {
+        let Some(path) = &line.path else { continue };
+        let at = Transform::from_translate(x - left as f32, y - top as f32)
+            .pre_concat(Transform::from_rotate(frame.angle))
+            .pre_translate(*u, *v)
+            .pre_scale(fit.scale, fit.scale);
+        sheet.fill_path(path, &paint, FillRule::Winding, at, None);
+        if more > 0.0 {
+            let stroke = Stroke {
+                width: more,
+                ..Stroke::default()
+            };
+            sheet.stroke_path(path, &paint, &stroke, at, None);
+        }
+    }
+    let pixels = sheet.pixels().iter();
+    pixels.map(|pixel| pixel.alpha() > 127).collect()
+}
 
 /// Letters of any shape, their strokes `more` wider than the font's, as far as
 /// they are in `part`.
@@ -321,10 +356,10 @@ fn draw_squares(
     (x, y): (f32, f32),
     height: f32,
     part: [u32; 4],
-) {
+) -> Mask {
     let [left, top, right, bottom] = part;
     let Some(mut sheet) = Pixmap::new(right - left, bottom - top) else {
-        return;
+        return Mask::of(part, |_, _| false);
     };
     let paint = Paint {
         anti_alias: false,
@@ -376,4 +411,5 @@ fn draw_squares(
         let band = (down * bands as f32).max(0.0) as usize;
         put(i64::from(x), i64::from(row), look.fill[band.min(bands - 1)]);
     }
+    letters
 }

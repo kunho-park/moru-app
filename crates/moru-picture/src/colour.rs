@@ -1,6 +1,6 @@
 //! Colours, and how far apart they look.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -57,6 +57,12 @@ impl Lab {
         ])
     }
 
+    /// The colour without how light it is; grey has none.
+    pub fn hue(self) -> [f32; 2] {
+        let [_, a, b] = self.0;
+        [a, b]
+    }
+
     pub fn distance(self, other: Lab) -> f32 {
         self.squares(other).sqrt()
     }
@@ -97,8 +103,42 @@ impl Shades {
         colour.0.map(|c| (c * 20.0).floor() as i8)
     }
 
+    /// Only those that a good part of them is like.
+    pub fn usual(colours: impl Iterator<Item = Lab>) -> Self {
+        Self::around(Self::cells(colours, 50).into_iter().collect())
+    }
+
+    /// The one most of them are like, in all its shades.
+    pub fn one(colours: impl Iterator<Item = Lab>) -> Self {
+        let mut cells = Self::cells(colours, 20);
+        let mut one: Vec<[i8; 3]> = cells.pop().into_iter().collect();
+        let mut at = 0;
+        while let Some(shade) = one.get(at).copied() {
+            let near = |cell: &mut [i8; 3]| cell.iter().zip(shade).all(|(a, b)| a.abs_diff(b) <= 2);
+            one.extend(cells.extract_if(.., near));
+            at += 1;
+        }
+        Self::around(one.into_iter().collect())
+    }
+
+    /// Where on a scale of colours one of `few` lies, the most usual last.
+    fn cells(colours: impl Iterator<Item = Lab>, few: usize) -> Vec<[i8; 3]> {
+        let (mut counts, mut all) = (HashMap::<[i8; 3], usize>::new(), 0);
+        for colour in colours {
+            *counts.entry(Self::cell(colour)).or_default() += 1;
+            all += 1;
+        }
+        let mut usual: Vec<([i8; 3], usize)> = counts.into_iter().collect();
+        usual.retain(|(_, count)| count * few >= all);
+        usual.sort_by_key(|(cell, count)| (*count, *cell));
+        usual.into_iter().map(|(cell, _)| cell).collect()
+    }
+
     pub fn of(colours: impl Iterator<Item = Lab>) -> Self {
-        let cells: HashSet<[i8; 3]> = colours.map(Self::cell).collect();
+        Self::around(colours.map(Self::cell).collect())
+    }
+
+    fn around(cells: HashSet<[i8; 3]>) -> Self {
         let around = |[l, a, b]: [i8; 3]| {
             let steps = (0..27).map(|at| [at / 9 - 1, at / 3 % 3 - 1, at % 3 - 1]);
             steps.map(move |step| [l + step[0], a + step[1], b + step[2]])
@@ -135,7 +175,7 @@ pub(crate) fn main_colour(
     }
     let share = close.len() as f32 / all as f32;
     // A flat ground is one colour, not the middle of its shades.
-    let mut exact = std::collections::HashMap::<[u8; 3], usize>::new();
+    let mut exact = HashMap::<[u8; 3], usize>::new();
     close
         .iter()
         .for_each(|colour| *exact.entry(*colour).or_default() += 1);

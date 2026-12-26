@@ -17,14 +17,14 @@ mod shape;
 mod uses;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Seek};
+use std::io::{Cursor, Read, Seek};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::class_file::{self, ClassFile};
+use super::class_file::{self, ClassFile, Link};
 use crate::archive::Archive;
 
 const MIXIN: &str = "Lorg/spongepowered/asm/mixin/Mixin;";
@@ -181,9 +181,42 @@ fn find_in<R: Read + Seek>(
     deeper: usize,
     found: &mut Vec<CodeMod>,
 ) -> Option<()> {
-    let names: Vec<(usize, String)> = (0..zip.member_count())
+    let names = member_names(zip);
+    let classes = read_classes(zip, &names, interrupted)?;
+    let first = found.len();
+    if !classes.is_empty() {
+        let texts = texts_of(zip, &names, &classes, source_locale, interrupted)?;
+        if let Some((id, version, texts)) = texts {
+            found.push(CodeMod {
+                id,
+                version,
+                jar: inside.clone(),
+                texts,
+            });
+        }
+    }
+    drop(classes);
+    add_screens(zip, &names, &inside, first, found);
+    let Some(deeper) = deeper.checked_sub(1) else {
+        return Some(());
+    };
+    each_nested(zip, &names, &inside, interrupted, |nested, inside| {
+        find_in(nested, source_locale, interrupted, inside, deeper, found)
+    })
+}
+
+fn member_names<R: Read + Seek>(zip: &Archive<R>) -> Vec<(usize, String)> {
+    (0..zip.member_count())
         .filter_map(|index| Some((index, zip.member_name(index)?.into_owned())))
-        .collect();
+        .collect()
+}
+
+/// The jar's own classes, without those of libraries it brings along.
+fn read_classes<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    names: &[(usize, String)],
+    interrupted: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Vec<u8>>> {
     let mut classes = Vec::new();
     let mut room = CLASSES_LIMIT;
     let is_class = |name: &str| {
@@ -202,23 +235,17 @@ fn find_in<R: Read + Seek>(
             classes.push(bytes);
         }
     }
-    let first = found.len();
-    if !classes.is_empty() {
-        let texts = texts_of(zip, &names, &classes, source_locale, interrupted)?;
-        if let Some((id, version, texts)) = texts {
-            found.push(CodeMod {
-                id,
-                version,
-                jar: inside.clone(),
-                texts,
-            });
-        }
-    }
-    drop(classes);
-    add_screens(zip, &names, &inside, first, found);
-    let Some(deeper) = deeper.checked_sub(1) else {
-        return Some(());
-    };
+    Some(classes)
+}
+
+/// Opens each jar in the jar for `each`, with where it is below the first.
+fn each_nested<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    names: &[(usize, String)],
+    inside: &str,
+    interrupted: &(dyn Fn() -> bool + Sync),
+    mut each: impl FnMut(&mut Archive<Cursor<Vec<u8>>>, String) -> Option<()>,
+) -> Option<()> {
     let is_nested = |name: &str| {
         name.ends_with(".jar")
             && (name.starts_with("META-INF/jarjar/") || name.starts_with("META-INF/jars/"))
@@ -242,19 +269,82 @@ fn find_in<R: Read + Seek>(
             let inside = if inside.is_empty() {
                 name.clone()
             } else {
-                crate::archive::member_path(&inside, name)
+                crate::archive::member_path(inside, name)
             };
-            find_in(
-                &mut nested,
-                source_locale,
-                interrupted,
-                inside,
-                deeper,
-                found,
-            )?;
+            each(&mut nested, inside)?;
         }
     }
     Some(())
+}
+
+/// A text as it stands in the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written<'a> {
+    /// The jar it is in, as [`CodeMod::jar`] has it.
+    pub jar: &'a str,
+    pub class: &'a str,
+    pub method: &'a str,
+    pub text: &'a str,
+}
+
+/// Shows `each` text the code uses, whoever it is for: what [`find`] has
+/// before it follows them. The game mod's speed is measured with it.
+pub fn written<R: Read + Seek>(zip: &mut Archive<R>, each: &mut dyn FnMut(Written)) {
+    written_in(zip, "", NESTED_DEPTH, each);
+}
+
+fn written_in<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    inside: &str,
+    deeper: usize,
+    each: &mut dyn FnMut(Written),
+) -> Option<()> {
+    let names = member_names(zip);
+    for bytes in read_classes(zip, &names, &|| false)? {
+        let Some(class) = ClassFile::read(&bytes, |_| false) else {
+            continue;
+        };
+        for method in &class.methods {
+            let bytes = method.code.as_ref().map_or(&[][..], |code| code.bytes);
+            each_text(&class, bytes, |text| {
+                each(Written {
+                    jar: inside,
+                    class: class.name,
+                    method: method.name,
+                    text,
+                });
+            });
+        }
+    }
+    let deeper = deeper.checked_sub(1)?;
+    each_nested(zip, &names, inside, &|| false, |nested, inside| {
+        written_in(nested, &inside, deeper, each);
+        Some(())
+    })
+}
+
+/// The texts the instructions of a method name, in their order.
+fn each_text(class: &ClassFile, code: &[u8], mut each: impl FnMut(&str)) {
+    let mut show = |constant: u16| {
+        if let Some(text) = class.pool.text(constant).filter(|text| !text.is_empty()) {
+            each(&text);
+        }
+    };
+    let mut at = 0;
+    while let Some(length) = opcodes::length(code, at) {
+        let index = || opcodes::u16_at(code, at + 1).unwrap_or_default() as u16;
+        match code[at] {
+            opcodes::LDC => show(u16::from(code[at + 1])),
+            opcodes::LDC_W => show(index()),
+            opcodes::INVOKEDYNAMIC => {
+                let link = class.pool.dynamic(index());
+                let link = link.and_then(|(link, ..)| class.links.get(usize::from(link)));
+                link.into_iter().flat_map(Link::args).for_each(&mut show);
+            }
+            _ => {}
+        }
+        at += length;
+    }
 }
 
 /// Adds what the files of its screens say to what is found in the jar's code,

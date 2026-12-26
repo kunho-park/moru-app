@@ -248,6 +248,14 @@ impl Link<'_> {
         let bytes = self.args.get(index * 2..index * 2 + 2)?;
         Some(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
+
+    pub fn args(&self) -> impl Iterator<Item = u16> {
+        self.args
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&bytes| u16::from_be_bytes(bytes))
+    }
 }
 
 /// A value of an annotation.

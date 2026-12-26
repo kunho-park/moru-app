@@ -69,6 +69,12 @@
   const initialTab = (params.get('tab') as SettingsTab) || 'general';
   const showChrome = params.get('gallery') === '1' || params.get('chrome') === '1';
   const textScale = params.get('scale');
+  const previewWin = params.get('win') === '1' ? true : params.get('win') === '0' ? false : undefined;
+  const previewUpdate: import('./ipc').UpdateView | null = params.get('update') === '1'
+    ? { phase: 'ready', version: '2.2.0', blocked: null, error: null }
+    : params.get('update') === 'busy'
+      ? { phase: 'ready', version: '2.2.0', blocked: 'translating', error: null }
+      : null;
 
   let selectedId = $state<string>((allIds as readonly string[]).includes(initialId) ? initialId : '1-home');
   let locale = $state<Locale>(['ko', 'en', 'ja', 'zh-CN'].includes(initialLang) ? initialLang : 'ko');
@@ -829,6 +835,8 @@
   {overlay}
   {chatOpen}
   {historyOpen}
+  {previewUpdate}
+  {previewWin}
   onOverlayChange={(next) => (overlayState = next)}
   onChatToggle={(open) => (chatState = open)}
   onHistoryToggle={(open) => (historyState = open)}

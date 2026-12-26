@@ -205,6 +205,8 @@ describe('pixel scaling, modpack origins, left reasons and errors', () => {
     for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
       expect(pictureLeftReason('the letters of this text were not found in its picture', locale).length).toBeGreaterThan(0);
       expect(pictureLeftReason('no font has the letters of this translation', locale).length).toBeGreaterThan(0);
+      expect(pictureLeftReason('the translation came out wrong in its picture', locale))
+        .not.toBe(pictureLeftReason('unknown reason', locale));
       const missing = 'the font East Sea Dokdo could not be fetched: no connection (dns error)';
       expect(pictureLeftReason(missing, locale)).toContain('East Sea Dokdo');
       expect(pictureLeftReason(missing, locale)).not.toContain('dns');

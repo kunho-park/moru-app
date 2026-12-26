@@ -5,7 +5,7 @@
   import { locales } from './copy';
   import type { Flow, PackFacts } from './flow';
   import { flowCopy } from './flowCopy';
-  import type { Locale } from './ipc';
+  import type { Locale, UpdateView } from './ipc';
   import PackAvatar from './PackAvatar.svelte';
   import type { WorkbenchState } from './state.svelte';
   import UpdateChip from './UpdateChip.svelte';
@@ -19,6 +19,8 @@
     overlay = 'none',
     chatOpen = false,
     historyOpen = false,
+    previewUpdate = null,
+    previewWin = undefined,
     onBack,
     onToggleChat,
     onToggleHistory,
@@ -30,6 +32,8 @@
     overlay?: PageOverlay;
     chatOpen?: boolean;
     historyOpen?: boolean;
+    previewUpdate?: UpdateView | null;
+    previewWin?: boolean;
     onBack: () => void;
     onToggleChat: () => void;
     onToggleHistory: () => void;
@@ -37,7 +41,9 @@
   } = $props();
 
   let t = $derived(flowCopy(locale));
-  let customWindow = $derived(wb.client.kind === 'native' && /Windows/i.test(navigator.userAgent));
+  let customWindow = $derived(previewWin ?? (wb.client.kind === 'native' && /Windows/i.test(navigator.userAgent)));
+  let barWidth = $state(0);
+  let updateVisible = $state(false);
   const winLabels: Record<Locale, [string, string, string]> = {
     ko: ['최소화', '최대화 / 복원', '닫기'],
     en: ['Minimize', 'Maximize / restore', 'Close'],
@@ -61,9 +67,39 @@
   const railOrder = ['check', 'start', 'work', 'done'] as const;
   let railIndex = $derived(railStep ? railOrder.indexOf(railStep) : -1);
   let liveJob = $derived(flow.past.find((job) => job.status === 'running' || job.status === 'finishing' || job.status === 'waiting' || job.status === 'needs'));
+  let showLang = $derived(flow.step === 'connect' && overlay === 'none' && Boolean(wb.settings));
+
+  // Keep the update chip and window controls readable at every width by dropping menu text labels before anything squeezes.
+  let layout = $derived.by(() => {
+    const w = barWidth;
+    const hideRail = !railStep || (w > 0 && w <= 960);
+    if (w <= 0) return { showRail: Boolean(railStep), centerRail: Boolean(railStep), compactChrome: false };
+    const padX = w <= 820 ? 28 : Math.min(64, Math.max(32, Math.round(w * 0.06)));
+    const inner = w - padX;
+    const railW = hideRail ? 0 : (locale === 'en' ? 285 : 235);
+    const winW = customWindow ? 122 : 0;
+    const updateW = updateVisible ? (locale === 'ja' ? 186 : locale === 'en' ? 160 : 154) : 0;
+    const langW = showLang ? 120 : 0;
+    const chromeFullW = locale === 'en' ? 324 : locale === 'ja' ? 316 : locale === 'ko' ? 302 : 284;
+    const chromeIconW = 132;
+    const rightGaps = 4 * ((updateVisible ? 1 : 0) + (showLang ? 1 : 0) + (customWindow ? 1 : 0));
+    const rightFull = winW + updateW + langW + chromeFullW + rightGaps;
+    const rightCompact = winW + updateW + langW + chromeIconW + rightGaps;
+    const leftMin = showBack ? (activePack && overlay === 'none' ? 236 : 152) : 96;
+    const gridGaps = hideRail ? 12 : 24;
+    const compactChrome = w <= 820 || leftMin + railW + rightFull + gridGaps + 16 > inner;
+    const rightUsed = compactChrome ? rightCompact : rightFull;
+    const centerRail = !hideRail && rightUsed * 2 + railW + 24 <= inner;
+    return { showRail: !hideRail, centerRail, compactChrome };
+  });
 </script>
 
-<header class="topbar" data-titlebar data-tauri-drag-region={customWindow ? true : undefined}>
+<header
+  class={['topbar', { 'has-rail': layout.showRail, 'is-centered': layout.centerRail }]}
+  bind:clientWidth={barWidth}
+  data-titlebar
+  data-tauri-drag-region={customWindow ? true : undefined}
+>
   <div class="topbar-left">
     {#if showBack}
       <button type="button" class="back-btn" onclick={onBack}>
@@ -84,8 +120,8 @@
     {/if}
   </div>
 
-  <div class="topbar-center">
-    {#if railStep}
+  {#if layout.showRail}
+    <div class="topbar-center">
       <ol class="step-rail" aria-label={t.navSteps}>
         {#each railOrder as item, idx (item)}
           {#if idx > 0}<li class="step-rail-sep" aria-hidden="true"></li>{/if}
@@ -95,12 +131,12 @@
           </li>
         {/each}
       </ol>
-    {/if}
-  </div>
+    </div>
+  {/if}
 
   <div class="topbar-right">
-    <UpdateChip {wb} />
-    {#if flow.step === 'connect' && overlay === 'none' && wb.settings}
+    <UpdateChip {wb} {locale} preview={previewUpdate} onShown={(shown) => (updateVisible = shown)} />
+    {#if showLang}
       <!-- The first screen may be in a language the person does not read. -->
       <label class="lang-pick">
         <Languages size={16} strokeWidth={1.6} aria-hidden="true" />
@@ -110,16 +146,37 @@
         <ChevronDown size={14} strokeWidth={1.7} class="lang-chevron" aria-hidden="true" />
       </label>
     {/if}
-    <button type="button" class={['chrome-btn', { 'is-active': chatOpen }]} aria-expanded={chatOpen} onclick={onToggleChat} title={t.chatOpen}>
+    <button
+      type="button"
+      class={['chrome-btn', { 'is-active': chatOpen, 'is-icon-only': layout.compactChrome }]}
+      aria-expanded={chatOpen}
+      aria-label={t.chatOpen}
+      title={t.chatOpen}
+      onclick={onToggleChat}
+    >
       <MessageSquare size={17} strokeWidth={1.6} aria-hidden="true" />
       <span class="chrome-label">{t.chatOpen}</span>
     </button>
-    <button type="button" class={['chrome-btn', { 'is-active': historyOpen }]} aria-expanded={historyOpen} onclick={onToggleHistory} title={t.pastWork}>
+    <button
+      type="button"
+      class={['chrome-btn', { 'is-active': historyOpen, 'is-icon-only': layout.compactChrome }]}
+      aria-expanded={historyOpen}
+      aria-label={t.pastWork}
+      title={t.pastWork}
+      onclick={onToggleHistory}
+    >
       <History size={17} strokeWidth={1.6} aria-hidden="true" />
       {#if liveJob}<span class={['live-dot', { 'is-warn': liveJob.status === 'waiting' || liveJob.status === 'needs' }]} aria-hidden="true"></span>{/if}
       <span class="chrome-label">{t.pastWork}</span>
     </button>
-    <button type="button" class={['chrome-btn', { 'is-active': overlay === 'settings' }]} aria-current={overlay === 'settings' ? 'page' : undefined} onclick={onOpenSettings} title={t.settings}>
+    <button
+      type="button"
+      class={['chrome-btn', { 'is-active': overlay === 'settings', 'is-icon-only': layout.compactChrome }]}
+      aria-current={overlay === 'settings' ? 'page' : undefined}
+      aria-label={t.settings}
+      title={t.settings}
+      onclick={onOpenSettings}
+    >
       <Settings size={17} strokeWidth={1.6} aria-hidden="true" />
       <span class="chrome-label">{t.settings}</span>
     </button>
@@ -144,17 +201,20 @@
     min-height: var(--chrome-h);
     padding: 8px clamp(16px, 3vw, 32px);
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 12px;
     background: var(--bg);
     border-bottom: 1px solid var(--line-soft);
   }
+  .topbar.has-rail { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .topbar.has-rail.is-centered { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
   .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .brand-btn {
     display: inline-flex;
     align-items: center;
     gap: 9px;
+    flex: none;
     min-height: 40px;
     padding: 0 8px 0 4px;
     border-radius: var(--radius-control);
@@ -172,6 +232,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    flex: none;
     min-height: 40px;
     padding: 0 12px 0 8px;
     border-radius: var(--radius-control);
@@ -189,6 +250,7 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+    flex: 0 1 auto;
     padding-inline-start: 10px;
     border-inline-start: 1px solid var(--line);
     color: var(--fg-muted);
@@ -205,12 +267,14 @@
   .step-rail-item.is-now .step-dot { width: 18px; background: var(--sage); }
   .step-rail-sep { width: 12px; height: 1px; background: var(--line); }
 
-  .topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+  .topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: 4px; flex: none; }
   .chrome-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 7px;
+    flex: none;
     min-height: 40px;
     min-width: 40px;
     padding: 0 12px;
@@ -221,11 +285,16 @@
     white-space: nowrap;
     transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-ui);
   }
+  .chrome-btn :global(svg) { flex: none; }
   .chrome-btn:hover { background: var(--surface); color: var(--fg); }
   .chrome-btn:active { transform: scale(0.97); }
   .chrome-btn.is-active { background: var(--surface-2); color: var(--fg); }
+  .chrome-btn.is-icon-only { width: 40px; padding: 0; }
+  .chrome-btn.is-icon-only .chrome-label { display: none; }
+  .chrome-btn.is-icon-only .live-dot { position: absolute; top: 8px; inset-inline-end: 8px; }
 
-  .lang-pick { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding-inline-start: 10px; border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--fs-sm); font-weight: 520; transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease; }
+  .lang-pick { position: relative; display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 40px; padding-inline-start: 10px; border-radius: var(--radius-control); color: var(--fg-2); font-size: var(--fs-sm); font-weight: 520; transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease; }
+  .lang-pick :global(svg) { flex: none; }
   .lang-pick:hover { background: var(--surface); color: var(--fg); }
   .lang-pick select { appearance: none; min-height: 40px; padding: 0 26px 0 0; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; cursor: pointer; }
   .lang-pick :global(.lang-chevron) { position: absolute; inset-inline-end: 8px; color: var(--fg-subtle); pointer-events: none; }
@@ -234,24 +303,29 @@
   .live-dot { width: 7px; height: 7px; border-radius: var(--radius-full); background: var(--sage); flex: none; }
   .live-dot.is-warn { background: var(--warn); }
 
-  .window-actions { display: flex; margin-inline-end: -8px; }
+  .window-actions { display: flex; flex: none; margin-inline-end: -8px; }
   .window-actions button { display: grid; place-items: center; width: 42px; height: 40px; border-radius: var(--radius-control); color: var(--fg-2); }
   .window-actions button:hover { background: var(--surface-2); color: var(--fg); }
   .window-actions button:last-child:hover { color: var(--danger); }
 
   @media (max-width: 960px) {
-    .topbar { grid-template-columns: minmax(0, 1fr) auto; }
+    .topbar.has-rail, .topbar.has-rail.is-centered { grid-template-columns: minmax(0, 1fr) auto; }
     .topbar-center { display: none; }
   }
   @media (max-width: 820px) {
     .topbar { min-height: 48px; padding: 6px 14px; }
+    .chrome-btn { width: 40px; padding: 0; }
     .chrome-label { display: none; }
+    .chrome-btn .live-dot { position: absolute; top: 8px; inset-inline-end: 8px; }
   }
   @media (max-width: 720px) {
     .crumb-pack { display: none; }
   }
-  :global([data-text-scale='200']) .topbar { grid-template-columns: minmax(0, 1fr) auto; }
+  :global([data-text-scale='200']) .topbar,
+  :global([data-text-scale='200']) .topbar.has-rail,
+  :global([data-text-scale='200']) .topbar.has-rail.is-centered { grid-template-columns: minmax(0, 1fr) auto; }
   :global([data-text-scale='200']) .topbar-center,
   :global([data-text-scale='200']) .chrome-label,
   :global([data-text-scale='200']) .crumb-pack { display: none; }
+  :global([data-text-scale='200']) .chrome-btn { width: 40px; padding: 0; }
 </style>

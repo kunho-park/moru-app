@@ -2,7 +2,7 @@
   import { onDestroy, untrack } from 'svelte';
   import type { Flow } from './flow';
   import { flowCopy } from './flowCopy';
-  import type { Locale } from './ipc';
+  import type { Locale, UpdateView } from './ipc';
   import { keepFocus, modal } from './focus';
   import Notice from './Notice.svelte';
   import type { WorkbenchState } from './state.svelte';
@@ -20,6 +20,8 @@
     overlay?: PageOverlay;
     chatOpen?: boolean;
     historyOpen?: boolean;
+    previewUpdate?: UpdateView | null;
+    previewWin?: boolean;
     onOverlayChange?: (next: PageOverlay) => void;
     onChatToggle?: (open: boolean) => void;
     onHistoryToggle?: (open: boolean) => void;
@@ -38,6 +40,8 @@
     overlay = $bindable<PageOverlay>('none'),
     chatOpen = $bindable(false),
     historyOpen = $bindable(false),
+    previewUpdate = null,
+    previewWin = undefined,
     onOverlayChange,
     onChatToggle,
     onHistoryToggle,
@@ -133,6 +137,8 @@
     {overlay}
     {chatOpen}
     {historyOpen}
+    {previewUpdate}
+    {previewWin}
     onBack={handleBack}
     onToggleChat={() => setChat(!chatOpen)}
     onToggleHistory={() => setHistory(!historyOpen)}

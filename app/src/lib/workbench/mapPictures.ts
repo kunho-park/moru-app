@@ -21,6 +21,12 @@ const leftReasons: Record<string, Words> = {
     'この訳文の文字を描けるフォントがありません',
     '没有可绘制此译文字符的字体',
   ],
+  'the translation came out wrong in its picture': [
+    '그려 넣은 글자가 깨지거나 어색하게 나왔어요',
+    'Translated text did not look right in the picture',
+    '描き込んだ文字が崩れたり不自然になりました',
+    '绘制后的文字显示异常或有残缺',
+  ],
 };
 
 /** As moru-runtime's `lettering.rs` says it; why comes behind it. */

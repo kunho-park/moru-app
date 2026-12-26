@@ -1694,6 +1694,8 @@ fn pictures_a_player_reads_are_found_and_no_others() {
             ("assets/a/font/default.json", font),
             ("assets/a/textures/item/sword.png", &words),
             ("assets/a/textures/gui/broken.png", b"PNG"),
+            ("assets/a/ae2guide/pic/screen.png", &words),
+            ("assets/a/ae2guide/_es_es/pic/screen.png", &words),
         ],
     );
     // The pack's own are few and drawn in every style: somebody looks at all
@@ -1713,10 +1715,11 @@ fn pictures_a_player_reads_are_found_and_no_others() {
             pictures(&result),
             [
                 "mods/a.jar!/assets/a/textures/gui/title.png",
+                "mods/a.jar!/assets/a/ae2guide/pic/screen.png",
                 "config/fancymenu/assets/exit.png",
             ]
         );
-        let [title, exit] = &result.textures[..] else {
+        let [title, _, exit] = &result.textures[..] else {
             unreachable!()
         };
         assert_eq!((title.width, title.height), (160, 64));

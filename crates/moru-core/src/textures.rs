@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 pub use lettered::lettered;
 
+use crate::handlers::is_locale_part;
 use crate::world::PICTURES;
 
 /// Files and pictures larger than this are not looked at.
@@ -320,6 +321,14 @@ pub(crate) fn may_be_read(path: &str, own: bool) -> bool {
     }) || words(name)
         .iter()
         .any(|word| SHOWN.contains(&word.as_str()))
+}
+
+/// The language a guide book has the picture at `path` for, when it lies in the
+/// folder of one: `ae2guide/_es_es/pic/terminal.png`.
+pub(crate) fn language(path: &str) -> Option<&str> {
+    let folders = path.rsplit('/').skip(1);
+    let mut languages = folders.filter_map(|folder| folder.strip_prefix('_'));
+    languages.find(|language| is_locale_part(language))
 }
 
 /// The pictures that quests, menus and other texts of a pack name.

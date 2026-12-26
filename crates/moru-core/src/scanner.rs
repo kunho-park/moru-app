@@ -1222,6 +1222,11 @@ impl Scanner {
             result.textures.extend(more);
         }
         result.textures = overrides::on_top(result.textures, &glyphs, &enabled_packs);
+        // Only who plays in another language sees the pictures for it.
+        result.textures.retain(|picture| {
+            let language = textures::language(&picture.path);
+            language.is_none_or(|language| language == self.source_locale)
+        });
 
         let mark = Instant::now();
         observer.begin(ScanPhase::Pair, Some(result.translation_files.len()));

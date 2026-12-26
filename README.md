@@ -118,9 +118,9 @@ many lines fit and translates the rest.
 
 Mod language files, FTB Quests (legacy SNBT/NBT, 1.20 chapters, 1.21.1 locale tables), BetterQuesting, Heracles and Vault
 Hunters quests, Patchouli and Tinkers' Construct books, GuideME guides (AE2 and its addons) and Oracle Index books (Oritech),
-KubeJS display text, Origins, Puffish Skills, FancyMenu layouts, Darkhax Tips, advancements, `tellraw`/titles/bossbars, and
-the text in loot tables and structure templates (item names and lore, books, signs, lecterns, named mobs) under both the 1.21
-and the older folder names.
+KubeJS display text, Origins, Puffish Skills, FancyMenu layouts, Darkhax Tips, a pack's own title splashes, advancements,
+`tellraw`/titles/bossbars, and the text in loot tables and structure templates (item names and lore, books, signs, lecterns,
+named mobs) under both the 1.21 and the older folder names.
 
 IDs, commands and actions stay as they are; script text put together at run time is listed for you to look at. Server text from a
 jar or ZIP goes into a translation datapack, into a global loader's folder (OpenLoader, Paxi, Global Packs) when the pack has one,

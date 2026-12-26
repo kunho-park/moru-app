@@ -111,8 +111,8 @@ Electron으로 만든 moru 1.x는 1.6.0이 마지막이에요. moru 2는 따로 
 
 모드 언어 파일, FTB Quests(구형 SNBT/NBT, 1.20 챕터, 1.21.1 언어 표), BetterQuesting · Heracles · Vault Hunters 퀘스트, Patchouli ·
 Tinkers' Construct 책, GuideME 가이드(AE2와 애드온) · Oracle Index 책(Oritech), KubeJS 표시 문구, Origins, Puffish Skills, FancyMenu
-화면, Darkhax 로딩 팁, 발전 과제, `tellraw` · 제목 · 보스바, 노획물 목록과 구조물의 글(아이템 이름 · 설명, 책, 표지판, 독서대, 이름 붙은
-몹)을 1.21 전후 폴더 이름 모두에서 옮겨요.
+화면, Darkhax 로딩 팁, 팩이 넣은 첫 화면의 노란 글, 발전 과제, `tellraw` · 제목 · 보스바, 노획물 목록과 구조물의 글(아이템 이름 · 설명,
+책, 표지판, 독서대, 이름 붙은 몹)을 1.21 전후 폴더 이름 모두에서 옮겨요.
 
 ID · 명령 · 동작은 그대로 두고, 스크립트가 실행될 때 조합되는 문구는 직접 볼 수 있게 목록에 남겨요. 모드 jar나 ZIP에서 나온 서버 문구는 번역
 데이터팩에 담아요. 전역 로더(OpenLoader, Paxi, Global Packs)가 있으면 그 폴더에, 없으면 월드마다 `datapacks/`에 넣어요. 이미 만들어진

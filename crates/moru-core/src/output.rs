@@ -99,7 +99,7 @@ pub fn route_for(source_path: &str) -> Route {
     {
         return Route::ResourcePack;
     }
-    if crate::structured::menu::tips_relative(&norm).is_some() {
+    if crate::structured::menu::pack_relative(&norm).is_some() {
         return Route::ResourcePack;
     }
     // A page's folder may be named like one the override markers match.
@@ -655,7 +655,7 @@ fn suffix_as_written(path: &str) -> &str {
 /// modpack-relative path counts as rooted, so `assets/…` at the top
 /// matches too. A guide page moves into its language folder instead.
 fn asset_relative(config: &OutputConfig, source_path: &str) -> Option<String> {
-    if let Some(rel) = crate::structured::menu::tips_relative(source_path) {
+    if let Some(rel) = crate::structured::menu::pack_relative(source_path) {
         return Some(rel.to_owned());
     }
     let guide =

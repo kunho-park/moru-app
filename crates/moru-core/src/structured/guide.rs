@@ -11,14 +11,13 @@
 mod tests;
 
 use std::borrow::Cow;
-use std::fmt::Write;
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
 
-use super::Picks;
+use super::{Picks, inline};
 use crate::parsers::Entries;
 use crate::parsers::json::{self, Object};
 use crate::placeholder;
@@ -765,17 +764,6 @@ fn brace_end(text: &str, start: usize) -> Option<usize> {
 
 // ---- Inline markup
 
-const KEEP_OPEN: &str = "<md-keep raw=\"";
-const LINK_OPEN: &str = "<md-link to=\"";
-const LINK_CLOSE: &str = "</md-link>";
-
-static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<md-keep raw="([^"]*)"/>|<md-link to="([^"]*)">|</md-link>"#)
-        .expect("inline markup pattern")
-});
-static ENTITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&#(\d{1,7});").expect("entity pattern"));
-
 /// A link in the text of a link is none in Markdown, and more of them than
 /// this are no one's text.
 const MAX_LINKS: usize = 8;
@@ -797,24 +785,22 @@ fn protect_inline(markdown: &str, links: usize) -> String {
             b'`' => {
                 let run = markdown[at..].bytes().take_while(|&b| b == b'`').count();
                 match code_end(markdown, at, run) {
-                    Some(end) => Some((end, keep(&markdown[at..end]))),
+                    Some(end) => Some((end, Cow::Owned(inline::keep(&markdown[at..end])))),
                     None => {
                         at += run;
                         continue;
                     }
                 }
             }
-            b'!' if bytes.get(at + 1) == Some(&b'[') => {
-                link_end(markdown, at + 1).map(|(_, end)| (end, keep(&markdown[at..end])))
-            }
+            b'!' if bytes.get(at + 1) == Some(&b'[') => link_end(markdown, at + 1)
+                .map(|(_, end)| (end, Cow::Owned(inline::keep(&markdown[at..end])))),
             b'[' => link_end(markdown, at).map(|(label, end)| {
                 if links == MAX_LINKS {
-                    return (end, keep(&markdown[at..end]));
+                    return (end, Cow::Owned(inline::keep(&markdown[at..end])));
                 }
                 let target = &markdown[label.end + 2..end - 1];
                 let text = protect_inline(&markdown[label], links + 1);
-                let link = format!("{LINK_OPEN}{}\">{text}{LINK_CLOSE}", escape(target));
-                (end, Cow::Owned(link))
+                (end, Cow::Owned(inline::link(&text, target)))
             }),
             b'<' => tag_end(markdown, at).map(|end| (end, guarded(&markdown[at..end]))),
             b'{' => brace_end(markdown, at).map(|end| (end, guarded(&markdown[at..end]))),
@@ -898,76 +884,13 @@ fn guarded(raw: &str) -> Cow<'_, str> {
     let protected = placeholder::protect(raw);
     match protected.placeholders.as_slice() {
         [only] if only.original == raw => Cow::Borrowed(raw),
-        _ => keep(raw),
+        _ => Cow::Owned(inline::keep(raw)),
     }
 }
 
-fn keep(raw: &str) -> Cow<'static, str> {
-    Cow::Owned(format!("{KEEP_OPEN}{}\"/>", escape(raw)))
-}
-
-/// Numeric references for every character another placeholder pattern
-/// reacts to, so the tag stays one token.
-fn escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if matches!(
-            c,
-            '&' | '"' | '<' | '>' | '{' | '}' | '%' | '§' | '$' | '\\'
-        ) {
-            let _ = write!(out, "&#{};", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn unescape(text: &str) -> Cow<'_, str> {
-    ENTITY.replace_all(text, |caps: &regex::Captures<'_>| {
-        caps[1]
-            .parse()
-            .ok()
-            .and_then(char::from_u32)
-            .map_or_else(|| caps[0].to_owned(), String::from)
-    })
-}
-
-/// Translated text back to Markdown on one line. Links whose tags came back
-/// out of order lose the link, never the words.
+/// Translated text back to Markdown on one line.
 fn restore_inline(text: &str, cell: bool) -> String {
-    let mut depth = 0i32;
-    let mut ordered = true;
-    for caps in MARKUP.captures_iter(text) {
-        if caps.get(2).is_some() {
-            depth += 1;
-            ordered &= depth == 1;
-        } else if caps.get(1).is_none() {
-            depth -= 1;
-            ordered &= depth == 0;
-        }
-    }
-    ordered &= depth == 0;
-    let mut out = String::with_capacity(text.len());
-    let mut target = None;
-    let mut last = 0;
-    for caps in MARKUP.captures_iter(text) {
-        let whole = caps.get(0).expect("a match has a whole");
-        push_prose(&mut out, &text[last..whole.start()], cell);
-        if let Some(raw) = caps.get(1) {
-            out.push_str(&unescape(raw.as_str()));
-        } else if let Some(to) = caps.get(2) {
-            if ordered {
-                out.push('[');
-                target = Some(unescape(to.as_str()).into_owned());
-            }
-        } else if ordered && let Some(to) = target.take() {
-            let _ = write!(out, "]({to})");
-        }
-        last = whole.end();
-    }
-    push_prose(&mut out, &text[last..], cell);
-    out
+    inline::restore(text, |out, prose| push_prose(out, prose, cell))
 }
 
 fn push_prose(out: &mut String, text: &str, cell: bool) {

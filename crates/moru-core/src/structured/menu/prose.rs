@@ -1,12 +1,13 @@
 //! Editable spans never include controls. In particular FancyMenu's nested
 //! placeholders aren't JSON, and a Markdown URL can have balanced parentheses.
 
-use std::{ops::Range, sync::LazyLock};
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
 use regex::Regex;
 
 use super::Style;
 use crate::placeholder::JAVA_CONVERSIONS;
+use crate::structured::inline;
 
 const LITERALS: &str = r#"(?x)
     (?i: (?: [a-z][a-z0-9+.-]*:// | mailto: | www\. ) [^\s<>\[\]{}()"']+ )
@@ -47,13 +48,69 @@ static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("FancyMenu Markdown line prefix")
 });
 
-pub(super) struct Part {
-    pub span: Range<usize>,
-    /// It is what a link reads as.
-    pub link: bool,
+/// `[words](target)` with nothing else among its words.
+pub(super) struct Link {
+    span: Range<usize>,
+    words: Range<usize>,
+    target: Range<usize>,
 }
 
-pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Part> + '_ {
+/// What is translated at once: the text between two controls. A link is none
+/// of them, or its words and those around it would be translated each by
+/// itself.
+pub(super) struct Part {
+    pub span: Range<usize>,
+    links: Vec<Link>,
+    /// It is only what a link reads as.
+    pub link: bool,
+    /// How many stretches of words there are, and how many links with words,
+    /// if every link ends a stretch. Such parts were numbered one by one.
+    pub stretches: usize,
+    pub named: usize,
+}
+
+impl Part {
+    fn plain(span: Range<usize>, link: bool) -> Self {
+        Self {
+            span,
+            links: Vec::new(),
+            link,
+            stretches: usize::from(!link),
+            named: usize::from(link),
+        }
+    }
+
+    /// The part of `text` as a translator gets it.
+    pub fn text<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if self.links.is_empty() {
+            return Cow::Borrowed(&text[self.span.clone()]);
+        }
+        let mut out = String::with_capacity(self.span.len() * 2);
+        let mut at = self.span.start;
+        for link in &self.links {
+            out.push_str(&text[at..link.span.start]);
+            let (words, target) = (&text[link.words.clone()], &text[link.target.clone()]);
+            out.push_str(&inline::link(words, target));
+            at = link.span.end;
+        }
+        out.push_str(&text[at..self.span.end]);
+        Cow::Owned(out)
+    }
+
+    /// A translation as the menu has it.
+    pub fn written<'t>(&self, translation: &'t str) -> Cow<'t, str> {
+        if self.links.is_empty() {
+            Cow::Borrowed(translation)
+        } else {
+            Cow::Owned(inline::restore(translation, String::push_str))
+        }
+    }
+}
+
+pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Part> {
+    if matches!(style, Style::Whole) {
+        return vec![Part::plain(0..text.len(), false)].into_iter();
+    }
     let trimmed = text.trim();
     let mut start = 0;
     let mut end = text.trim_end().len();
@@ -69,27 +126,111 @@ pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Part> + '_
     if start != 0 && verbatim(text[start..].trim()) {
         start = end;
     }
-    let mut link = false;
-    std::iter::from_fn(move || {
-        while start < end {
-            let control = next_control(text, start, style);
-            let part = text[start..control.as_ref().map_or(end, |range| range.start)].trim();
-            let within = link;
-            match control.as_ref().map(|range| &text[range.clone()]) {
-                Some("[") => link = names_link(text, control.as_ref().map_or(end, |c| c.start)),
-                Some(address) if address.starts_with("](") => link = false,
-                _ => {}
-            }
-            start = control.map_or(end, |range| range.end);
-            if part.chars().any(char::is_alphabetic) {
-                let offset = part.as_ptr().addr() - text.as_ptr().addr();
-                return Some(Part {
-                    span: offset..offset + part.len(),
-                    link: within,
-                });
-            }
+    let mut parts = Vec::new();
+    let mut links = Vec::new();
+    let mut at = start;
+    // Between the brackets of a link that has more than words in them.
+    let mut within = false;
+    while start < end {
+        let control = next_control(text, at, style).unwrap_or(end..end);
+        if let Some(link) = plain_link(text, control.start, style) {
+            at = link.span.end;
+            links.push(link);
+            continue;
         }
-        None
+        stretch(
+            text,
+            start..control.start,
+            std::mem::take(&mut links),
+            within,
+            &mut parts,
+        );
+        match &text[control.clone()] {
+            "[" => within = names_link(text, control.start),
+            address if address.starts_with("](") => within = false,
+            _ => {}
+        }
+        start = control.end;
+        at = start;
+    }
+    parts.into_iter()
+}
+
+/// The parts of the text at `span`, which has these links and no other
+/// control.
+fn stretch(
+    text: &str,
+    span: Range<usize>,
+    mut links: Vec<Link>,
+    within: bool,
+    parts: &mut Vec<Part>,
+) {
+    let worded = |span: &Range<usize>| text[span.clone()].contains(char::is_alphabetic);
+    let from = std::iter::once(span.start).chain(links.iter().map(|link| link.span.end));
+    let to = links.iter().map(|link| link.span.start).chain([span.end]);
+    let around: Vec<_> = from
+        .zip(to)
+        .map(|(from, to)| trimmed(text, from..to))
+        .filter(worded)
+        .collect();
+    if around.is_empty() {
+        let words = links.iter().map(|link| trimmed(text, link.words.clone()));
+        parts.extend(words.filter(worded).map(|words| Part::plain(words, true)));
+        return;
+    }
+    // A link without words is no part of the sentence at its ends.
+    let mut span = trimmed(text, span);
+    while links
+        .first()
+        .is_some_and(|link| link.span.start == span.start && !worded(&link.words))
+    {
+        span = trimmed(text, links.remove(0).span.end..span.end);
+    }
+    while links
+        .last()
+        .is_some_and(|link| link.span.end == span.end && !worded(&link.words))
+    {
+        span = trimmed(
+            text,
+            span.start..links.pop().map_or(span.end, |link| link.span.start),
+        );
+    }
+    if links.is_empty() {
+        parts.push(Part::plain(span, within));
+        return;
+    }
+    parts.push(Part {
+        span,
+        stretches: around.len(),
+        named: links.iter().filter(|link| worded(&link.words)).count(),
+        links,
+        link: false,
+    });
+}
+
+/// `span` without the space at its ends.
+fn trimmed(text: &str, span: Range<usize>) -> Range<usize> {
+    let words = &text[span.clone()];
+    let start = span.start + words.len() - words.trim_start().len();
+    start..start + words.trim().len()
+}
+
+/// The link at `start`, if one is there.
+fn plain_link(text: &str, start: usize, style: Style) -> Option<Link> {
+    if !text[start..].starts_with('[') {
+        return None;
+    }
+    let close = balanced(text, start, b'[', b']', false)?;
+    if !text[close..].starts_with('(') {
+        return None;
+    }
+    let end = balanced(text, close, b'(', b')', false)?;
+    let words = start + 1..close - 1;
+    let control = next_control(text, words.start, style)?;
+    (control.start == words.end).then_some(Link {
+        span: start..end,
+        words,
+        target: close + 1..end - 1,
     })
 }
 
@@ -123,7 +264,7 @@ const SERIALIZED_NEWLINE: &str = "%%!serialized_property_newline!%%";
 
 fn next_control(text: &str, from: usize, style: Style) -> Option<Range<usize>> {
     let before = &text[..from];
-    let fancy = !matches!(style, Style::Literal);
+    let fancy = matches!(style, Style::Fancy | Style::Markdown);
     if before.is_empty()
         || before.ends_with(['\r', '\n'])
         || (fancy && (before.ends_with("%n%") || before.ends_with(SERIALIZED_NEWLINE)))
@@ -154,7 +295,7 @@ fn next_control(text: &str, from: usize, style: Style) -> Option<Range<usize>> {
         }
     }
     let tokens = match style {
-        Style::Literal => &*LITERAL_TOKENS,
+        Style::Whole | Style::Literal => &*LITERAL_TOKENS,
         Style::Fancy => &*FANCY_TOKENS,
         Style::Markdown => &*MARKDOWN_TOKENS,
     };
@@ -213,7 +354,7 @@ fn link_end(text: &str, start: usize, style: Style) -> usize {
             {
                 return start + offset;
             }
-            '%' if !matches!(style, Style::Literal)
+            '%' if matches!(style, Style::Fancy | Style::Markdown)
                 && (tail[offset..].starts_with("%n%")
                     || tail[offset..].starts_with(SERIALIZED_NEWLINE)) =>
             {

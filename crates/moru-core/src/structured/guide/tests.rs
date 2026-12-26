@@ -1,5 +1,6 @@
 use super::*;
 use crate::handlers::Handler;
+use crate::structured::inline::{KEEP_OPEN, LINK_OPEN};
 
 fn apply(path: &str, page: &[u8], translated: &Entries) -> Result<Vec<u8>, String> {
     crate::structured::written(Handler::Guide, path, page, translated)

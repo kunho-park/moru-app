@@ -881,7 +881,10 @@ pub fn added_value<'t>(source: &str, target: &'t str) -> Option<&'t str> {
     let given = given.iter().flatten().count();
     let spans = wide_spans(target);
     let values = values_of(target, &spans, false);
-    let mut values = values.iter().zip(&spans).filter(|(value, _)| value.is_some());
+    let mut values = values
+        .iter()
+        .zip(&spans)
+        .filter(|(value, _)| value.is_some());
     values.nth(given).map(|(_, (_, literal, _))| *literal)
 }
 

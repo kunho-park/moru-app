@@ -680,7 +680,7 @@ impl OpenAi {
                 ),
                 REVOKE => Reply::json(200, json!({})),
                 "/v1/models" => (self.models)(),
-                "/v1/responses" => (self.responses)(&request),
+                "/v1/responses" => (self.responses)(request),
                 other => panic!("unexpected request: {other}"),
             };
             if self.dated { reply.served(now) } else { reply }
@@ -1082,7 +1082,8 @@ async fn job_with_pictures(seen: fn() -> Reply) -> (usize, usize, Vec<String>) {
 #[tokio::test]
 async fn whatever_a_picture_meets_the_words_are_translated() {
     let words = ["North Gate 번역", "The mill is closed today. 번역"];
-    let ways: [(&str, fn() -> Reply); 7] = [
+    type Way = (&'static str, fn() -> Reply);
+    let ways: [Way; 7] = [
         ("400", || {
             Reply::json(400, json!({"error": {"code": "invalid_image"}}))
         }),

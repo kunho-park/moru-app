@@ -36,6 +36,10 @@ public class Shown {
         return Component.literal(state);
     }
 
+    Component whenSomebodyJoins() {
+        return StartTest.warning();
+    }
+
     Component withALine() {
         return Component.translatable("sample.title");
     }

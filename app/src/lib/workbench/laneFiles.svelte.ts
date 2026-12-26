@@ -73,7 +73,7 @@ export function laneName(path: string, locale: Locale = 'en'): string {
   const kind = parts.includes('patchouli_books') ? 'Patchouli'
     : parts.includes('ftbquests') ? 'FTB Quests'
     : parts.includes('oracle_index') ? 'Oracle Index'
-    : parts.includes('ae2guide') || (parts.includes('guides') && /\.md$/i.test(file)) ? 'GuideME'
+    : /\.md$/i.test(file) ? 'GuideME'
     : null;
   const jar = archives.length > 1 ? archives.at(-2)?.split('/').at(-1) : undefined;
   if (jar) return kind ? `${modName(jar)} · ${kind}` : modName(jar);

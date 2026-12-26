@@ -6,8 +6,12 @@
 //! to a call that puts it on the screen. The game mod shows a translation
 //! only where such a text is drawn, so one found too many is a line nobody
 //! sees, and what is found is taken broadly.
+//!
+//! Some mods keep what their screens say in files that only they read
+//! ([`gui_files`]). To the game mod that is text like any other in the code.
 
 mod flow;
+mod gui_files;
 mod opcodes;
 mod shape;
 mod uses;
@@ -37,6 +41,8 @@ const CLASS_LIMIT: u64 = 16 * 1024 * 1024;
 const CLASSES_LIMIT: usize = 256 * 1024 * 1024;
 const LANG_LIMIT: u64 = 32 * 1024 * 1024;
 const METADATA_LIMIT: u64 = 1024 * 1024;
+/// The largest screen has 47 KB.
+const SCREEN_LIMIT: u64 = 1024 * 1024;
 /// Jars within a jar: how large, how many, and how deep.
 const NESTED_LIMIT: u64 = 128 * 1024 * 1024;
 const NESTED_COUNT: usize = 256;
@@ -48,7 +54,8 @@ const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// made of, chemical elements, keys of a keyboard.
 const TABLE: usize = 40;
 /// A mod with so many texts that its own language file has too writes that
-/// file with its code, and shows what is in the file.
+/// file with its code, and shows what is in the file. Only a text that is
+/// shown right where it is written stays English then.
 const MADE_BY_CODE: usize = 50;
 
 /// Who reads a text.
@@ -122,16 +129,28 @@ static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
     .expect("library pattern compiles")
 });
 
-/// Classes nobody meets in play: tests, demos, and what writes a mod's data
-/// files while it is built.
-static FOR_DEVELOPERS: LazyLock<Regex> = LazyLock::new(|| {
+/// Classes that write a mod's data files while it is built, and what is drawn
+/// over the game for whoever looks for a bug in the mod.
+static NOT_FOR_PLAYERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
-        (?:^|/)(?i:gametests?|tests?|testplots|debug|datagen|data/(?:gen|generators?|recipes?|advancements?|providers?))/
-        | (?:Test|Tests|Testing|TestPlots?|GameTest\w*|Debug\w*Command|Demo|DataGen\w*)$
-        | (?:Lang|Language|Recipe|Advancement|Model|BlockState|Tag|Loot\w*|Book)s?(?:Generator|Provider|Gen)$",
+        (?:^|/)(?i:datagen|data/(?:gen|generators?|recipes?|advancements?|providers?))/
+        | DataGen\w*$
+        | (?:Lang|Language|Recipe|Advancement|Model|BlockState|Tag|Loot\w*|Book)s?(?:Generator|Provider|Gen)$
+        | Debug\w*(?:Overlay|H(?i:ud))$",
     )
     .expect("developer pattern compiles")
+});
+
+/// What a class is called that somebody tries things with. Some are part of
+/// the game all the same: [`only_tried`].
+static TRIES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        (?:^|/)(?i:gametests?|tests?|testplots|debug)/
+        | (?:Test|Tests|Testing|TestPlots?|GameTest\w*|Debug\w*Command|Demo)$",
+    )
+    .expect("test pattern compiles")
 });
 
 /// The texts in the code of the jar's mod and of the mods in jars inside it,
@@ -183,6 +202,7 @@ fn find_in<R: Read + Seek>(
             classes.push(bytes);
         }
     }
+    let first = found.len();
     if !classes.is_empty() {
         let texts = texts_of(zip, &names, &classes, source_locale, interrupted)?;
         if let Some((id, version, texts)) = texts {
@@ -195,6 +215,7 @@ fn find_in<R: Read + Seek>(
         }
     }
     drop(classes);
+    add_screens(zip, &names, &inside, first, found);
     let Some(deeper) = deeper.checked_sub(1) else {
         return Some(());
     };
@@ -236,6 +257,73 @@ fn find_in<R: Read + Seek>(
     Some(())
 }
 
+/// Adds what the files of its screens say to what is found in the jar's code,
+/// which begins at `first`. They belong to the mod of their namespace.
+fn add_screens<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    names: &[(usize, String)],
+    inside: &str,
+    first: usize,
+    found: &mut Vec<CodeMod>,
+) {
+    // Where each text of each mod is, once there is a screen to ask for.
+    let mut known: Option<HashMap<(String, String), (usize, usize)>> = None;
+    for (index, name) in names {
+        let Some(namespace) = gui_files::namespace(name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if zip
+            .read_index_into(*index, &mut bytes, SCREEN_LIMIT)
+            .is_err()
+        {
+            continue;
+        }
+        let known = known.get_or_insert_with(|| {
+            let mut known = HashMap::new();
+            for (of, code) in found.iter().enumerate().skip(first) {
+                for (at, text) in code.texts.iter().enumerate() {
+                    known.insert((code.id.clone(), text.text.clone()), (of, at));
+                }
+            }
+            known
+        });
+        for text in gui_files::texts(&crate::text::decode(&bytes)) {
+            if !shape::is_translatable(&text) {
+                continue;
+            }
+            let row = (namespace.to_owned(), text);
+            if let Some(&(of, at)) = known.get(&row) {
+                found[of].texts[at].used = TextUse::Shown;
+                continue;
+            }
+            let of = found.iter().skip(first).position(|of| of.id == namespace);
+            let of = of.map_or(found.len(), |of| first + of);
+            if of == found.len() {
+                let declared = declared_mod(zip).filter(|(id, _)| id == namespace);
+                found.push(CodeMod {
+                    id: namespace.to_owned(),
+                    version: declared.and_then(|(_, version)| version),
+                    jar: inside.to_owned(),
+                    texts: Vec::new(),
+                });
+            }
+            let texts = &mut found[of].texts;
+            if texts.len() == MAX_TEXTS {
+                return;
+            }
+            texts.push(CodeText {
+                text: row.1.clone(),
+                used: TextUse::Shown,
+                class: name.rsplit('/').next().unwrap_or(name).to_owned(),
+                method: String::new(),
+                whole: None,
+            });
+            known.insert(row, (of, texts.len() - 1));
+        }
+    }
+}
+
 type OfOneMod = (String, Option<String>, Vec<CodeText>);
 
 fn texts_of<R: Read + Seek>(
@@ -268,8 +356,9 @@ fn texts_of<R: Read + Seek>(
     }
     texts.retain(|(_, text)| {
         !(shape::is_single(&text.text) && words[&(text.class, text.method)] >= TABLE
-            || known >= MADE_BY_CODE && lang.texts.contains(text.text.as_ref()))
+            || known >= MADE_BY_CODE && !text.is_direct && lang.texts.contains(text.text.as_ref()))
     });
+    for_developers(&classes, &mut texts);
     let mut rows: Vec<CodeText> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
     let mut room = MAX_TEXT_BYTES;
@@ -324,14 +413,50 @@ fn used(text: &flow::Text, lang: &Lang) -> Option<TextUse> {
     if is_told && shape::is_single(&text.text) && !shape::is_word(&text.text) {
         return None;
     }
-    let class = text.class.split('$').next().unwrap_or(text.class);
-    Some(
-        if used == TextUse::Shown && FOR_DEVELOPERS.is_match(class) {
-            TextUse::Debug
-        } else {
-            used
-        },
-    )
+    Some(used)
+}
+
+/// Marks what nobody who plays can come across, going by the class it is in.
+fn for_developers(classes: &[ClassFile], texts: &mut [(TextUse, flow::Text)]) {
+    let mut tried: Option<HashSet<&str>> = None;
+    for (used, text) in texts {
+        let class = outermost(text.class);
+        if *used == TextUse::Shown
+            && (NOT_FOR_PLAYERS.is_match(class)
+                || TRIES.is_match(class)
+                    && tried
+                        .get_or_insert_with(|| only_tried(classes))
+                        .contains(class))
+        {
+            *used = TextUse::Debug;
+        }
+    }
+}
+
+/// The classes that no other part of the mod leads to than those somebody
+/// tries things with.
+fn only_tried<'a>(classes: &[ClassFile<'a>]) -> HashSet<&'a str> {
+    let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
+    for class in classes {
+        let to = leads.entry(outermost(class.name)).or_default();
+        to.extend(class.pool.classes().map(outermost));
+    }
+    let is_part = |class: &&str| !TRIES.is_match(class) && !NOT_FOR_PLAYERS.is_match(class);
+    let mut next: Vec<&str> = leads.keys().copied().filter(is_part).collect();
+    let mut reached: HashSet<&str> = next.iter().copied().collect();
+    while let Some(class) = next.pop() {
+        for &to in leads.get(class).into_iter().flatten() {
+            if reached.insert(to) {
+                next.push(to);
+            }
+        }
+    }
+    leads.retain(|class, _| !reached.contains(class));
+    leads.into_keys().collect()
+}
+
+fn outermost(class: &str) -> &str {
+    class.split('$').next().unwrap_or(class)
 }
 
 /// A joined text as a row has it: `%s` for a value and `%%` for a percent

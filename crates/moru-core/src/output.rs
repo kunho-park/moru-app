@@ -54,6 +54,9 @@ pub enum Route {
     SkipExtracted,
     /// Rows of a map, which only its translated copy takes.
     World,
+    /// Names in a file with a player's own settings. The rows are in the lock
+    /// for the game mod, and the file stays with the player.
+    GameMod,
 }
 
 impl Route {
@@ -64,6 +67,7 @@ impl Route {
             Route::SkipJarData => "skip_jar_data",
             Route::SkipExtracted => "skip_extracted",
             Route::World => "world",
+            Route::GameMod => "game_mod",
         }
     }
 }
@@ -100,6 +104,9 @@ pub fn route_for(source_path: &str) -> Route {
     // A page's folder may be named like one the override markers match.
     if in_archive && crate::structured::guide::accepts(&norm) {
         return Route::ResourcePack;
+    }
+    if crate::structured::datapack::has_settings(&norm) {
+        return Route::GameMod;
     }
     if crate::structured::datapack::accepts(&norm) {
         return if !in_archive || server_pack::location(&norm).is_some() {
@@ -307,7 +314,7 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
                 }
                 continue;
             }
-            Route::SkipExtracted | Route::World => continue,
+            Route::SkipExtracted | Route::World | Route::GameMod => continue,
             Route::ResourcePack | Route::Override => {}
         }
         if file.fresh.is_empty() {
@@ -474,7 +481,7 @@ pub fn file_id(config: &OutputConfig, source_path: &str, namespace: &str) -> Opt
             "{RESOURCEPACK_DIRNAME}/{}",
             lang_pack_path(config, source_path, namespace)
         ),
-        Route::Override => format!(
+        Route::Override | Route::GameMod => format!(
             "{OVERRIDES_DIRNAME}/{}",
             override_pack_path(config, source_path)
         ),

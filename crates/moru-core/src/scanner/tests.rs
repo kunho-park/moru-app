@@ -1633,6 +1633,16 @@ fn guide_pages_already_in_the_target_language_are_not_work() {
             ),
         ],
     );
+    zip(
+        &modpack.join("mods/mi.jar"),
+        &[
+            (
+                "assets/mi/mi_guidebook/index.md",
+                "---\nnavigation:\n  title: Start\n---\n\nAll about steam.\n",
+            ),
+            ("assets/mi/sounds/sources.md", "Recorded at home.\n"),
+        ],
+    );
     let result = scan(&modpack, &[]);
     let work: BTreeSet<&str> = result
         .source_only_files
@@ -1643,6 +1653,7 @@ fn guide_pages_already_in_the_target_language_are_not_work() {
         work,
         BTreeSet::from([
             "mods/ae2.jar!/assets/ae2/ae2guide/config/channels.md",
+            "mods/mi.jar!/assets/mi/mi_guidebook/index.md",
             "mods/oritech.jar!/assets/oracle_index/books/oritech/content/_meta.json",
         ])
     );

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Two letters in a row, in any script.
-fn has_word(text: &str) -> bool {
+pub fn has_word(text: &str) -> bool {
     let mut after_letter = false;
     text.chars().any(|c| {
         let is_word = after_letter && c.is_alphabetic();
@@ -58,7 +58,10 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
           | [A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+                  # A_CONSTANT
           | [\w\-%\x01]*\*?\.[a-z0-9]{2,5}                 # files of a kind
           | [IVXLCDM]{1,6}                                 # a Roman number
-          | [\#0-9A-Fa-f\x01x]+                            # a number, a colour
+          | [\#0-9A-Fa-f\x01x]*[\#0-9\x01][\#0-9A-Fa-f\x01x]* # a number, a colour
+          | [A-F]+|[A-F][a-f]|[a-f]{1,2}|[a-f]{6}|[a-f]{8}      # and one without digits
+          | (?:q|query|v|variable|t|temp|c|context|math)\.\w.*  # MoLang
+          | (?:[^\s=,]+|\w+=[^\s,]+)(?:\ \w+=[^\s,]+)+          # properties
         )$",
     )
     .expect("code pattern compiles")
@@ -110,6 +113,13 @@ mod tests {
             "r.%d.%d.mca",
             "XIV",
             "#FF00AA",
+            "ffccee",
+            "q.bedrock_stateful('cufant', 'cry')",
+            "v.pokemon.max_hp * 0.33",
+            "Bulbasaur level=10",
+            "species=\"\u{1}\" level=\u{1} shiny=yes",
+            "FFEEDD",
+            "FE",
             "/dh help",
             "https://moru.gg/a",
             "epicDrop",
@@ -132,6 +142,12 @@ mod tests {
             "Speed:",
             "Quit",
             "startup",
+            "Add",
+            "Axe",
+            "Facade",
+            "B=bold, I=italic",
+            "v. good",
+            "dead",
             "Run '/dh help' for more",
             "e.g. a pump",
             "§aOn",

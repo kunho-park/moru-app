@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
@@ -24,12 +25,25 @@ public class Ways {
         LABELS.put(name, label);
     }
 
+    Component aSentenceForEachChoice(boolean open, float least) {
+        return Component.literal((open ? "Greater than " : "From ") + least);
+    }
+
+    Component noSentence(boolean open) {
+        return Component.literal(ChatFormatting.GREEN + (open ? "Has room" : "Is full"));
+    }
+
     Component throughAMap(String name) {
         return Component.literal(LABELS.getOrDefault(name, "No label"));
     }
 
     void intoSomebodysList(List<Component> lines, boolean active) {
         lines.add(Component.literal(active ? "Is active" : "Is not active").copy());
+    }
+
+    void overTwoLines(List<Component> lines) {
+        lines.add(Component.literal("Turns what it is given"));
+        lines.add(Component.literal("into something better"));
     }
 
     void outOfAnArray(GuiGraphics graphics, Font font) {

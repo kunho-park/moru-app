@@ -903,6 +903,23 @@ fn overrides_only_export_writes_the_lock_without_a_pack() {
     );
 }
 
+/// The file also says where this player's chat window is.
+#[test]
+fn names_beside_the_settings_of_a_player_are_only_in_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = "config/chatplus/chatplus-v2.7.0.json";
+    write(&tmp.path().join("modpack").join(path), "{}");
+    let key = "chatWindows.0.tabSettings.tabs.0.name.0001";
+    let result = generate(
+        &config(tmp.path()),
+        &[locked_file(path, &[(key, "전리품")], &[(key, "Loot")], "")],
+    )
+    .unwrap();
+    assert!(result.override_files.is_empty() && result.left_out.is_empty());
+    let lock = result.lock.unwrap();
+    assert!(lock.files().contains_key(&format!("overrides/{path}")));
+}
+
 /// A mod without a language file has one here once its code has a text.
 #[test]
 fn text_in_the_code_of_a_mod_without_a_lang_file_is_in_the_lock() {

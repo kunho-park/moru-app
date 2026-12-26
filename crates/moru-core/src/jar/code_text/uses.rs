@@ -57,6 +57,8 @@ pub enum Rule {
     Runs,
     /// Gives a list whose lines are used so.
     Lines(Uses),
+    /// Uses the texts so, and shows an array of them as one text in lines.
+    Cut(&'static [Uses]),
 }
 
 const SHOW: Rule = Rule::Uses(&[SHOWN]);
@@ -402,6 +404,7 @@ fn library(owner: &str, name: &str, desc: &str) -> Option<Rule> {
             _ => Rule::Through,
         },
         "imgui" => NAME,
+        "mcjty" => return mcjty(owner, name, desc),
         "javax" if owner == "javax/swing/JOptionPane" && name.starts_with("show") => SHOW,
         "org" if owner == "org/lwjgl/util/tinyfd/TinyFileDialogs" => SHOW,
         "org" if owner.starts_with("org/apache/commons/lang") => Rule::Through,
@@ -423,6 +426,49 @@ fn library(owner: &str, name: &str, desc: &str) -> Option<Rule> {
         "com" if owner.starts_with("com/mojang/logging/") => Rule::Uses(&[]),
         "com" if owner.starts_with("com/mojang/") || owner.starts_with("com/google/gson/") => NAME,
         "cpw" | "net" => return loader(owner, name, desc),
+        _ => return None,
+    })
+}
+
+/// McJtyLib, which RFTools, XNet and their kin make their screens with, and
+/// the interfaces by which other mods add to those. The methods of its widgets
+/// began with `set` and `add` until 1.12.
+fn mcjty(owner: &str, name: &str, desc: &str) -> Option<Rule> {
+    let (_, class) = owner.rsplit_once('/')?;
+    // Since 1.21 a module gives two functions where it had a name to save by.
+    let has_functions = desc.contains("Ljava/util/function/");
+    Some(match (class, name) {
+        ("ComponentFactory", "literal") => Rule::Component(&[SHOWN]),
+        ("ComponentFactory", "translatable") => Rule::Component(&[KEY, SHOWN]),
+        ("ComponentFactory", "keybind") => Rule::Component(&[READ]),
+        ("ComponentFactory", "empty") => Rule::Component(&[]),
+        ("Logging", "message" | "warn") => SHOW,
+        ("Logging", _) => Rule::Uses(&[]),
+        ("RenderHelper" | "HudRenderHelper", _) if name.starts_with("render") => SHOW,
+        // A title, and what the box has in it.
+        ("GuiPopupTools", _) => Rule::Uses(&[SHOWN, 0]),
+        // The end of a key, and a function that says the value behind it.
+        ("TooltipBuilder", "parameter" | "repeatingParameter") => Rule::Uses(&[READ, SHOWN]),
+        ("TooltipBuilder", "key" | "general") => NAME,
+        ("IEditorGui", "label") => SHOW,
+        ("IEditorGui", "text") => Rule::Uses(&[READ, SHOWN, 0]),
+        ("IEditorGui", "integer" | "real" | "toggle" | "toggleText" | "colors" | "choices") => {
+            Rule::Uses(&[READ, SHOWN])
+        }
+        ("IModuleGuiBuilder", "label" | "leftLabel" | "mode") => SHOW,
+        ("IModuleGuiBuilder", "choices") if has_functions => Rule::Uses(&[0, 0, SHOWN]),
+        ("IModuleGuiBuilder", "choices") => Rule::Uses(&[READ, SHOWN]),
+        ("IModuleGuiBuilder", _) if has_functions => Rule::Cut(&[0, 0, SHOWN]),
+        ("IModuleGuiBuilder", _) => Rule::Cut(&[READ, SHOWN]),
+        ("IModuleGuiBuilder$Choice", "<init>") => Rule::Cut(&[SHOWN]),
+        _ if owner.contains("/lib/gui/widgets/") => match name {
+            "text" | "setText" if class == "TextField" => NAME,
+            "text" | "setText" | "label" | "button" | "suffix" | "setSuffix" | "choices"
+            | "addChoices" => SHOW,
+            "tooltips" | "setTooltips" | "choiceTooltip" | "setChoiceTooltip" => Rule::Cut(&[0]),
+            "choice" | "addChoice" if class == "ImageChoiceLabel" => Rule::Uses(&[0, SHOWN]),
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -502,6 +548,17 @@ pub fn given(name: &str) -> Option<Uses> {
         | "method_1839"
         | "getSystemInformation" => Some(DEBUG),
         _ => None,
+    }
+}
+
+/// What the value in a joined text can be, where a mod makes it of the names of
+/// something in its code. Whoever translates needs it whole: `Common Bounty `.
+pub fn values(class: &str, recipe: &str) -> &'static [&'static str] {
+    match recipe {
+        "\u{1} Bounty " if class.starts_with("io/ejekta/bountiful/") => {
+            &["Common", "Uncommon", "Rare", "Epic", "Legendary"]
+        }
+        _ => &[],
     }
 }
 

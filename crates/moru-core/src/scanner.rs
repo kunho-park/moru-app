@@ -1854,7 +1854,11 @@ impl Scanner {
                 {
                     if locale == self.target_locale {
                         file.lang_type = LangType::Target;
-                    } else if locale == self.source_locale && !translated_pages.contains(&base) {
+                    } else if locale == self.source_locale
+                        && !translated_pages.contains(&base)
+                        // Pictures alone, or Markdown that is no page.
+                        && !file.entries.as_ref().is_some_and(Entries::is_empty)
+                    {
                         source_files.insert(base, index);
                     }
                 }

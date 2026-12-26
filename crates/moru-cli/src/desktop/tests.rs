@@ -64,6 +64,7 @@ fn catalog_covers_every_procedure_the_apps_own_screens_do_not() {
         "map patch",
         "map pictures",
         "map scenes",
+        "pictures recipe",
         "publish",
         "review all",
         "review retranslate",

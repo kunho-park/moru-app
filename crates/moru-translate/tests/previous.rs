@@ -205,7 +205,11 @@ async fn kept_rows_skip_the_model_and_the_memory_and_the_rest_are_translated() {
     assert_eq!(previous.reused(), kept.len());
     assert!(!previous.covers(&changed.0, &changed.1));
 
-    let memory = TmMemory::new(moru_core::tm::Tm::open_in_memory().unwrap(), &[]);
+    let memory = TmMemory::new(
+        moru_core::tm::Tm::open_in_memory().unwrap(),
+        StaticTerms::default(),
+        "",
+    );
     let model = ScriptedModel::new(MODEL, echo);
     let outcome = run_job(
         &mut job,
@@ -236,9 +240,7 @@ async fn kept_rows_skip_the_model_and_the_memory_and_the_rest_are_translated() {
         assert_eq!(row.status, EntryStatus::Previous);
         assert_eq!(row.translated_text.as_deref(), Some(translation.as_str()));
         // Kept rows are not this run's work for the memory to learn.
-        let remembered = memory
-            .tm()
-            .exact(&pair(), source, memory.glossary_version());
+        let remembered = memory.answer(&pair(), "", source).unwrap();
         assert_ne!(remembered.as_deref(), Some(translation.as_str()));
     }
     // A row whose source text changed is translated anew.

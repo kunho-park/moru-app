@@ -9,24 +9,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use moru_core::glossary::store::RunGlossary;
-use moru_core::glossary::{GlossaryStore, LangPair};
+use moru_core::glossary::{GlossaryStore, LangPair, TermOrigin, TermRule};
 use moru_core::tm::Tm;
 use moru_core::world::{self, PICTURES};
 use moru_picture::Image;
-use moru_translate::budget::Work;
+use moru_translate::budget::{Work, estimate};
 use moru_translate::job::{ModelUsage, now_ms};
 use moru_translate::lane::WorkerStage;
 use moru_translate::pictures::Drawn;
-use moru_translate::prompt::{Asked, Messages, answer, asked};
+use moru_translate::prompt::{Asked, Messages, SpeechLevel, answer, asked};
 use moru_translate::review::{
     FindingCategory, ManualEdit, Review, ReviewFilter, ReviewRow, ReviewedBy,
 };
 use moru_translate::{
     Brief, Budget, Crew, EntryStatus, JobControl, JobDir, JobGlossary, JobOptions, JobRecord,
     JobState, LaneEvent, LaneFile, LaneOutcome, PauseReason, Pictures, Quality, Reply, ReviewDepth,
-    Role, ScriptedModel, Stage, Stop, TermMessage, TransportPolicy, UsageTotals, WholeRun,
-    run_whole_job,
+    Role, ScriptedModel, Stage, Stop, TermMessage, TmMemory, TransportPolicy, UsageTotals,
+    WholeRun, run_whole_job,
 };
 use serde_json::{Value, json};
 
@@ -250,12 +249,12 @@ impl Cast {
         let glossary = match job.load_glossary(&pair).unwrap() {
             Some(saved) => JobGlossary::Saved(saved),
             None => JobGlossary::Fresh {
-                terms: RunGlossary::new(pair, Vec::new()),
+                terms: store(job).run_glossary(&pair, false),
                 version: None,
             },
         };
         let base = job.dir.parent().unwrap().to_owned();
-        let store = GlossaryStore::new(base.join("glossary"));
+        let store = store(job);
         let events = |event: &LaneEvent| {
             if let LaneEvent::BatchStarted { stage, .. } = event {
                 *self.stage.lock().unwrap() = *stage;
@@ -315,11 +314,20 @@ fn options() -> JobOptions {
     }
 }
 
+/// The person's glossary, which all jobs of a test share.
+fn store(job: &JobDir) -> GlossaryStore {
+    GlossaryStore::new(job.dir.parent().unwrap().join("glossary"))
+}
+
 fn new_job(root: &Path, options: JobOptions) -> JobDir {
+    named_job(root, "whole", options)
+}
+
+fn named_job(root: &Path, id: &str, options: JobOptions) -> JobDir {
     JobDir::create(
         root,
         JobRecord {
-            id: "whole".into(),
+            id: id.into(),
             modpack: "/packs/ember".into(),
             source: "en_us".into(),
             target: "ko_kr".into(),
@@ -1062,7 +1070,7 @@ async fn with_the_cap_reached_the_job_ends_with_what_was_read() {
     let (sentences, read) = (quality.unread + quality.read, quality.read);
     assert_eq!(sentences, quality.rows - 2);
     let left = |job: &JobDir, files: &[LaneFile], again| {
-        let work = Work::left(job, files, &[], again).unwrap();
+        let work = Work::left(job, files, &[], None, again).unwrap();
         (work.rows, work.scenes.rows)
     };
     assert_eq!(left(&job, &files, false), (0, quality.unread));
@@ -1740,4 +1748,133 @@ async fn what_is_drawn_into_a_picture_is_translated_with_the_rest() {
             <= 1,
         "{new:#?}"
     );
+}
+
+/// Translate `files` as another job and say which texts it asked about.
+async fn another(
+    root: &Path,
+    id: &str,
+    options: JobOptions,
+    files: &[LaneFile],
+) -> (JobDir, Vec<String>) {
+    let cast = Cast::new(&script());
+    let mut job = named_job(root, id, options);
+    cast.finish(&mut job, files).await;
+    let calls = cast.asked();
+    let mut texts: Vec<String> = calls
+        .iter()
+        .flat_map(|call| asked(call))
+        .map(|row| row.text)
+        .collect();
+    texts.sort_unstable();
+    texts.dedup();
+    (job, texts)
+}
+
+/// Its reviewers settled at the very end what the core is called, after
+/// every line had been translated and remembered.
+#[tokio::test]
+async fn a_pack_translated_again_asks_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = new_job(dir.path(), options());
+    Cast::new(&script()).finish(&mut first, &pack()).await;
+    assert_eq!(shown_rows(&first), settled());
+
+    // The person is told so before, and that one more line costs something.
+    let mut again = named_job(dir.path(), "again", options());
+    let pair = LangPair::new("en_us", "ko_kr");
+    let terms = store(&again).run_glossary(&pair, false).index().clone();
+    let memory = TmMemory::new(Tm::open(dir.path().join("tm.sqlite")).unwrap(), terms, "");
+    let quoted = |files: &[LaneFile]| {
+        let work = Work::left(&again, files, &[], Some(&memory), false).unwrap();
+        let calls = estimate(&work, &options(), |_| None).calls;
+        (work.remembered, work.rows, calls > 0)
+    };
+    assert_eq!(quoted(&pack()), (settled().len(), 0, false));
+    let mut more = pack();
+    let line = "The tide never comes back twice.";
+    more[0].source.insert("quest.late".into(), line.into());
+    assert_eq!(quoted(&more), (settled().len(), 1, true));
+
+    let cast = Cast::new(&script());
+    let outcome = cast.finish(&mut again, &pack()).await;
+    assert_eq!(cast.asked(), Vec::<String>::new());
+    assert_eq!(shown_rows(&again), settled());
+    assert_eq!(outcome.stats.tm_hits, settled().len());
+}
+
+#[tokio::test]
+async fn only_lines_with_another_name_in_them_are_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = new_job(dir.path(), options());
+    Cast::new(&script()).finish(&mut first, &pack()).await;
+    let (pair, store) = (LangPair::new("en_us", "ko_kr"), store(&first));
+
+    // One more name than before, which one line has.
+    store
+        .merge_extracted(&pair, [("First Light", "여명")])
+        .unwrap();
+    let (_, asked) = another(dir.path(), "new", options(), &pack()).await;
+    assert_eq!(asked, ["First Light"]);
+
+    // The person calls the core something else.
+    let mut terms = store.load(&pair);
+    terms.retain(|term| term.source != "Ember Core");
+    let own = TermRule::new("Ember Core", "잉걸불 핵", TermOrigin::Manual);
+    terms.push(own.clone());
+    store.save(&pair, &terms).unwrap();
+    // It is what the item is called now, and the lines about it are asked.
+    let mut about_it = [ERRAND.to_owned(), LAMP.to_owned(), marked(WAKE)];
+    about_it.sort_unstable();
+    let (job, asked) = another(dir.path(), "changed", options(), &pack()).await;
+    assert_eq!(asked, about_it);
+    let item = row(&job, "item.ember.core").translated_text;
+    assert_eq!(item.as_deref(), Some("잉걸불 핵"));
+
+    // And takes it back: what was made for it is no good any more.
+    terms.retain(|term| *term != own);
+    store.save(&pair, &terms).unwrap();
+    let (job, _) = another(dir.path(), "back", options(), &pack()).await;
+    for (key, text) in shown_rows(&job) {
+        assert!(!text.unwrap().contains("잉걸불"), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn packs_share_the_lines_of_a_mod_they_both_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = new_job(dir.path(), options());
+    Cast::new(&script()).finish(&mut first, &pack()).await;
+
+    // Another pack with the mod, other quests, and names of its own.
+    let store = store(&first);
+    let pair = LangPair::new("en_us", "ko_kr");
+    store
+        .merge_extracted(&pair, [("Copper Rod", "구리 막대")])
+        .unwrap();
+    let other = [
+        pack().swap_remove(0),
+        file(
+            "kubejs/assets/other/lang/en_us.json",
+            &[("quest.9.desc", "Take the Copper Rod apart.")],
+        ),
+    ];
+    let (_, asked) = another(dir.path(), "other", options(), &other).await;
+    assert_eq!(asked, ["Take the Copper Rod apart."]);
+}
+
+#[tokio::test]
+async fn a_line_is_not_given_in_another_speech_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = new_job(dir.path(), options());
+    Cast::new(&script()).finish(&mut first, &pack()).await;
+    let casual = JobOptions {
+        speech_level: SpeechLevel::Banmal,
+        ..options()
+    };
+    let (_, asked) = another(dir.path(), "casual", casual, &pack()).await;
+    assert!(asked.iter().any(|text| text == ERRAND), "{asked:?}");
+    // Both are there from now on.
+    let (_, asked) = another(dir.path(), "usual", options(), &pack()).await;
+    assert_eq!(asked, Vec::<String>::new());
 }

@@ -1821,7 +1821,7 @@ impl<'a> Lane<'a> {
                     .filter(|(key, _)| file.finals.contains_key(*key));
                 if let Err(error) = memory.remember(
                     self.pair(),
-                    valid.map(|(key, t)| (file.source[key].as_str(), t.as_str())),
+                    valid.map(|(key, t)| (key.as_str(), file.source[key].as_str(), t.as_str())),
                 ) {
                     moru_core::warn!("saving translation memory: {error}");
                 }

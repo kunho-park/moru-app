@@ -233,6 +233,8 @@ export type After = Record<FinishStep, StepView> & {
 export type Quote = {
   lines: number; pays: 'nothing' | 'plan' | 'money'; expected_usd: number | null; cap_usd: number | null;
   spent_usd: number; unpriced: string | null; minutes: [number, number] | null; asks_first: boolean;
+  /** Of `lines`, those the translation memory has: they cost nothing. */
+  remembered?: number;
   /** One of its models sees. Without one the pictures stay as they are. */
   sees?: boolean;
 };

@@ -103,7 +103,7 @@ const offer = (preset: Offer['preset'], minutes: Offer['minutes'], cost: Cost, s
   models: { translate: 'openrouter/fast', terms: 'openrouter/strong', review: 'openrouter/strong', merge: 'openrouter/strong' },
 });
 const start: StartView = {
-  pack: hollow, source: 'en_us', target: 'ko_kr', lines: 14431, kept: 0, keptFrom: [], existing: 688,
+  pack: hollow, source: 'en_us', target: 'ko_kr', lines: 14431, kept: 0, keptFrom: [], remembered: 0, existing: 688,
   kinds: [
     { kind: 'books', files: 1128, lines: 4880 }, { kind: 'language', files: 214, lines: 4686 },
     { kind: 'quests', files: 47, lines: 3912 }, { kind: 'scripts', files: 31, lines: 953 },

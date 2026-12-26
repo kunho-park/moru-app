@@ -722,7 +722,7 @@ export class LiveFlow implements Flow {
     const pictures = scan.pictures ?? 0;
     const picturesIncluded = pictures > 0 && !picturesLeftOut(scope) && !(scan.map && scope.way === 'pack');
     return {
-      pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], existing: scan.existing,
+      pack: look.pack, source: scan.source, target: scan.target, lines, kept, keptFrom: look.previous?.sources ?? [], remembered: scan.offers?.[0]?.quote.remembered ?? 0, existing: scan.existing,
       kinds: kindRows(scan.units ?? [], scope).filter(row => files.has(row.kind)).map(({ kind, lines }) => ({ kind, files: files.get(kind) ?? 0, lines })),
       unreadable: [...new Set([...scan.unsupported, ...scan.map?.unreadable.files ?? []])], map: scan.map ?? null, ways: scan.ways ?? [], mapPackBusy: this.#mapPackBusy, pictures, units: scan.units ?? [], scope,
       leftOut: { ...(scan.left_out ?? { files: 0, lines: 0 }), mods: scope.mods?.length ?? 0 },

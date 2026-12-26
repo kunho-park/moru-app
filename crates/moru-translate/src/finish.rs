@@ -516,8 +516,8 @@ impl Finishing<'_> {
         quality
             .open
             .extend(apart.into_iter().filter(|(_, rows)| *rows > 0));
-        let mut read_over: Vec<(&str, &str)> = Vec::new();
-        let mut corrected: Vec<(&str, &str)> = Vec::new();
+        let mut read_over: Vec<(&str, &str, &str)> = Vec::new();
+        let mut corrected: Vec<(&str, &str, &str)> = Vec::new();
         for (at, row) in sheet.rows.iter().enumerate() {
             if !row.is_work() {
                 continue;
@@ -543,9 +543,9 @@ impl Finishing<'_> {
             let objected = objected.contains(&(row.at.file, row.at.key))
                 || !unnamed.select([(row.at.key, source)]).is_empty();
             if read && !row.settled && !objected {
-                read_over.push((source, text));
+                read_over.push((row.at.key, source, text));
             } else if !row.corrected.is_empty() {
-                corrected.push((source, text));
+                corrected.push((row.at.key, source, text));
             }
         }
         if let Some(memory) = self.memory

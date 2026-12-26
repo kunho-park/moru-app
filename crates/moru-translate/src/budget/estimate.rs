@@ -23,6 +23,7 @@ use crate::lane::{LaneFile, Stage};
 use crate::pictures::{PICTURES_ON_SHEET, SHEET_FROM};
 use crate::previous::Previous;
 use crate::review::Review;
+use crate::sources::TmMemory;
 use crate::terms::curate::{self, MAX_MARKED, ROWS_PER_TABLE};
 use crate::terms::{CHUNK_SIZE, MAX_CANDIDATES};
 use crate::texts::{self, Texts};
@@ -108,6 +109,8 @@ pub struct Estimate {
 pub struct Work {
     /// Pictures nobody looked at for words yet ([`crate::pictures::unread`]).
     pub pictures: usize,
+    /// Rows the memory has the translation of.
+    pub remembered: usize,
     /// Rows a translator gets, and their text in tokens.
     pub rows: usize,
     tokens: f64,
@@ -160,28 +163,59 @@ fn growth(source: &str, target: &str) -> f64 {
     weight(target) / weight(source)
 }
 
+/// How a run finds a row; a text in several is what the last of them is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Found {
+    /// Nobody works on it any more.
+    Settled,
+    /// It is translated, and a review may read it.
+    Translated,
+    /// A translator gets it, unless the memory has it.
+    Open,
+}
+
+/// Who asks for the work, and what it can take from elsewhere.
+struct Asking<'a> {
+    pair: &'a LangPair,
+    options: &'a JobOptions,
+    memory: Option<&'a TmMemory>,
+    /// Reviewers read everything once more.
+    again: bool,
+}
+
 impl Work {
-    /// The work `files` are when `settled(file, key, source)` rows need no
-    /// translator. `scenes` are a map's own.
+    /// The work `files` are for a new job, without the rows
+    /// `kept(file, key, source)` that an earlier version's translation has
+    /// and what `memory` answers. `scenes` are a map's own.
     pub fn of(
         files: &[LaneFile],
         scenes: &[Scene],
         pair: &LangPair,
-        settled: impl Fn(&str, &str, &str) -> bool,
+        memory: Option<&TmMemory>,
+        kept: impl Fn(&str, &str, &str) -> bool,
     ) -> Work {
-        let options = JobOptions::default();
+        let asking = Asking {
+            pair,
+            options: &JobOptions::default(),
+            memory,
+            again: false,
+        };
+        let found = |file: &str, key: &str, source: &str| match kept(file, key, source) {
+            true => Found::Settled,
+            false => Found::Open,
+        };
         let order = QuestOrder::default();
-        let read = |_: &str, _: &str, _| false;
-        Self::counted(files, (scenes, &order), pair, &options, settled, read)
+        Self::counted(files, (scenes, &order), &asking, found, |_, _, _| false)
     }
 
     /// The work left in a job: what its earlier runs, an earlier version's
-    /// translation and a person settled needs no translator, and what
-    /// reviewers read needs no reading, unless they read it all `again`.
+    /// translation, a person and `memory` settled needs no translator, and
+    /// what reviewers read needs no reading, unless they read it all `again`.
     pub fn left(
         job: &JobDir,
         files: &[LaneFile],
         scenes: &[Scene],
+        memory: Option<&TmMemory>,
         again: bool,
     ) -> Result<Work, JobError> {
         let pair = LangPair::new(&job.record.source, &job.record.target);
@@ -191,18 +225,31 @@ impl Work {
         let finished = crate::result::settled(job, files)?.is_some();
         let pass = state.pass.as_ref().filter(|_| !again);
         let order = QuestOrder::read(Path::new(&job.record.modpack), files);
+        let asking = Asking {
+            pair: &pair,
+            options: &job.record.options,
+            memory,
+            again,
+        };
         let mut work = Self::counted(
             files,
             (scenes, &order),
-            &pair,
-            &job.record.options,
+            &asking,
             |file, key, source| {
-                finished
-                    || previous
-                        .as_ref()
-                        .is_some_and(|previous| previous.get(file, key, source).is_some())
+                let kept = previous
+                    .as_ref()
+                    .is_some_and(|previous| previous.get(file, key, source).is_some());
+                if kept && !again {
+                    Found::Settled
+                } else if finished
+                    || kept
                     || held.contains(file, key, source)
                     || state.matches(file, key, &source_digest(source)).is_some()
+                {
+                    Found::Translated
+                } else {
+                    Found::Open
+                }
             },
             // Once a review is through with the job, only new rows are left.
             |file, key, new| {
@@ -219,11 +266,11 @@ impl Work {
     fn counted(
         files: &[LaneFile],
         (scenes, order): (&[Scene], &QuestOrder),
-        pair: &LangPair,
-        options: &JobOptions,
-        settled: impl Fn(&str, &str, &str) -> bool,
+        asking: &Asking<'_>,
+        found: impl Fn(&str, &str, &str) -> Found,
         read: impl Fn(&str, &str, bool) -> bool,
     ) -> Work {
+        let Asking { pair, options, .. } = *asking;
         let growth = growth(&pair.source, &pair.target);
         let texts = Texts::of(files, &pair.target, |_, _, _| false);
         let files = &*texts.files;
@@ -232,7 +279,9 @@ impl Work {
             growth,
             ..Work::default()
         };
+        // What a review may read, and what of it no review can have seen.
         let mut open: HashSet<(&str, &str)> = HashSet::new();
+        let mut new: HashSet<(&str, &str)> = HashSet::new();
         let mut unsettled: Vec<(&str, &str)> = Vec::new();
         let mut pending: HashSet<(&str, &str)> = HashSet::new();
         for file in files {
@@ -242,14 +291,28 @@ impl Work {
                 if classify_entry(&pair.target, key, source, existing) != EntryAction::Translate {
                     continue;
                 }
-                open.insert((&file.path, key));
                 work.names += usize::from(is_name_entry(key, source));
-                if row.rows().all(|(key, text)| settled(row.file, key, text)) {
-                    continue;
+                let lines = row.rows().map(|(key, text)| found(row.file, key, text));
+                let mut state = lines.max().unwrap_or(Found::Open);
+                if state == Found::Open
+                    && let Some(read) = asking.answered(key, source)
+                {
+                    state = match read && !asking.again {
+                        true => Found::Settled,
+                        false => Found::Translated,
+                    };
+                    new.insert((&file.path, key));
+                    work.remembered += row.count();
                 }
-                work.rows += row.count();
-                unsettled.push((key, source));
-                pending.insert((&file.path, key));
+                if state != Found::Settled {
+                    open.insert((&file.path, key));
+                }
+                if state == Found::Open {
+                    work.rows += row.count();
+                    unsettled.push((key, source));
+                    new.insert((&file.path, key));
+                    pending.insert((&file.path, key));
+                }
             }
         }
         work.candidates = curate::candidates(&pair.source, unsettled, &[], true, || false)
@@ -270,7 +333,7 @@ impl Work {
                 })
                 .collect();
             let asked = |(file, key, _): (&str, &str, &str)| {
-                open.contains(&(file, key)) && !read(file, key, pending.contains(&(file, key)))
+                open.contains(&(file, key)) && !read(file, key, new.contains(&(file, key)))
             };
             let sentences = rows
                 .iter()
@@ -304,6 +367,16 @@ impl Work {
             }
         }
         work
+    }
+}
+
+impl Asking<'_> {
+    /// Whether the memory has the row `source` of `key`, and then whether a
+    /// reviewer has read that.
+    fn answered(&self, key: &str, source: &str) -> Option<bool> {
+        let memory = self.memory?;
+        let text = memory.answer(self.pair, key, source).ok()??;
+        Some(memory.is_reviewed(self.pair, source, &text))
     }
 }
 
@@ -482,7 +555,7 @@ pub fn estimate(
     }
     let work = &work.with_drawn();
     let reviews = !options.review.is_off();
-    if work.brief && (work.rows > 0 || reviews) {
+    if work.brief && (work.rows > 0 || reviews && work.scenes.rows > 0) {
         let sample = (work.tokens.max(work.scenes.tokens) * DENSE).min(BRIEF_SAMPLE);
         add(Stage::Brief, Role::Terms, 1.0, BRIEF_PROMPT + sample, BRIEF);
     }

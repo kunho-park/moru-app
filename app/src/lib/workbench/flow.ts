@@ -165,6 +165,8 @@ export type StartView = {
   lines: number;
   kept: number;
   keptFrom: PreviousPreview['sources'];
+  /** Of `lines`, those the translation memory has. */
+  remembered: number;
   /** Lines that are in the language already. */
   existing: number;
   kinds: { kind: TextKind; files: number; lines: number }[];

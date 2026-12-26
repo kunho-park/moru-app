@@ -403,7 +403,7 @@ async function run(wb: WorkbenchState, turn: Turn, card: ToolCard): Promise<Tool
       card.summary = wb.quoteText(quote);
       return done({
         model: offer.translate, reviewed_by: offer.review, preset, other_presets: offers.filter(other => other !== preset),
-        lines: quote.lines, pays: quote.pays, expected_usd: quote.expected_usd, never_more_than_usd: quote.cap_usd,
+        lines: quote.lines, free_from_memory: quote.remembered || undefined, pays: quote.pays, expected_usd: quote.expected_usd, never_more_than_usd: quote.cap_usd,
         unknown_price: quote.unpriced ?? undefined, minutes: quote.minutes,
       });
     }

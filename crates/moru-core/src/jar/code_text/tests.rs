@@ -44,6 +44,28 @@ fn every_text_on_its_way_to_the_screen_is_found_once() {
     assert_eq!(rows.len(), expected.len());
 }
 
+#[test]
+fn every_text_the_code_uses_is_there_with_its_place() {
+    let mut texts = Vec::new();
+    written(&mut sample(), &mut |at| {
+        texts.push([at.jar, at.class, at.method, at.text].map(str::to_owned));
+    });
+    for place in [
+        // A line's key, which nobody sees.
+        ["", "sample/Shown", "withALine", "sample.title"],
+        // Joined with a value, which has a character of its own.
+        ["", "sample/Shown", "joined", "Speed: \u{1}% RPM"],
+        [
+            "META-INF/jarjar/inner.jar",
+            "inner/Inner",
+            "text",
+            "Said by the inner mod",
+        ],
+    ] {
+        assert!(texts.iter().any(|text| *text == place), "{place:?}");
+    }
+}
+
 /// Some mods ask for a line by the English itself.
 #[test]
 fn a_text_with_a_line_in_the_language_file_is_that_line() {

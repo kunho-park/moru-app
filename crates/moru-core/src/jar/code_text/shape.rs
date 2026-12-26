@@ -32,10 +32,13 @@ pub fn is_word(text: &str) -> bool {
         && letters.all(|c| c.is_lowercase() || c.is_alphabetic() && !c.is_ascii())
 }
 
-/// Colours, and the places for values, which hold letters nobody reads.
+/// Colours, and the places for values, which hold letters nobody reads. The
+/// One Probe has keys as `{*key*}` and styles as `{=style=}`.
 static NO_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"§.|%(?:\d+\$)?[-+#0,( ]*\d*(?:\.\d+)?[a-zA-Z%]|\{\w*\}|\\u[0-9a-fA-F]{4}|\x01")
-        .expect("place pattern compiles")
+    Regex::new(
+        r"§.|%(?:\d+\$)?[-+#0,( ]*\d*(?:\.\d+)?[a-zA-Z%]|\{(?:\w*|\*[^*{}]*\*|=[^={}]*=)\}|\\u[0-9a-fA-F]{4}|\x01",
+    )
+    .expect("place pattern compiles")
 });
 
 /// What only a program reads, however it is written.
@@ -108,6 +111,7 @@ mod tests {
             "§a%s",
             "%d%%",
             "{0}",
+            "{*tooltip.lootr.chest*}",
             "block.create.shaft",
             "net/minecraft/world/Level",
             "r.%d.%d.mca",
@@ -152,6 +156,7 @@ mod tests {
             "e.g. a pump",
             "§aOn",
             "Eff: %s%%",
+            "{=ok=}Ready",
             "Are you sure?",
             "AE2 configuration reloaded",
             "No Train with id \u{1}[...] was found",

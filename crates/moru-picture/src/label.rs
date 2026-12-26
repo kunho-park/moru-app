@@ -18,7 +18,7 @@ use crate::{Colour, Image, Piece};
 pub(crate) struct Base {
     shades: Shades,
     /// The one most of it has.
-    pub main: Lab,
+    main: Lab,
 }
 
 impl Base {

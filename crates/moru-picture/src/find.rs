@@ -360,23 +360,16 @@ fn look(
             .grown((line * 0.3) as usize, |at| may(at) && more(at))
             .grown(soft, may)
             .and(&near.those(|at| !near.is_open(at)).on);
+        // Right beside a letter on a label, what is not the label is the
+        // letter's edge, though its rim may have that colour too.
+        let is_edge = |at: usize| may(at) && near.solid(at) && !is_label(at);
+        let mask = match label {
+            Some(_) => mask.or(&core.grown(2, is_edge)),
+            None => mask,
+        };
         // A pixel of an odd colour is no drawing.
         let some = (line * 0.3).powi(2).max(4.0) as usize;
         (mask, drawing.parts(|part| part.len() >= some))
-    };
-    // Beyond the end of a label there is nothing of a letter on it, but for
-    // the half pixels at its edge.
-    let mask = match label.filter(|_| !known) {
-        Some(label) => {
-            let own: Vec<Lab> = labs.iter().copied().chain([label.main]).collect();
-            let edge = core.grown(1, |_| true);
-            let is_theirs = |at: usize| {
-                let here = near.labs[at];
-                edge.on[at] || label.has(here) || here.is_mixed(&own)
-            };
-            near.those(|at| mask.on[at] && is_theirs(at))
-        }
-        None => mask,
     };
     let letters = count(piece);
     let [capital, whole, middle] = heights(&core, frame, line, letters);

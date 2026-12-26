@@ -9,6 +9,7 @@ use moru_agent::model::EventBoxStream;
 use moru_llm::http::{Failure, Frame, FrameReader, Framing};
 use moru_llm::retry::{self, Flag};
 use moru_llm::wire::openai_codex::reset_wait_ms;
+use moru_llm::wire::openai_responses::input_content;
 use moru_llm::{
     AssistantMessage, Block, Effort, Event, Message, Model, Part, Request, StopReason, ToolCall,
     ToolChoice, Usage, UserContent,
@@ -29,7 +30,9 @@ use crate::{chat, lock};
 const MODELS: &str = "/v1/models";
 const RESPONSES: &str = "/v1/responses";
 const NAMESPACE: &str = "moru";
+/// Of a request's text, and of the pictures beside it.
 const MAX_INPUT: usize = 2 * 1024 * 1024;
+const MAX_PICTURES: usize = 32 * 1024 * 1024;
 /// One tool call's arguments as the model wrote them.
 const MAX_ARGUMENTS: usize = 64 * 1024;
 const MAX_JSON: usize = 1024 * 1024;
@@ -38,6 +41,7 @@ const MAX_TEXT: usize = 256 * 1024;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_TIMEOUT: Duration = Duration::from_secs(165);
 const USAGE_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
 static TURN_SLOTS: Semaphore = Semaphore::const_new(4);
 
 impl ChatGpt {
@@ -74,7 +78,11 @@ impl ChatGpt {
         effort: Option<Effort>,
     ) -> Result<ChatGptClient, Problem> {
         let grant = self.grant().await?;
-        model.name = plan::select(self.catalog_for(&grant).await?, &model.id, effort)?.name;
+        let row = plan::select(self.catalog_for(&grant).await?, &model.id, effort)?;
+        model.name = row.name;
+        if let Some(input) = row.input {
+            model.input = input;
+        }
         Ok(ChatGptClient(Arc::new(ConnectedModel {
             chatgpt: self.clone(),
             model,
@@ -104,12 +112,12 @@ impl ChatGptClient {
     }
 
     pub(crate) async fn complete(&self, request: &Request) -> AssistantMessage {
-        self.run(prepare(&self.0.model.id, self.0.effort, request), None)
+        self.run(prepare(&self.0.model, self.0.effort, request), None)
             .await
     }
 
     pub(crate) fn stream(&self, request: &Request) -> EventBoxStream {
-        let prepared = prepare(&self.0.model.id, self.0.effort, request);
+        let prepared = prepare(&self.0.model, self.0.effort, request);
         let client = self.clone();
         let (send, receive) = mpsc::channel(32);
         tokio::spawn(async move {
@@ -196,11 +204,18 @@ impl ChatGptClient {
             _ = grant.cancelled() => Err(ACCOUNT_CHANGED.into()),
             result = response => result,
         };
+        // Refused with a picture, the plan may still take words.
+        let result = result.map_err(|failure| match failure.code.as_deref() {
+            Some(UNSUPPORTED) if prepared.pictures => Failure {
+                code: None,
+                status: None,
+                ..failure
+            },
+            _ => failure,
+        });
         if let Err(failure) = &result
-            && (matches!(
-                failure.code.as_deref(),
-                Some(USAGE_LIMIT | "subscription_sharing_unsupported_capability")
-            ) || failure.flags & (Flag::AUTH_FAILED | Flag::ACCOUNT_POLICY) != 0)
+            && (matches!(failure.code.as_deref(), Some(USAGE_LIMIT | UNSUPPORTED))
+                || failure.flags & (Flag::AUTH_FAILED | Flag::ACCOUNT_POLICY) != 0)
         {
             *lock(&self.0.blocked) = Some(failure.clone());
         }
@@ -212,6 +227,7 @@ struct Prepared {
     body: Vec<u8>,
     /// The chat's tools went with the request.
     tools: bool,
+    pictures: bool,
 }
 
 #[derive(Serialize)]
@@ -241,6 +257,10 @@ enum Input<'a> {
     Text {
         role: &'static str,
         content: Cow<'a, str>,
+    },
+    Seen {
+        role: &'static str,
+        content: Vec<Value>,
     },
     Function(FunctionInput<'a>),
 }
@@ -285,7 +305,7 @@ fn known_tool(name: &str) -> bool {
     TOOLS.0.iter().any(|known| known == name)
 }
 
-fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Prepared, Failure> {
+fn prepare(model: &Model, effort: Option<Effort>, request: &Request) -> Result<Prepared, Failure> {
     let tools = request.tools.as_deref().unwrap_or_default();
     if !tools.iter().all(|tool| known_tool(&tool.name)) {
         return Err(unsupported_tool());
@@ -297,8 +317,16 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
     };
 
     let mut input = Vec::with_capacity(request.messages.len());
+    let mut pictures = 0;
     for message in &request.messages {
         match message {
+            Message::User(UserContent::Parts(parts)) if parts.iter().any(is_picture) => {
+                pictures += parts.iter().map(picture_bytes).sum::<usize>();
+                input.push(Input::Seen {
+                    role: "user",
+                    content: input_content(parts, model.accepts_images()),
+                });
+            }
             Message::User(content) => input.push(Input::Text {
                 role: "user",
                 content: match content {
@@ -349,7 +377,7 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
     // Only supported SIWC fields. Each call supplies its text history; no
     // previous_response_id, stored conversation, or API sampling/length controls.
     let body = serde_json::to_vec(&TurnBody {
-        model,
+        model: &model.id,
         input,
         instructions: (!request.system.is_empty()).then(|| request.system.join("\n\n")),
         reasoning: effort.map(|effort| Reasoning { effort }),
@@ -359,12 +387,30 @@ fn prepare(model: &str, effort: Option<Effort>, request: &Request) -> Result<Pre
         parallel_tool_calls: tools.then_some(false),
     })
     .map_err(|_| rejected("ChatGPT 요청을 준비할 수 없어요."))?;
-    if body.len() > MAX_INPUT {
+    if pictures > MAX_PICTURES {
+        return Err(rejected("ChatGPT에 보낼 그림이 너무 커요."));
+    }
+    if body.len().saturating_sub(pictures) > MAX_INPUT {
         return Err(rejected(
             "ChatGPT에 보낼 텍스트가 너무 길어요. 내용을 줄여요.",
         ));
     }
-    Ok(Prepared { body, tools })
+    Ok(Prepared {
+        body,
+        tools,
+        pictures: pictures > 0,
+    })
+}
+
+fn is_picture(part: &Part) -> bool {
+    matches!(part, Part::Image { .. })
+}
+
+fn picture_bytes(part: &Part) -> usize {
+    match part {
+        Part::Image { data, .. } => data.len(),
+        Part::Text(_) => 0,
+    }
 }
 
 fn text_parts(parts: &[Part]) -> Result<Cow<'_, str>, Failure> {
@@ -375,7 +421,7 @@ fn text_parts(parts: &[Part]) -> Result<Cow<'_, str>, Failure> {
     for part in parts {
         match part {
             Part::Text(part) => text.push_str(part),
-            Part::Image { .. } => return Err(rejected("ChatGPT 요금제 연결은 텍스트만 지원해요.")),
+            Part::Image { .. } => return Err(unsupported_tool()),
         }
     }
     Ok(Cow::Owned(text))
@@ -735,7 +781,7 @@ fn provider_failure(
             Some(code),
             Flag::TRANSIENT,
         ),
-        Some(code @ "subscription_sharing_unsupported_capability") => (
+        Some(code @ UNSUPPORTED) => (
             "ChatGPT 요금제에서 지원하지 않는 모델 또는 요청이에요.",
             Some(code),
             Flag::PAYLOAD_REJECTED,
@@ -919,6 +965,15 @@ mod tests {
 
     const PRIVATE: &str = "fixture-private-not-a-credential";
 
+    fn luna() -> Model {
+        plan::chatgpt_model("gpt-6-luna")
+    }
+
+    /// One this build doesn't know.
+    fn real() -> Model {
+        plan::chatgpt_model("gpt-real")
+    }
+
     fn text_request() -> Request {
         Request {
             system: vec!["Translate the literal input.".into()],
@@ -950,7 +1005,7 @@ mod tests {
         let mut request = text_request();
         // Only the setting validated at connect is authoritative.
         request.reasoning = Some(Effort::High);
-        let prepared = prepare("gpt-6-luna", None, &request).unwrap();
+        let prepared = prepare(&luna(), None, &request).unwrap();
         assert!(!prepared.tools);
         let value: Value = serde_json::from_slice(&prepared.body).unwrap();
         assert_eq!(
@@ -964,26 +1019,51 @@ mod tests {
             })
         );
         for effort in [Effort::Low, Effort::Medium, Effort::Max] {
-            let prepared = prepare("gpt-6-luna", Some(effort), &request).unwrap();
+            let prepared = prepare(&luna(), Some(effort), &request).unwrap();
             let selected: Value = serde_json::from_slice(&prepared.body).unwrap();
             let mut expected = value.clone();
             expected["reasoning"] = json!({"effort": effort.as_str()});
             assert_eq!(selected, expected);
         }
-        let mut image = request;
-        image
-            .messages
-            .push(Message::User(UserContent::Parts(vec![Part::Image {
-                data: "ABC".into(),
-                mime_type: "image/png".into(),
-            }])));
-        assert!(prepare("gpt-6-luna", None, &image).is_err());
+    }
+
+    #[test]
+    fn a_picture_goes_along_as_an_input_of_its_own() {
+        let mut request = text_request();
+        let picture = |bytes: usize| Part::Image {
+            data: "A".repeat(bytes),
+            mime_type: "image/png".into(),
+        };
+        let words = Part::Text("What is written here?".into());
+        request.messages = vec![Message::User(UserContent::Parts(vec![words, picture(3)]))];
+        let prepared = prepare(&luna(), None, &request).unwrap();
+        assert!(prepared.pictures && !prepared.tools);
+        let value: Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "model": "gpt-6-luna",
+                "input": [{"role": "user", "content": [
+                    {"type": "input_text", "text": "What is written here?"},
+                    {"type": "input_image", "detail": "auto", "image_url": "data:image/png;base64,AAA"},
+                ]}],
+                "instructions": "Translate the literal input.",
+                "store": false,
+                "stream": true
+            })
+        );
+        // A picture may be longer than a text.
+        let mut seen = |bytes| {
+            request.messages = vec![Message::User(UserContent::Parts(vec![picture(bytes)]))];
+            prepare(&luna(), None, &request).is_ok()
+        };
+        assert!(seen(MAX_INPUT * 2) && !seen(MAX_PICTURES + 1));
     }
 
     #[test]
     fn only_this_builds_tools_go_in_one_namespace_and_calls_replay() {
         let mut request = chat_request();
-        let prepared = prepare("gpt-real", None, &request).unwrap();
+        let prepared = prepare(&real(), None, &request).unwrap();
         let value: Value = serde_json::from_slice(&prepared.body).unwrap();
         assert!(prepared.tools);
         assert_eq!(value["parallel_tool_calls"], false);
@@ -1021,7 +1101,7 @@ mod tests {
             }),
         ]);
         // The model may go on with another call after a result.
-        let next = prepare("gpt-real", None, &request).unwrap();
+        let next = prepare(&real(), None, &request).unwrap();
         let value: Value = serde_json::from_slice(&next.body).unwrap();
         assert!(next.tools);
         assert_eq!(value["input"][1]["type"], "function_call");
@@ -1034,7 +1114,7 @@ mod tests {
             })
         );
         request.tools.as_mut().unwrap()[0].name = "shell".into();
-        assert!(prepare("gpt-real", None, &request).is_err());
+        assert!(prepare(&real(), None, &request).is_err());
     }
 
     #[test]

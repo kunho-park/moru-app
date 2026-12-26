@@ -493,6 +493,9 @@ impl Codex {
         model.name = row.name;
         model.base_url = self.0.base_url.clone();
         model.context_window = row.context_window;
+        if let Some(input) = row.input {
+            model.input = input;
+        }
         model.reasoning = !row.efforts.is_empty();
         model.thinking.get_or_insert_with(Thinking::default).efforts = row.efforts;
         let client =

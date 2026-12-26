@@ -385,12 +385,7 @@ impl Workbench {
             if provider == CODEX_PROVIDER {
                 return Ok(plan::codex_model(name));
             }
-            return Ok(Model::unlisted(
-                CHATGPT_PROVIDER,
-                name,
-                Protocol::Other("chatgpt-plan-responses".into()),
-                "",
-            ));
+            return Ok(plan::chatgpt_model(name));
         }
         if provider == claude_code::PROVIDER {
             return self
@@ -791,12 +786,7 @@ impl TranslationModel for ApprovedClient {
     }
 
     fn sees(&self) -> bool {
-        match self {
-            Self::Http { client, .. } => client.model().accepts_images(),
-            Self::Codex(client) => client.model().accepts_images(),
-            // These connections take only text.
-            Self::ChatGpt(_) | Self::ClaudeCode(_) => false,
-        }
+        self.facts().accepts_images()
     }
 
     /// Slow mode's endpoint: an API key on Anthropic's or OpenAI's own route.

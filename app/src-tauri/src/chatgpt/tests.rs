@@ -1,5 +1,7 @@
 use super::*;
-use crate::signin::fake::{Fake, Reply, come_back, query};
+use crate::jobs::fixtures::reply_to;
+use crate::models::{ApprovedClient, plan};
+use crate::signin::fake::{Fake, Reply, Seen, come_back, query};
 use aws_lc_rs::rsa::{KeyPair, KeySize};
 use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
 use base64::Engine;
@@ -599,7 +601,7 @@ struct OpenAi {
     /// What becomes of the answer to a token request.
     tokens: fn(Reply) -> Reply,
     models: fn() -> Reply,
-    responses: fn() -> Reply,
+    responses: Box<dyn Fn(&Seen) -> Reply + Send + Sync>,
 }
 
 impl Default for OpenAi {
@@ -619,7 +621,7 @@ impl Default for OpenAi {
                     }]}),
                 )
             },
-            responses: not_eligible,
+            responses: Box::new(|_| not_eligible()),
         }
     }
 }
@@ -678,7 +680,7 @@ impl OpenAi {
                 ),
                 REVOKE => Reply::json(200, json!({})),
                 "/v1/models" => (self.models)(),
-                "/v1/responses" => (self.responses)(),
+                "/v1/responses" => (self.responses)(&request),
                 other => panic!("unexpected request: {other}"),
             };
             if self.dated { reply.served(now) } else { reply }
@@ -946,4 +948,168 @@ async fn a_translation_request_the_account_is_refused_for_says_why() {
         1,
         "a refusal is not asked for again"
     );
+}
+
+fn answered(text: &str) -> Reply {
+    Reply::events(&[json!({"type": "response.completed", "response": {
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]}],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }})])
+}
+
+/// A job of two lines and nine pictures, with every call through the official
+/// sign-in. Words always come back translated; `seen` answers a picture. How
+/// many pictures were read and were not, and the lines' translations.
+async fn job_with_pictures(seen: fn() -> Reply) -> (usize, usize, Vec<String>) {
+    use moru_core::glossary::{LangPair, store::RunGlossary};
+    use moru_translate::pictures::{Drawn, Readings};
+    use moru_translate::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let openai = OpenAi {
+        responses: Box::new(move |request| {
+            let asked = request.json();
+            match asked["input"][0]["content"].as_str() {
+                None => seen(),
+                Some(text) => {
+                    let asked = json!({"messages": [{}, {"content": text}]});
+                    answered(&reply_to(&asked, |row| format!("{} 번역", row.text)))
+                }
+            }
+        }),
+        ..OpenAi::default()
+    };
+    let (fake, approve) = openai.start().await;
+    let chatgpt = connecting(dir.path(), MemoryBackend::new(), &fake.origin, PATIENT);
+    sign_in(&chatgpt, approve).await.unwrap();
+    let model = plan::chatgpt_model("gpt-6-luna");
+    let client = ApprovedClient::ChatGpt(chatgpt.connect(model, None).await.unwrap());
+    assert!(client.sees());
+
+    let record = JobRecord {
+        id: "seen".into(),
+        modpack: "/maps/mill".into(),
+        source: "en_us".into(),
+        target: "ko_kr".into(),
+        model: client.id(),
+        options: JobOptions::default(),
+        state: JobState::Running,
+        pause: None,
+        usage: UsageTotals::default(),
+        created_ms: 1,
+        updated_ms: 1,
+    };
+    let mut job = JobDir::create(dir.path(), record).unwrap();
+    let lines = [
+        ("gate", "North Gate"),
+        ("mill", "The mill is closed today."),
+    ];
+    let files = [LaneFile {
+        path: "kubejs/assets/mill/lang/en_us.json".into(),
+        handler: "language".into(),
+        namespace: "mill".into(),
+        source: lines.map(|(key, text)| (key.into(), text.into())).into(),
+        existing: Default::default(),
+    }];
+    let drawn: Vec<Drawn> = (0..9)
+        .map(|n| Drawn {
+            id: format!("poster-{n}"),
+            file: "level.dat!/pictures".into(),
+            key: format!("poster-{n}"),
+            also: Vec::new(),
+            width: 64,
+            height: 64,
+            image: Arc::new(|| moru_picture::Image {
+                width: 64,
+                height: 64,
+                pixels: vec![[255; 4]; 64 * 64],
+            }),
+            coarse: true,
+            place: "on the walls of the map \"Mill\"".into(),
+            shown: Vec::new(),
+        })
+        .collect();
+    let outcome = run_whole_job(
+        &mut job,
+        WholeRun {
+            files: &files,
+            scenes: &[],
+            pictures: Pictures {
+                drawn: &drawn,
+                store: None,
+            },
+            pack: None,
+            again: false,
+            glossary: JobGlossary::Fresh {
+                terms: RunGlossary::new(LangPair::new("en_us", "ko_kr"), Vec::new()),
+                version: None,
+            },
+            store: None,
+            memory: None,
+            control: &JobControl::new(),
+            events: &|_| {},
+            transport: TransportPolicy {
+                backoff_base: Duration::from_millis(2),
+                backoff_max: Duration::from_millis(8),
+                ..TransportPolicy::default()
+            },
+        },
+        Crew {
+            translator: &client,
+            terms: Some(&client),
+            reviewer: Some(&client),
+            merger: Some(&client),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.stop, Stop::Completed);
+    let readings = Readings::load(&job).unwrap();
+    let translated = outcome
+        .entries
+        .iter()
+        .filter_map(|row| row.translated_text.clone());
+    (
+        readings.read.len(),
+        readings.unread.len(),
+        translated.collect(),
+    )
+}
+
+#[tokio::test]
+async fn whatever_a_picture_meets_the_words_are_translated() {
+    let words = ["North Gate 번역", "The mill is closed today. 번역"];
+    let ways: [(&str, fn() -> Reply); 7] = [
+        ("400", || {
+            Reply::json(400, json!({"error": {"code": "invalid_image"}}))
+        }),
+        ("404", || {
+            Reply::json(404, json!({"error": {"message": "Not found"}}))
+        }),
+        ("413", || {
+            Reply::json(413, json!({"error": {"message": "Too large"}}))
+        }),
+        ("500", || {
+            Reply::json(500, json!({"error": {"message": "Internal"}}))
+        }),
+        ("empty", || answered("")),
+        ("chatter", || answered("I can't see a picture here.")),
+        ("not in the plan", || {
+            Reply::json(
+                403,
+                json!({"error": {"code": "subscription_sharing_unsupported_capability"}}),
+            )
+        }),
+    ];
+    for (way, seen) in ways {
+        let (read, unread, translated) = job_with_pictures(seen).await;
+        assert_eq!((read, unread), (0, 9), "{way}");
+        assert_eq!(translated, words, "{way}");
+    }
+    let (read, unread, translated) =
+        job_with_pictures(|| answered(r#"{"about": "a poster", "pieces": []}"#)).await;
+    assert_eq!((read, unread), (9, 0));
+    assert_eq!(translated, words);
 }

@@ -1,11 +1,13 @@
 //! A plan as a model provider, whichever sign-in reached it: which models
 //! count against one, and the ones a ChatGPT account lists.
 
+use moru_llm::catalog::InputKind;
 use moru_llm::http::Failure;
 use moru_llm::{
     AssistantMessage, DoneReason, Effort, ErrorReason, Event, Model, Protocol, StopReason, catalog,
     retry,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{CHATGPT_PROVIDER, rated, valid_chatgpt_model_id};
@@ -40,12 +42,32 @@ pub(crate) fn codex_model(id: &str) -> Model {
     }
 }
 
+/// A model of the official sign-in. What it takes is what the same model takes
+/// at OpenAI, until the account's own list says ([`PlanModel::input`]).
+pub(crate) fn chatgpt_model(id: &str) -> Model {
+    let known = ["openai", CODEX_PROVIDER]
+        .into_iter()
+        .find_map(|provider| catalog().model(provider, id));
+    let mut model = Model::unlisted(
+        CHATGPT_PROVIDER,
+        id,
+        Protocol::Other("chatgpt-plan-responses".into()),
+        "",
+    );
+    if let Some(known) = known {
+        model.input = known.input.clone();
+    }
+    model
+}
+
 /// One model the signed-in account lists.
 pub(crate) struct PlanModel {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) efforts: Vec<Effort>,
     pub(crate) context_window: Option<u64>,
+    /// `None` where the list doesn't say.
+    pub(crate) input: Option<Vec<InputKind>>,
 }
 
 const UNREADABLE: Problem = Problem::new(Cause::Failed, "ChatGPT 모델 목록을 읽을 수 없어요.");
@@ -82,6 +104,7 @@ pub(crate) fn rows(
             result.push(PlanModel {
                 efforts: efforts(&id, row.get("supported_reasoning_levels")),
                 context_window: row.get("context_window").and_then(Value::as_u64),
+                input: row.get("input_modalities").and_then(inputs),
                 id,
                 name,
             });
@@ -154,6 +177,14 @@ pub(crate) fn last_event(message: AssistantMessage) -> Event {
             message,
         },
     }
+}
+
+fn inputs(advertised: &Value) -> Option<Vec<InputKind>> {
+    let kinds = advertised.as_array()?.iter();
+    let kinds: Vec<InputKind> = kinds
+        .filter_map(|kind| InputKind::deserialize(kind).ok())
+        .collect();
+    (!kinds.is_empty()).then_some(kinds)
 }
 
 fn efforts(id: &str, advertised: Option<&Value>) -> Vec<Effort> {
@@ -253,6 +284,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn whether_a_model_sees_is_told_by_the_account_or_else_known_here() {
+        let listed = |modalities: Value| {
+            let row = json!({"slug":"gpt-6-luna", "display_name":"Luna", "visibility":"list",
+                "input_modalities": modalities});
+            let mut rows = rows(json!({"models": [row]}), |_| false).unwrap();
+            rows.remove(0).input
+        };
+        assert_eq!(
+            listed(json!(["text", "image"])),
+            Some(vec![InputKind::Text, InputKind::Image])
+        );
+        assert_eq!(listed(json!(["text"])), Some(vec![InputKind::Text]));
+        for silent in [json!([]), Value::Null, json!("image")] {
+            assert_eq!(listed(silent), None);
+        }
+        assert!(chatgpt_model("gpt-6-luna").accepts_images());
+        assert!(!chatgpt_model("gpt-99-luna").accepts_images());
     }
 
     #[test]

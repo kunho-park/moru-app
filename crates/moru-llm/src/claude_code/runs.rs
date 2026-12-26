@@ -10,7 +10,9 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 use super::*;
 use crate::event::Event;
 use crate::retry::{self, Flag};
-use crate::types::{AssistantMessage, Effort, Message, Request, StopReason, Tool, UserContent};
+use crate::types::{
+    AssistantMessage, Effort, Message, Part, Request, StopReason, Tool, UserContent,
+};
 
 const PLAN: &str = r#"{
   "loggedIn": true,
@@ -265,6 +267,34 @@ async fn a_text_that_looks_like_a_command_is_only_text() {
     };
     fake.client().await.complete(&request).await;
     assert_eq!(fake.run("prompt"), "\n/compact [[ok]]");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_goes_through_the_pipe_with_the_text() {
+    let fake = Fake::signed_in(PLAN).await;
+    let picture = Part::Image {
+        data: "QUJD".into(),
+        mime_type: "image/png".into(),
+    };
+    let request = Request {
+        messages: vec![Message::User(UserContent::Parts(vec![
+            Part::Text("Compass [[ok]]".into()),
+            picture,
+        ]))],
+        ..ask("ok")
+    };
+    let answer = fake.client().await.complete(&request).await;
+    assert_eq!(answer.text(), r#"{"1": "나침반"}"#);
+    let args = fake.run("args");
+    assert!(args.contains("--input-format\nstream-json\n") && !args.contains("QUJD"));
+    let said: serde_json::Value = serde_json::from_str(&fake.run("prompt")).unwrap();
+    assert_eq!(
+        said,
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+            {"type": "text", "text": "Compass [[ok]]"},
+        ]}})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

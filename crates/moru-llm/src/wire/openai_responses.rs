@@ -262,7 +262,7 @@ pub(crate) fn convert_tools(tools: &[crate::types::Tool], strict_mode: bool) -> 
         .collect()
 }
 
-pub(crate) fn input_content(parts: &[Part], supports_images: bool) -> Vec<Value> {
+pub fn input_content(parts: &[Part], supports_images: bool) -> Vec<Value> {
     let mut content = Vec::new();
     let mut omitted = false;
     for part in parts {

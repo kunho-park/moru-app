@@ -72,6 +72,7 @@ pub(crate) fn build(prepared: &Prepared<'_>) -> Result<WireRequest, Failure> {
             "max_tokens": max_tokens,
             "system": prepared.request.system.join("\n\n"),
             "prompt": prompt(&prepared.messages)?,
+            "pictures": pictures(&prepared.messages),
         }),
     })
 }
@@ -117,14 +118,30 @@ fn push(text: &mut String, content: &UserContent) -> Result<(), Failure> {
             for part in parts {
                 match part {
                     Part::Text(said) => text.push_str(said),
-                    Part::Image { .. } => {
-                        return Err(Failure::new("Claude Code reads only text here"));
-                    }
+                    // It goes beside the text ([`pictures`]).
+                    Part::Image { .. } => {}
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Every picture of the conversation, as Anthropic takes one.
+fn pictures(messages: &[Message]) -> Vec<Value> {
+    let parts = messages.iter().flat_map(|message| match message {
+        Message::User(UserContent::Parts(parts)) => &parts[..],
+        _ => &[],
+    });
+    parts
+        .filter_map(|part| match part {
+            Part::Image { data, mime_type } => Some(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": mime_type, "data": data},
+            })),
+            Part::Text(_) => None,
+        })
+        .collect()
 }
 
 /// What a turn runs with besides the person's environment. Each one keeps a
@@ -277,6 +294,15 @@ impl Seat {
         .map(OsString::from)
         .into();
         args.push(program.sees(&system).await?);
+        let mut prompt = text("prompt").to_owned();
+        // Plain input is text only: with pictures the message goes as JSON.
+        if let Some(pictures) = body["pictures"].as_array().filter(|all| !all.is_empty()) {
+            args.extend(["--input-format", "stream-json"].map(OsString::from));
+            let mut content = pictures.clone();
+            content.push(json!({"type": "text", "text": prompt}));
+            let message = json!({"type": "user", "message": {"role": "user", "content": content}});
+            prompt = format!("{message}\n");
+        }
 
         let mut command = program.command(&self.code.0.computer, set, args);
         command.current_dir(&empty);
@@ -298,7 +324,6 @@ impl Seat {
                 tree.on_end(move || program_in_wsl_ends(&wsl, &id));
             }
         }
-        let prompt = text("prompt").to_owned();
         tokio::spawn(async move {
             // It may be gone before it has read everything; its answer says so.
             let _ = stdin.write_all(prompt.as_bytes()).await;

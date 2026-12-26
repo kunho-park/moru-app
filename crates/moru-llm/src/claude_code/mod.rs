@@ -438,7 +438,7 @@ pub fn model(name: &str) -> Option<Model> {
         model.thinking = None;
         model.reasoning = false;
     }
-    model.input = vec![InputKind::Text];
+    model.input = vec![InputKind::Text, InputKind::Image];
     model.supports_tools = Some(false);
     Some(model)
 }
@@ -460,7 +460,7 @@ mod tests {
         let haiku = model("haiku").unwrap();
         assert_eq!(haiku.provider, PROVIDER);
         assert_eq!(haiku.supports_tools, Some(false));
-        assert!(!haiku.accepts_images());
+        assert!(haiku.accepts_images());
         let api = catalog().model("anthropic", "claude-haiku-5-5").unwrap();
         assert_eq!(haiku.cost, api.cost);
         assert_eq!(haiku.max_tokens, api.max_tokens);

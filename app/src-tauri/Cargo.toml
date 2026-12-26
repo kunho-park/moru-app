@@ -74,6 +74,7 @@ winapi-util = "0.1"
 windows-registry = "0.6.1"
 
 [dev-dependencies]
+moru-picture = { path = "../../crates/moru-picture" }
 # Signs the sign-in tests' ID tokens; already here for reqwest's TLS.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 

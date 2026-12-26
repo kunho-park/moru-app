@@ -2993,6 +2993,7 @@ dependencies = [
  "moru-cli",
  "moru-core",
  "moru-llm",
+ "moru-picture",
  "moru-runtime",
  "moru-translate",
  "moru-web-client",

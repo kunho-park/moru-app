@@ -645,3 +645,61 @@ async fn a_picture_nobody_is_sure_about_is_read_again_by_the_next_run() {
     assert_eq!(read.unwrap().read["aa"].words().count(), 1);
     assert_eq!(unread(Some(&next), &drawn, Some(&store)), 0);
 }
+
+/// What the pictures at `files` say in the end, each with one piece that was
+/// taken for a name or for a word.
+async fn in_a_row(files: &[(&str, &str, &str)]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let drawn = |(at, (file, ..)): (usize, &(&str, &str, &str))| Drawn {
+        file: (*file).into(),
+        place: format!("in {file}"),
+        ..picture(&format!("p{at}"), true)
+    };
+    let all: Vec<Drawn> = files.iter().enumerate().map(drawn).collect();
+    let told: Vec<(String, Value)> = files
+        .iter()
+        .map(|(file, text, role)| {
+            let mut told = piece(text, thousandths());
+            told["role"] = json!(role);
+            (format!("A picture in {file}."), told)
+        })
+        .collect();
+    let model = eye(move |messages| {
+        let told = told.iter().find(|(asked, _)| *asked == messages.user);
+        answer(&[told.expect("one of them").1.clone()])
+    });
+    let mut job = job(dir.path(), "row");
+    job.record.options.max_concurrent = 1;
+    let read = look(&job, &all, None, &model).await.unwrap();
+    let words = read.read.values().flat_map(Read::words);
+    words.map(|(_, piece)| piece.text.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_name_among_names_is_not_taken_for_a_word() {
+    let builders = [
+        ("pack/tips/title_kupnu4.png", "Kupnu4", "name"),
+        ("pack/tips/title_stecy.png", "Stecy", "name"),
+        ("pack/tips/title_unka.png", "Unka", "name"),
+        ("pack/tips/title_branches.png", "Branches", "words"),
+        ("pack/tips/title_medusa.png", "Medusa", "words"),
+        ("pack/tips/building.png", "BUILDING", "words"),
+        ("pack/tips/tips.png", "TIPS", "words"),
+        ("pack/mobs/title_medusa.png", "Medusa", "words"),
+    ];
+    assert_eq!(in_a_row(&builders).await, ["BUILDING", "TIPS", "Medusa"]);
+    // Two may be chance.
+    assert_eq!(in_a_row(&builders[1..5]).await, ["Branches", "Medusa"]);
+}
+
+#[tokio::test]
+async fn one_letter_is_a_mark() {
+    let marks = [
+        ("a.png", "N", "words"),
+        ("b.png", "x10", "words"),
+        ("c.png", "+16", "words"),
+        ("d.png", "北", "words"),
+        ("e.png", "ON", "words"),
+    ];
+    assert_eq!(in_a_row(&marks).await, ["北", "ON"]);
+}

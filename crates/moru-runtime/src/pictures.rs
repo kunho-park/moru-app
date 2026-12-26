@@ -447,9 +447,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let pack = temp.path().join("Anvil Pack");
         let picture = |shade: u8| Rgba {
-            width: 64,
+            width: 96,
             height: 64,
-            pixels: vec![[shade, 90, 90, 255]; 64 * 64],
+            pixels: vec![[shade, 90, 90, 255]; 96 * 64],
         };
         for (path, shade) in [
             ("config/fancymenu/assets/a.png", 10),

@@ -26,6 +26,8 @@ const MIN_PIXELS: u64 = 1024;
 /// The least for a picture that is looked at whatever is in it: smaller ones
 /// are icons.
 const MIN_OWN: u64 = 2048;
+/// What is no wider has icons on it, and some of them are letters.
+const ICONS: u32 = 64;
 
 /// A picture that may have words in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ pub(crate) fn look(path: &str, png: &[u8], own: bool) -> Option<Texture> {
         let bytes = size[at..at + 4].try_into().expect("four bytes");
         u32::from_be_bytes(bytes)
     });
-    if png.len() as u64 > MAX_BYTES || !fits(width, height) {
+    if png.len() as u64 > MAX_BYTES || width <= ICONS || !fits(width, height) {
         return None;
     }
     if own && u64::from(width) * u64::from(height) < MIN_OWN {

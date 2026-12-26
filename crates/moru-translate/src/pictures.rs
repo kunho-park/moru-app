@@ -145,13 +145,19 @@ impl Read {
         pieces.filter(|(_, piece)| is_translated(piece))
     }
 
-    /// The new text of each piece, for [`moru_picture::redraw`].
-    pub fn texts<'t>(&self, translated: impl Fn(&str) -> Option<&'t str>) -> Vec<Option<&'t str>> {
-        let mut texts = vec![None; self.reading.pieces.len()];
-        for (at, _) in self.words() {
-            texts[at] = translated(&self.row(at));
-        }
-        texts
+    /// The new text of each piece, for [`moru_picture::redraw`]. A mark is the
+    /// same in every language, and holds nothing back that is read with it.
+    pub fn texts<'a, 't: 'a>(
+        &'a self,
+        translated: impl Fn(&str) -> Option<&'t str>,
+    ) -> Vec<Option<&'a str>> {
+        let pieces = self.reading.pieces.iter().enumerate();
+        let text = |(at, piece): (usize, &'a Piece)| match piece.role {
+            Kind::Words if is_mark(&piece.text) => Some(piece.text.as_str()),
+            Kind::Words => translated(&self.row(at)),
+            _ => None,
+        };
+        pieces.map(text).collect()
     }
 
     fn scene(&self, id: &str, target: &str) -> Option<Scene> {
@@ -198,6 +204,23 @@ impl Read {
         })
     }
 
+    /// What the only thing written in it is.
+    fn only(&self) -> Option<Kind> {
+        let pieces = self.reading.pieces.iter();
+        let mut written = pieces.filter(|piece| !is_mark(&piece.text));
+        let only = written.next().filter(|_| written.next().is_none())?;
+        Some(only.role)
+    }
+
+    /// The rows of pictures it is in: those of its folder, and among them those
+    /// whose names begin like its own.
+    fn rows_of_pictures(&self) -> Option<[(&str, Option<&str>); 2]> {
+        let file = self.file.strip_suffix(".png")?;
+        let (folder, name) = file.rsplit_once('/')?;
+        let begin = name.rsplit_once('_').map_or(name, |(begin, _)| begin);
+        Some([(folder, None), (folder, Some(begin))])
+    }
+
     fn about(&self) -> String {
         let Read { place, reading, .. } = self;
         let what = match reading.about.as_str() {
@@ -225,6 +248,44 @@ impl Readings {
                 .map_err(|error| JobError::Corrupt(path, error.to_string())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Readings::default()),
             Err(error) => Err(JobError::Io(path, error)),
+        }
+    }
+
+    /// From one picture alone nobody can tell a name from a word. In a row of
+    /// some that show one name each, as of all who built something, the others
+    /// do so too.
+    fn settle_names(&mut self) {
+        let mut rows: HashMap<_, [usize; 2]> = HashMap::new();
+        let only = self.read.values().filter_map(|read| {
+            let role = read.only().filter(|role| *role != Kind::Unsure)?;
+            Some((read.rows_of_pictures()?, role))
+        });
+        for (row, role) in only.flat_map(|(rows, role)| rows.map(|row| (row, role))) {
+            let [names, all] = rows.entry(row).or_default();
+            *names += usize::from(role == Kind::Name);
+            *all += 1;
+        }
+        // What only lies in one folder has less in common.
+        let are_names = |row: &(&str, Option<&str>)| {
+            let [names, all] = rows[row];
+            names >= 3 && names * if row.1.is_some() { 4 } else { 2 } > all
+        };
+        let is_name = |read: &Read| {
+            let rows = read
+                .rows_of_pictures()
+                .filter(|_| read.only() == Some(Kind::Words));
+            rows.is_some_and(|rows| rows.iter().any(are_names))
+        };
+        let found: Vec<bool> = self.read.values().map(is_name).collect();
+        for (read, _) in self
+            .read
+            .values_mut()
+            .zip(found)
+            .filter(|(_, found)| *found)
+        {
+            let pieces = read.reading.pieces.iter_mut();
+            let words = pieces.filter(|piece| is_translated(piece));
+            words.for_each(|piece| piece.role = Kind::Name);
         }
     }
 
@@ -267,7 +328,17 @@ impl Readings {
 }
 
 fn is_translated(piece: &Piece) -> bool {
-    piece.role == Kind::Words && piece.text.chars().any(char::is_alphabetic)
+    piece.role == Kind::Words && !is_mark(&piece.text)
+}
+
+/// Whether a text says nothing in any language: one without letters, or with
+/// one of an alphabet, as those of a compass. In a script without capitals one
+/// letter may be a word.
+fn is_mark(text: &str) -> bool {
+    let mut letters = text.chars().filter(|c| c.is_alphabetic());
+    let has_capitals = |c: char| c.is_uppercase() || c.is_lowercase();
+    let first = letters.next();
+    first.is_none_or(|first| has_capitals(first) && letters.next().is_none())
 }
 
 fn is_unsure(reading: &Reading) -> bool {
@@ -442,6 +513,7 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
     readings
         .read
         .sort_by_key(|id, _| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
+    readings.settle_names();
     readings.unread = left
         .iter()
         .flat_map(Same::all)

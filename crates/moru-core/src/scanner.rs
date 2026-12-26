@@ -28,9 +28,9 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::archive::{self, Archive};
 use crate::glossary::vanilla;
-use crate::handlers::{self, Handler};
+use crate::handlers::{self, Handler, locale_at, locale_chunks, should_read_from_jar};
 use crate::jar::{CodeMod, code_text};
-use crate::parsers::{Entries, SUPPORTED_EXTENSIONS};
+use crate::parsers::Entries;
 pub(crate) use crate::progress::{Inventory, Observer};
 use crate::scene::Scene;
 use crate::structured::RowRule;
@@ -128,37 +128,6 @@ impl<C: Fn() -> bool + Sync, P: Fn(ScanProgress) + Sync> Observer for Controlled
         }
     }
 }
-
-/// Directory fragments a jar member must contain to be read.
-const DIR_FILTER_WHITELIST: [&str; 6] = [
-    "lang/",
-    "assets/",
-    "data/",
-    "kubejs/",
-    "config/",
-    "patchouli_books/",
-];
-
-/// Jar directories that never hold text, except in the advancements, loot
-/// tables and structures the datapack handler claims before this filter.
-const EXCLUDED_JAR_DIRS: [&str; 16] = [
-    "/recipes/",
-    "/tags/",
-    "/loot_tables/",
-    "/advancements/",
-    "/structures/",
-    "/worldgen/",
-    "/dimension/",
-    "/dimension_type/",
-    "\\recipes\\",
-    "\\tags\\",
-    "\\loot_tables\\",
-    "\\advancements\\",
-    "\\structures\\",
-    "\\worldgen\\",
-    "\\dimension\\",
-    "\\dimension_type\\",
-];
 
 /// The folders of a modpack a scan looks in.
 pub const FOLDERS: [&str; 12] = [
@@ -637,13 +606,6 @@ pub fn mod_category(jar_name: &str) -> String {
     format!("Mod: {}", text::title(&head.replace('_', " ")))
 }
 
-fn locale_at(bytes: &[u8], at: usize) -> bool {
-    bytes.get(at..at + 5).is_some_and(|chunk| match chunk {
-        [a, b, b'_', c, d] => [a, b, c, d].iter().all(|x| x.is_ascii_lowercase()),
-        _ => false,
-    })
-}
-
 /// What to look at in the loose file `rel`, one of the pack's own files or
 /// of an enabled resource pack.
 fn shown(rel: &str, own: bool) -> Option<Source> {
@@ -798,32 +760,6 @@ fn push_loose(
     Ok(())
 }
 
-/// Byte ranges of locale-shaped chunks: `xx_yy` not preceded by a letter
-/// or digit and followed by `/`, `\`, `.` or the end.
-fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
-    if let Some(range) = handlers::path_locale(text) {
-        return vec![(range.start, range.end)];
-    }
-    let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at + 5 <= bytes.len() {
-        let boundary =
-            at == 0 || !(bytes[at - 1].is_ascii_lowercase() || bytes[at - 1].is_ascii_digit());
-        let end = at + 5;
-        if boundary
-            && locale_at(bytes, at)
-            && matches!(bytes.get(end), None | Some(b'/' | b'\\' | b'.'))
-        {
-            found.push((at, end));
-            at = end;
-        } else {
-            at += 1;
-        }
-    }
-    found
-}
-
 /// Whether the lowercased path holds `locale` as a standalone chunk.
 pub fn path_has_locale(path_lower: &str, locale: &str) -> bool {
     if let Some(range) = handlers::path_locale(path_lower) {
@@ -877,29 +813,6 @@ fn detected_locales(path_lower: &str) -> Vec<&str> {
         at += 1;
     }
     found
-}
-
-/// Whether a jar member is worth reading: a supported extension, inside a
-/// folder that can hold text, outside the data folders that never do.
-fn should_read_from_jar(entry: &str) -> bool {
-    if crate::structured::datapack::accepts(entry) || crate::structured::guide::accepts(entry) {
-        return true;
-    }
-    let Some((stem, extension)) = handlers::file_name(entry).rsplit_once('.') else {
-        return false;
-    };
-    if stem.is_empty()
-        || !SUPPORTED_EXTENSIONS
-            .iter()
-            .any(|ext| extension.eq_ignore_ascii_case(&ext[1..]))
-    {
-        return false;
-    }
-    let lowered = entry.to_lowercase();
-    if EXCLUDED_JAR_DIRS.iter().any(|dir| lowered.contains(dir)) {
-        return false;
-    }
-    DIR_FILTER_WHITELIST.iter().any(|dir| lowered.contains(dir))
 }
 
 /// Whether a resource-pack zip member counts, as a file in an unpacked

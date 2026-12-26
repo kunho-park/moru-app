@@ -2,7 +2,7 @@
 //!
 //! Only claim a path when a template-aware reader and writer can handle it.
 
-use crate::parsers::{Entries, Format, ParserError};
+use crate::parsers::{Entries, Format, ParserError, SUPPORTED_EXTENSIONS};
 
 /// One handler, in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +32,37 @@ pub const PACK_ROOTS: [(&str, &str); 6] = [
     ("datapacks", "datapacks"),
     ("openloader/data", "datapacks"),
     ("paxi/datapacks", "datapacks"),
+];
+
+/// Directory fragments a jar member must contain to be read.
+const DIR_FILTER_WHITELIST: [&str; 6] = [
+    "lang/",
+    "assets/",
+    "data/",
+    "kubejs/",
+    "config/",
+    "patchouli_books/",
+];
+
+/// Jar directories that never hold text, except in the advancements, loot
+/// tables and structures the datapack handler claims before this filter.
+const EXCLUDED_JAR_DIRS: [&str; 16] = [
+    "/recipes/",
+    "/tags/",
+    "/loot_tables/",
+    "/advancements/",
+    "/structures/",
+    "/worldgen/",
+    "/dimension/",
+    "/dimension_type/",
+    "\\recipes\\",
+    "\\tags\\",
+    "\\loot_tables\\",
+    "\\advancements\\",
+    "\\structures\\",
+    "\\worldgen\\",
+    "\\dimension\\",
+    "\\dimension_type\\",
 ];
 
 /// The last path component.
@@ -303,6 +334,62 @@ pub(crate) fn path_locale(path: &str) -> Option<std::ops::Range<usize>> {
         seen = part;
     }
     None
+}
+
+/// Byte ranges of locale-shaped chunks: `xx_yy` not preceded by a letter
+/// or digit and followed by `/`, `\`, `.` or the end.
+pub(crate) fn locale_chunks(text: &str) -> Vec<(usize, usize)> {
+    if let Some(range) = path_locale(text) {
+        return vec![(range.start, range.end)];
+    }
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 5 <= bytes.len() {
+        let boundary =
+            at == 0 || !(bytes[at - 1].is_ascii_lowercase() || bytes[at - 1].is_ascii_digit());
+        let end = at + 5;
+        if boundary
+            && locale_at(bytes, at)
+            && matches!(bytes.get(end), None | Some(b'/' | b'\\' | b'.'))
+        {
+            found.push((at, end));
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+pub(crate) fn locale_at(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at..at + 5).is_some_and(|chunk| match chunk {
+        [a, b, b'_', c, d] => [a, b, c, d].iter().all(|x| x.is_ascii_lowercase()),
+        _ => false,
+    })
+}
+
+/// Whether a jar member is worth reading: a supported extension, inside a
+/// folder that can hold text, outside the data folders that never do.
+pub(crate) fn should_read_from_jar(entry: &str) -> bool {
+    if crate::structured::datapack::accepts(entry) || crate::structured::guide::accepts(entry) {
+        return true;
+    }
+    let Some((stem, extension)) = file_name(entry).rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty()
+        || !SUPPORTED_EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(&ext[1..]))
+    {
+        return false;
+    }
+    let lowered = entry.to_lowercase();
+    if EXCLUDED_JAR_DIRS.iter().any(|dir| lowered.contains(dir)) {
+        return false;
+    }
+    DIR_FILTER_WHITELIST.iter().any(|dir| lowered.contains(dir))
 }
 
 /// The language handler's entries for a file's text; `name` picks the

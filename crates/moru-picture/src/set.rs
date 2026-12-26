@@ -1,9 +1,12 @@
 //! New letters in the place and the look of the old ones.
 
+use crate::doubt::{Doubt, contrast};
 use crate::draw::{Fit, bolder, draw};
 use crate::find::{Old, enough, find, line_height, reach};
 use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen};
 use crate::frame::Frame;
+use crate::label;
+use crate::mask::Mask;
 use crate::near::Ground;
 use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Weight, fill};
 
@@ -24,7 +27,6 @@ enum Pixels {
 /// A piece that will be set.
 struct Ready {
     at: usize,
-    words: Vec<Words>,
     old: Old,
     space: Space,
     fit: Fit,
@@ -37,106 +39,243 @@ pub(crate) fn redraw(
     fonts: &mut Fonts,
 ) -> (Image, Vec<Outcome>) {
     let image = canvas.image;
-    let pieces = &reading.pieces;
-    let pixels = match (canvas.coarse, canvas.nearest) {
-        (false, _) => Pixels::Fine,
-        (true, Some(_)) => Pixels::Coarse,
-        (true, None) => Pixels::Art,
+    let mut outcomes = vec![Outcome::Kept; reading.pieces.len()];
+    let text = |at: usize, piece: &Piece| {
+        let text = texts.get(at).copied().flatten().map(seen);
+        text.filter(|text| is_seen(text) && *text != seen(&piece.text))
     };
-    let mut outcomes = vec![Outcome::Kept; pieces.len()];
-    let mut boxes = Boxes::of(image, pieces);
+    let pieces = reading.pieces.iter().enumerate();
+    let texts: Vec<Option<String>> = pieces.map(|(at, piece)| text(at, piece)).collect();
+    if texts.iter().all(Option::is_none) {
+        return (image.clone(), outcomes);
+    }
+    let pieces = label::all_off(image, &reading.pieces);
+    let mut set = Set {
+        canvas,
+        pixels: match (canvas.coarse, canvas.nearest) {
+            (false, _) => Pixels::Fine,
+            (true, Some(_)) => Pixels::Coarse,
+            (true, None) => Pixels::Art,
+        },
+        boxes: Boxes::of(image, &pieces),
+        pieces,
+        words: Vec::new(),
+        texts,
+        fonts,
+    };
     // What lies beside a piece goes with it or stays, so it has to be known
     // first which pieces can be set at all.
-    let mut words: Vec<Vec<Words>> = Vec::with_capacity(pieces.len());
-    for (at, piece) in pieces.iter().enumerate() {
-        let text = texts.get(at).copied().flatten().map(seen);
-        let text = text.filter(|text| is_seen(text) && *text != seen(&piece.text));
-        let squares = canvas.coarse && boxes.frames[at].is_level();
-        let ways = text.map(|text| Words::of(&text, piece, squares, fonts));
-        boxes.goes[at] = ways.as_ref().is_some_and(|ways| !ways.is_empty());
-        outcomes[at] = match (&ways, boxes.goes[at]) {
+    for (at, became) in outcomes.iter_mut().enumerate() {
+        let words = set.words_of(at);
+        set.boxes.goes[at] = words.as_ref().is_some_and(|words| !words.is_empty());
+        *became = match (&words, set.boxes.goes[at]) {
             (None, _) => Outcome::Kept,
             (Some(_), false) => Outcome::NoFont,
             // Until it is found.
             (Some(_), true) => Outcome::NotFound,
         };
-        words.push(ways.unwrap_or_default());
+        set.words.push(words.unwrap_or_default());
     }
-    let mut ready: Vec<Ready> = Vec::new();
-    let olds = olds(image, pieces, &boxes);
-    // On a map, lines of squares may need all there is between two of them.
-    let lists = olds.iter().map(|(at, old)| {
-        let frame = &boxes.frames[*at];
-        let may = pixels == Pixels::Coarse && pieces[*at].face == Face::Pixel;
-        let others = olds.iter().filter(|(other, its)| {
-            may && other != at
-                && frame.is_near(&boxes.frames[*other], frame.height)
-                && is_alike(pieces, (*at, old), (*other, its))
-        });
-        let others = others.map(|(other, _)| boxes.frames[*other]);
-        others.take(64).collect()
-    });
-    let lists: Vec<Vec<Frame>> = lists.collect();
-    for ((at, old), list) in olds.into_iter().zip(lists) {
-        let space = Space::of(image, &boxes, at, &old, &list, &pieces[at]);
-        let mut words = std::mem::take(&mut words[at]);
-        match fit(&mut words, &pieces[at], &space, pixels, fonts, None) {
-            Some(fit) => ready.push(Ready {
-                at,
-                words,
-                old,
-                space,
-                fit,
-            }),
-            None => outcomes[at] = Outcome::NoFont,
-        }
-    }
-    for (size, one) in sizes(pieces, &ready).into_iter().zip(&mut ready) {
-        let Ready {
-            words,
-            space,
-            fit: own,
-            ..
-        } = one;
-        if (own.em > size.0 * 1.01 || own.squares != size.1)
-            && let Some(alike) = fit(words, &pieces[one.at], space, pixels, fonts, Some(size))
-        {
-            *own = alike;
-        }
-    }
-    level(pieces, &mut ready);
-    // All of the old goes before any of the new comes, which may reach into
-    // the next piece's place.
-    let mut out = image.clone();
-    let olds: Vec<&Old> = ready.iter().map(|ready| &ready.old).collect();
-    fill::clear(&mut out, &olds, canvas.plate);
-    let (all, seen) = ([0, 0, image.width, image.height], image.seen());
-    for Ready { at, old, fit, .. } in &ready {
-        let open = matches!(old.ground, Ground::Clear(_));
-        let whole = pixels == Pixels::Art || open && canvas.nearest.is_some();
-        // What stands on a picture ends with it.
-        let edge = if open { all } else { seen };
-        draw(&mut out, fit, old, &boxes.frames[*at], edge, whole);
-        outcomes[*at] = Outcome::Set {
-            height: fit.em,
-            tight: fit.em < if canvas.coarse { SMALL } else { 7.0 },
-        };
-    }
-    if let Some(nearest) = canvas.nearest {
-        for (new, old) in out.pixels.iter_mut().zip(&image.pixels) {
-            if new != old {
-                let [r, g, b, a] = *new;
-                *new = match a >= 128 {
-                    true => {
-                        let [r, g, b] = nearest([r, g, b]);
-                        [r, g, b, 255]
-                    }
-                    false => [0; 4],
-                };
+    // One that had better stay as it was is another neighbour to the rest,
+    // which are set once more with that in mind.
+    for _ in 0..5 {
+        match set.all() {
+            Ok((out, became)) => {
+                became
+                    .into_iter()
+                    .for_each(|(at, outcome)| outcomes[at] = outcome);
+                return (out, outcomes);
+            }
+            Err(stay) => {
+                for (at, why) in stay {
+                    outcomes[at] = why;
+                    set.boxes.goes[at] = false;
+                }
             }
         }
     }
-    (out, outcomes)
+    let left = outcomes.iter_mut().zip(&set.boxes.goes);
+    left.filter(|(_, goes)| **goes)
+        .for_each(|(outcome, _)| *outcome = Outcome::Unclear);
+    (image.clone(), outcomes)
+}
+
+/// What became of some pieces, by their place among all.
+type Became = Vec<(usize, Outcome)>;
+
+/// All it takes to set the pieces of a picture.
+struct Set<'a> {
+    canvas: &'a Canvas<'a>,
+    pixels: Pixels,
+    pieces: Vec<Piece>,
+    texts: Vec<Option<String>>,
+    boxes: Boxes,
+    words: Vec<Vec<Words>>,
+    fonts: &'a mut Fonts,
+}
+
+impl Set<'_> {
+    /// The text of a piece in each of the fonts that have it, if there is one.
+    fn words_of(&mut self, at: usize) -> Option<Vec<Words>> {
+        let squares = self.canvas.coarse && self.boxes.frames[at].is_level();
+        let text = self.texts[at].as_ref()?;
+        Some(Words::of(text, &self.pieces[at], squares, self.fonts))
+    }
+
+    fn fit(&mut self, at: usize, space: &Space, alike: Option<(f32, Option<f32>)>) -> Option<Fit> {
+        let (words, piece) = (&mut self.words[at], &self.pieces[at]);
+        fit(words, piece, space, self.pixels, self.fonts, alike)
+    }
+
+    /// The picture with all pieces set that go, or those of them that had
+    /// better stay as they were.
+    fn all(&mut self) -> Result<(Image, Became), Became> {
+        let image = self.canvas.image;
+        let olds = olds(image, &self.pieces, &self.boxes);
+        let doubts = olds.iter().filter_map(|(at, old)| {
+            let why = match old.doubt? {
+                Doubt::Colours => Outcome::Colours,
+                Doubt::Unclear => Outcome::Unclear,
+            };
+            Some((*at, why))
+        });
+        let mut stay: Became = doubts.collect();
+        if !stay.is_empty() {
+            return Err(stay);
+        }
+        olds.iter()
+            .for_each(|(at, old)| self.measure_face(*at, old));
+        let lists = self.lists(&olds);
+        let mut ready: Vec<Ready> = Vec::with_capacity(olds.len());
+        for ((at, old), list) in olds.into_iter().zip(lists) {
+            let space = Space::of(image, &self.boxes, at, &old, &list, &self.pieces[at]);
+            match self.fit(at, &space, None) {
+                Some(fit) => ready.push(Ready {
+                    at,
+                    old,
+                    space,
+                    fit,
+                }),
+                None => stay.push((at, Outcome::NoFont)),
+            }
+        }
+        if !stay.is_empty() {
+            return Err(stay);
+        }
+        for (size, one) in sizes(&self.pieces, &ready).into_iter().zip(&mut ready) {
+            if (one.fit.em > size.0 * 1.01 || one.fit.squares != size.1)
+                && let Some(alike) = self.fit(one.at, &one.space, Some(size))
+            {
+                one.fit = alike;
+            }
+        }
+        level(&self.pieces, &mut ready);
+        self.draw(&ready)
+    }
+
+    /// Take the face and the weight the old letters have by their strokes, if
+    /// somebody told others. Most of a thin line is only half of it, and can't
+    /// be measured.
+    fn measure_face(&mut self, at: usize, old: &Old) {
+        let piece = &mut self.pieces[at];
+        let (told, fat) = ((piece.face, piece.weight), old.stroke / old.tall);
+        if old.stroke < 2.5 {
+            return;
+        }
+        piece.face = match piece.face {
+            Face::Block if fat < 0.17 => Face::Sans,
+            face => face,
+        };
+        piece.weight = match piece.weight {
+            Weight::Regular if fat > 0.17 => Weight::Bold,
+            Weight::Black if fat < 0.17 => Weight::Bold,
+            weight => weight,
+        };
+        if told != (piece.face, piece.weight) {
+            match self.words_of(at) {
+                Some(words) if !words.is_empty() => self.words[at] = words,
+                // Only the one that was told has all the letters.
+                _ => (self.pieces[at].face, self.pieces[at].weight) = told,
+            }
+        }
+    }
+
+    /// The boxes of the other lines of the list each piece is in. On a map,
+    /// lines of squares may need all there is between two of them.
+    fn lists(&self, olds: &[(usize, Old)]) -> Vec<Vec<Frame>> {
+        let (pieces, frames) = (&self.pieces, &self.boxes.frames);
+        let list = |(at, old): &(usize, Old)| {
+            let frame = &frames[*at];
+            let may = self.pixels == Pixels::Coarse && pieces[*at].face == Face::Pixel;
+            let others = olds.iter().filter(|(other, its)| {
+                may && other != at
+                    && frame.is_near(&frames[*other], frame.height)
+                    && is_alike(pieces, (*at, old), (*other, its))
+            });
+            let others = others.map(|(other, _)| frames[*other]);
+            others.take(64).collect()
+        };
+        olds.iter().map(list).collect()
+    }
+
+    /// Take the old letters out and draw the new ones, and look at both.
+    fn draw(&self, ready: &[Ready]) -> Result<(Image, Became), Became> {
+        let Canvas { image, nearest, .. } = *self.canvas;
+        // All of the old goes before any of the new comes, which may reach
+        // into the next piece's place.
+        let mut out = image.clone();
+        let olds: Vec<&Old> = ready.iter().map(|ready| &ready.old).collect();
+        fill::clear(&mut out, &olds, self.canvas.plate);
+        let still = ready.iter().filter(|ready| ready.old.is_in(&out));
+        let still: Became = still.map(|ready| (ready.at, Outcome::Unclear)).collect();
+        if !still.is_empty() {
+            return Err(still);
+        }
+        let (all, seen) = ([0, 0, image.width, image.height], image.seen());
+        let mut parts: Vec<Mask> = Vec::with_capacity(ready.len());
+        for Ready { at, old, fit, .. } in ready {
+            let open = matches!(old.ground, Ground::Clear(_));
+            let whole = self.pixels == Pixels::Art || open && nearest.is_some();
+            // What stands on a picture ends with it.
+            let edge = if open { all } else { seen };
+            parts.push(draw(
+                &mut out,
+                fit,
+                old,
+                &self.boxes.frames[*at],
+                edge,
+                whole,
+            ));
+        }
+        if let Some(nearest) = nearest {
+            for (new, old) in out.pixels.iter_mut().zip(&image.pixels) {
+                if new != old {
+                    let [r, g, b, a] = *new;
+                    *new = match a >= 128 {
+                        true => {
+                            let [r, g, b] = nearest([r, g, b]);
+                            [r, g, b, 255]
+                        }
+                        false => [0; 4],
+                    };
+                }
+            }
+        }
+        let faint = ready.iter().zip(&parts).filter(|(ready, new)| {
+            let (new, old) = (contrast(&out, new), contrast(image, &ready.old.letters));
+            new.is_some_and(|new| new < old.unwrap_or(0.0).clamp(0.16, 0.4) * 0.5)
+        });
+        let faint: Became = faint.map(|(ready, _)| (ready.at, Outcome::Faint)).collect();
+        if !faint.is_empty() {
+            return Err(faint);
+        }
+        let became = ready.iter().map(|Ready { at, fit, .. }| {
+            let tight = fit.em < if self.canvas.coarse { SMALL } else { 7.0 };
+            let height = fit.em;
+            (*at, Outcome::Set { height, tight })
+        });
+        Ok((out, became.collect()))
+    }
 }
 
 /// Where every piece is, and whether its letters go.
@@ -254,6 +393,7 @@ struct Space {
     /// How wide the old strokes are.
     stroke: f32,
     lines: usize,
+    is_listed: bool,
 }
 
 impl Space {
@@ -286,6 +426,7 @@ impl Space {
             middle: old.middle,
             stroke: old.stroke,
             lines: piece.text.lines().count().clamp(1, most),
+            is_listed: !list.is_empty(),
         }
     }
 
@@ -530,9 +671,12 @@ fn set(
     let share = match lines.len() {
         // A title keeps to its place.
         _ if unstacked => 0.0,
+        // Of those of a list, none has more room than the next.
+        count if bold && count == space.lines && (count > 1 || space.is_listed) => {
+            0.45 / count as f32
+        }
         1 => 0.3,
         _ if title => 0.3,
-        count if bold && count == space.lines => 0.3 / count as f32,
         _ => 0.04,
     };
     let over = (space.up + space.down).min(space.height * share);

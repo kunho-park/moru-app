@@ -5,6 +5,7 @@ use crate::art::{Colours, Drawn};
 use crate::colour::Lab;
 use crate::find::{enough, find, line_height, reach};
 use crate::frame::Frame;
+use crate::label;
 use crate::near::{Ground, Near};
 use crate::view::View;
 use crate::{Image, Piece, Reading};
@@ -19,8 +20,9 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
         /// Whether there may be more of its letters further on.
         grows: bool,
     }
-    let told = std::mem::take(&mut reading.pieces).into_iter();
+    let told = label::all_off(image, &std::mem::take(&mut reading.pieces));
     let mut told: Vec<Told> = told
+        .into_iter()
         .map(|piece| Told {
             bounds: piece.bounds,
             piece,
@@ -105,7 +107,7 @@ fn over(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 /// Left, top, right and bottom, counted from the middle of the upright box.
-type Ends = [f32; 4];
+pub(crate) type Ends = [f32; 4];
 
 fn all(parts: impl Iterator<Item = Ends>) -> Ends {
     let none = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -203,13 +205,6 @@ fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letter
         _ => (drawn, like, none),
     };
 
-    let ends = |part: &[usize]| {
-        all(part.iter().map(|at| {
-            let (x, y) = near.place(*at);
-            let (u, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
-            [u - 0.5, v - 0.5, u + 0.5, v + 0.5]
-        }))
-    };
     let mut parts: Vec<Part> = Vec::new();
     // What has the letters' colour and is no letter yet.
     let mut rest = like.clone();
@@ -220,7 +215,7 @@ fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letter
             }
             let theirs = |at: &&usize| taken[**at] && near.beyond[**at] > 0.0;
             let theirs = part.iter().filter(theirs).count() * 2 > part.len();
-            let [left, top, right, bottom] = ends(part);
+            let [left, top, right, bottom] = near.ends(part, frame);
             let (width, height) = (right - left, bottom - top);
             // It goes on where nobody looked.
             let cut = part.iter().any(|at| past(*at) > -1.5);
@@ -269,7 +264,8 @@ fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letter
     let high = |part: &Part| part.ends[3] - part.ends[1];
     let line = kept.iter().map(high).fold(0.0, f32::max).min(line);
     let lines = piece.text.lines().count().max(1);
-    let mut ends = nearest(rows(&kept, line), lines, old);
+    let kept_ends = kept.iter().map(|part| part.ends).collect();
+    let mut ends = nearest(rows(kept_ends, line), lines, old);
     let beyond = |part: &mut Part| part.ends[3] <= ends[1] || part.ends[1] >= ends[3];
     parts.extend(kept.extract_if(.., beyond));
     loop {
@@ -360,9 +356,8 @@ fn with_sides(
     ]
 }
 
-/// The rows of letters, from top to bottom.
-fn rows(parts: &[Part], line: f32) -> Vec<Ends> {
-    let mut parts: Vec<Ends> = parts.iter().map(|part| part.ends).collect();
+/// The rows letters stand in, from top to bottom.
+pub(crate) fn rows(mut parts: Vec<Ends>, line: f32) -> Vec<Ends> {
     parts.sort_by(|a, b| a[1].total_cmp(&b[1]));
     let mut rows: Vec<Ends> = Vec::new();
     for part in parts {
@@ -384,7 +379,7 @@ fn rows(parts: &[Part], line: f32) -> Vec<Ends> {
 
 /// The ends of as many `rows` as the text has lines, those that lie best in
 /// the box.
-fn nearest(rows: Vec<Ends>, lines: usize, [_, top, _, bottom]: Ends) -> Ends {
+pub(crate) fn nearest(rows: Vec<Ends>, lines: usize, [_, top, _, bottom]: Ends) -> Ends {
     let off = |rows: &&[Ends]| {
         let [_, t, _, b] = all(rows.iter().copied());
         (t - top).abs() + (b - bottom).abs()
@@ -395,7 +390,7 @@ fn nearest(rows: Vec<Ends>, lines: usize, [_, top, _, bottom]: Ends) -> Ends {
 }
 
 /// Give `piece` the box between `ends`, counted from the middle of `frame`.
-fn bound(piece: &mut Piece, frame: &Frame, ends: Ends, image: &Image) {
+pub(crate) fn bound(piece: &mut Piece, frame: &Frame, ends: Ends, image: &Image) {
     let (w, h) = (frame.width / 2.0, frame.height / 2.0);
     if ends == [-w, -h, w, h] {
         return;

@@ -77,6 +77,8 @@ impl View {
         Old {
             mask: self.mask(&old.mask),
             drawing: self.mask(&old.drawing),
+            letters: self.mask(&old.letters),
+            doubt: old.doubt,
             ground: old.ground,
             look: Look {
                 fill,
@@ -87,6 +89,7 @@ impl View {
             whole: old.whole * by,
             middle: old.middle * by,
             stroke: old.stroke * by,
+            tall: old.tall * by,
         }
     }
 

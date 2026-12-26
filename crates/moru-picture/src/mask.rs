@@ -91,6 +91,34 @@ impl Mask {
         self.is_near(other, 0) && other.pixels().all(has)
     }
 
+    /// Tell the pixels up to `steps` around some of its `parts`, each once:
+    /// the part it is closest to, how many steps away, and its index.
+    pub fn spread(
+        &self,
+        parts: &[Vec<usize>],
+        steps: usize,
+        mut tell: impl FnMut(usize, usize, usize),
+    ) {
+        let mut seen = self.on.clone();
+        let ones = |(part, all): (usize, &Vec<usize>)| -> Vec<(usize, usize)> {
+            all.iter().map(|at| (part, *at)).collect()
+        };
+        let mut edge: Vec<(usize, usize)> = parts.iter().enumerate().flat_map(ones).collect();
+        for step in 1..=steps {
+            let mut next = Vec::new();
+            for (part, at) in edge {
+                for near in self.around(at) {
+                    if !seen[near] {
+                        seen[near] = true;
+                        next.push((part, near));
+                        tell(part, step, near);
+                    }
+                }
+            }
+            edge = next;
+        }
+    }
+
     fn around(&self, at: usize) -> impl Iterator<Item = usize> + use<> {
         let (width, height) = (self.width as i64, self.height as i64);
         let (x, y) = (at as i64 % width, at as i64 / width);
@@ -120,6 +148,21 @@ impl Mask {
             edge = next;
         }
         self.with(on)
+    }
+
+    /// Without the pixels at its rim.
+    pub fn worn(&self) -> Self {
+        let inner = |at: usize| {
+            let (x, y) = (at % self.width, at / self.width);
+            (1..self.width - 1).contains(&x)
+                && (1..self.height - 1).contains(&y)
+                && self.on[at - 1]
+                && self.on[at + 1]
+                && self.on[at - self.width]
+                && self.on[at + self.width]
+        };
+        let on = self.on.iter().enumerate();
+        self.with(on.map(|(at, on)| *on && inner(at)).collect())
     }
 
     /// Only the connected parts `keep` says yes to; it gets the indices of

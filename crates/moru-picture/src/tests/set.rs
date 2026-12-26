@@ -274,6 +274,11 @@ fn new_words_stay_off_a_drawing_beside_them() {
             };
             for text in ["나무", "마을 다리", "나무 다리 마을 나무"] {
                 let (out, outcomes) = redraw(&canvas, &read, &[Some(text)], &mut fonts());
+                if outcomes[0] == Outcome::Faint {
+                    // A line around letters as small as these is all of them.
+                    assert!(text.len() > 20 && out == image, "{look} {text:?}");
+                    continue;
+                }
                 height(outcomes[0]);
                 let rows = out.unlike(&image).map(|(_, y)| y);
                 let rows = rows.fold((u32::MAX, 0), |(low, high), y| (low.min(y), high.max(y)));
@@ -441,7 +446,7 @@ fn a_text_may_have_more_or_fewer_lines_than_before() {
 fn a_title_fills_the_place_it_had() {
     let one = Lettering {
         align: Align::Center,
-        ..words("HOTEL\nMELON", 41.0, 9.0, 3.0, WHITE)
+        ..words("HOTEL\nMELON", 41.0, 9.0, 2.0, WHITE)
     };
     let [left, _, right, _] = one.bounds().map(|at| at as u32);
     let plate = Image::flat(SIZE.0, SIZE.1, BLUE);
@@ -471,7 +476,7 @@ fn a_title_fills_the_place_it_had() {
     read.pieces[0].face = Face::Sans;
     let (sign, outcomes) = set(&image, &read, &["나\n다"]);
     assert_eq!(look(&sign).2, 2);
-    assert!(height(outcomes[0]) < 21.0 * 1.3 / 0.7);
+    assert!(height(outcomes[0]) < 14.0 * 1.3 / 0.7);
 }
 
 /// Letters of thin squares fall apart for whoever is far from a map, so a

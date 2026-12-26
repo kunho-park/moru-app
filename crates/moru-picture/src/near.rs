@@ -252,6 +252,28 @@ impl Near {
         Shades::of(some.map(|at| self.labs[at]))
     }
 
+    /// The colours a good part of the pixels has that `which` says yes to.
+    pub fn usual(&self, which: impl Fn(usize) -> bool) -> Shades {
+        let some = (0..self.pixels.len()).filter(|at| self.solid(*at) && which(*at));
+        Shades::usual(some.map(|at| self.labs[at]))
+    }
+
+    /// Left, top, right and bottom of some pixels, counted from the middle of
+    /// a box and as it is turned.
+    pub fn ends(&self, some: &[usize], frame: &Frame) -> [f32; 4] {
+        let none = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        some.iter().fold(none, |[l, t, r, b], at| {
+            let (x, y) = self.place(*at);
+            let (u, v) = frame.upright(x as f32 + 0.5, y as f32 + 0.5);
+            [
+                l.min(u - 0.5),
+                t.min(v - 0.5),
+                r.max(u + 0.5),
+                b.max(v + 0.5),
+            ]
+        })
+    }
+
     /// The colours somebody read as they are among some pixels, or as read
     /// when there is too little of one to tell.
     pub fn told(

@@ -4,6 +4,7 @@
 
 use crate::art::{Colours, own_letters};
 use crate::colour::{Lab, main_colour, median};
+use crate::doubt::{Doubt, Found};
 use crate::frame::Frame;
 use crate::mask::Mask;
 use crate::near::{Ground, Near};
@@ -25,6 +26,10 @@ pub(crate) struct Old {
     pub mask: Mask,
     /// What is drawn beside them on a picture and has nothing to do with them.
     pub drawing: Mask,
+    /// The letters alone, as far as they have the colours they are set in.
+    pub letters: Mask,
+    /// What speaks against taking them out.
+    pub doubt: Option<Doubt>,
     pub ground: Ground,
     pub look: Look,
     /// How high its capitals are, without what hangs below a line.
@@ -35,6 +40,23 @@ pub(crate) struct Old {
     pub middle: f32,
     /// How wide its strokes are.
     pub stroke: f32,
+    /// How high its letters are one by one, as a line of them may be bent.
+    pub tall: f32,
+}
+
+impl Old {
+    /// Whether much of a picture still has the letters' colours where they
+    /// were.
+    pub fn is_in(&self, image: &Image) -> bool {
+        let fill: Vec<Lab> = self.look.fill.iter().map(|one| Lab::of(*one)).collect();
+        let is_like = |(x, y): &(u32, u32)| {
+            let [r, g, b, a] = image.at(*x, *y);
+            let here = Lab::of([r, g, b]);
+            a >= 128 && fill.iter().any(|one| one.distance(here) < 0.08)
+        };
+        let still = self.letters.pixels().filter(is_like).count();
+        still * 5 > self.letters.count()
+    }
 }
 
 /// How high one line of a piece's letters is.
@@ -308,11 +330,40 @@ fn look(
     };
     let letters = piece.text.chars().filter(|c| !c.is_whitespace()).count();
     let [capital, whole, middle] = heights(&core, frame, line, letters);
+    let stroke = core.stroke();
+    let found = [sides.outline.map(|(c, _)| c), sides.depth.map(|(c, _)| c)];
+    let found = found.into_iter().flatten().map(Lab::of);
+    let doubt = Found {
+        near: &near,
+        frame,
+        line,
+        capital,
+        rows: (middle - whole / 2.0, middle + whole / 2.0),
+        stroke,
+        letters: &core,
+        with_sides: &over,
+        mask: &mask,
+        rest: &near.those(|at| drawn.on[at] && !mask.on[at] && mine(at)),
+        fill: labs,
+        sides: told.iter().copied().chain(found).collect(),
+        is_known: known,
+        behind,
+    };
+    let doubt = doubt.doubt();
+    let mut tall = Vec::new();
+    core.each(|part| {
+        let [_, top, _, bottom] = near.ends(part, frame);
+        tall.extend(Some(bottom - top).filter(|high| *high > capital * 0.5));
+    });
+    tall.sort_by(f32::total_cmp);
     Some(Old {
         capital,
         whole,
         middle,
-        stroke: core.stroke(),
+        stroke,
+        tall: tall.get(tall.len() / 2).copied().unwrap_or(capital),
+        letters: core,
+        doubt,
         mask,
         drawing,
         ground,

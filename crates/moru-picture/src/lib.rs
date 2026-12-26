@@ -6,11 +6,13 @@
 
 mod art;
 mod colour;
+mod doubt;
 mod draw;
 mod fill;
 mod find;
 mod fonts;
 mod frame;
+mod label;
 mod mask;
 mod near;
 mod set;
@@ -178,6 +180,13 @@ pub enum Outcome {
     NotFound,
     /// No font at hand has its letters.
     NoFont,
+    /// Its letters have more colours than new ones could.
+    Colours,
+    /// Its letters can't be told from what they stand on, and some of either
+    /// would go or stay with the other.
+    Unclear,
+    /// New letters would hardly be seen.
+    Faint,
 }
 
 /// The picture with each piece that has a text in `texts` set anew, and what

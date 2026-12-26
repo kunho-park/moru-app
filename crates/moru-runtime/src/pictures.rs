@@ -349,6 +349,7 @@ impl Gallery {
                 Outcome::Colours => COLOURS,
                 Outcome::Unclear => UNCLEAR,
                 Outcome::Faint => FAINT,
+                Outcome::Beside => BESIDE,
                 Outcome::Kept | Outcome::Set { .. } => return None,
             };
             Some(row(at, why.to_owned()))
@@ -371,6 +372,7 @@ const NO_FONT: &str = "no font has the letters of this translation";
 const COLOURS: &str = "its letters have more colours than new ones could";
 const UNCLEAR: &str = "its letters can't be told from what they stand on";
 const FAINT: &str = "a translation would hardly be seen in its place";
+const BESIDE: &str = "a line that belongs to it stays as it was";
 
 /// How many of the job's pictures stay as they were because nobody could read
 /// them for sure.

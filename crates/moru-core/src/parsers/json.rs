@@ -9,12 +9,16 @@
 //! position and its last value, as Minecraft's own loader ends up with the
 //! last value.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::{Entries, ParserError, is_metadata_key};
+use crate::structured::datapack::component;
+use crate::structured::datapack::value::{Kind, Parse, Value as Node, parse_json};
 
 /// A string (kept) or a comma right before `]`/`}` (dropped).
 static TRAILING_COMMA_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -90,11 +94,87 @@ pub fn load_json_content(content: &str) -> Result<Object, serde_json::Error> {
     serde_json::from_str(&TRAILING_COMMA_RE.replace_all(&bare, "${1}${2}")).map(as_object)
 }
 
-/// String leaves under dotted / indexed keys, metadata subtrees pruned.
+/// String leaves under dotted / indexed keys, metadata subtrees pruned. Of a
+/// text component only what the game shows.
 pub fn flatten(data: &Object) -> Entries {
     let mut result = Entries::new();
-    flatten_object(data, "", &mut result);
+    for (key, line) in data {
+        if is_metadata_key(key) {
+            continue;
+        }
+        match parts(key, line) {
+            Some(parts) => result.extend(
+                parts
+                    .into_iter()
+                    .filter(|part| part.is_shown)
+                    .map(|part| (part.key, part.text)),
+            ),
+            None => flatten_value(line, key.clone(), &mut result),
+        }
+    }
     result
+}
+
+/// A string somewhere in a line that is a text component.
+struct Part {
+    key: String,
+    text: String,
+    is_shown: bool,
+}
+
+/// The strings of a line that is no string itself. owo-lib and NeoForge take
+/// a text component for one: `["", {"text": "[", "color": "gray"}, " Shown"]`.
+/// `None` for anything else, and for a group of lines, whose name has no dot.
+fn parts(key: &str, line: &Value) -> Option<Vec<Part>> {
+    if !(line.is_array() || line.is_object()) || !key.contains('.') {
+        return None;
+    }
+    let document = line.to_string();
+    let line = parse_json(&document, 0).ok()?;
+    if !component::is_component(line).ok()? {
+        return None;
+    }
+    let mut shown = HashSet::new();
+    component::visit(line, &mut |text| {
+        shown.insert(text.start);
+        Ok(())
+    })
+    .ok()?;
+    let mut parts = Vec::new();
+    strings(line, key.to_owned(), &mut |key, text, start| {
+        parts.push(Part {
+            key,
+            text: text.into_owned(),
+            is_shown: shown.contains(&start),
+        });
+    })
+    .ok()?;
+    Some(parts)
+}
+
+/// Every string in `value` with its flattened key and where it starts.
+fn strings<'a>(
+    value: Node<'a>,
+    key: String,
+    found: &mut dyn FnMut(String, Cow<'a, str>, usize),
+) -> Parse<()> {
+    match value.kind {
+        Kind::String => {
+            if let Some(text) = value.text()? {
+                found(key, text, value.start);
+            }
+            Ok(())
+        }
+        Kind::List => {
+            let mut index = 0;
+            value.items(|item| {
+                index += 1;
+                strings(item, index_key(&key, index - 1), found)
+            })
+        }
+        Kind::Object => value.members(|name, item| strings(item, child_key(&key, &name), found)),
+        Kind::Other => Ok(()),
+    }
 }
 
 fn child_key(prefix: &str, key: &str) -> String {
@@ -138,6 +218,23 @@ pub fn parse_text(content: &str) -> Result<Entries, ParserError> {
     load_json_content(content)
         .map(|data| flatten(&data))
         .map_err(|error| ParserError::Syntax(format!("Invalid JSON syntax: {error}")))
+}
+
+/// Puts the translations into a line; into a component only where the game
+/// shows them, whatever an older job has for the rest.
+fn update_line(key: &str, line: &mut Value, flat: &Entries) {
+    let Some(parts) = parts(key, line) else {
+        return update_leaf(line, flat, key.to_owned());
+    };
+    let shown = parts
+        .into_iter()
+        .filter(|part| part.is_shown)
+        .filter_map(|part| {
+            let text = flat.get(&part.key)?.clone();
+            Some((part.key, text))
+        })
+        .collect();
+    update_nested(line, &shown, key);
 }
 
 /// Replace string leaves whose flattened key has a translation (metadata
@@ -184,13 +281,33 @@ pub fn to_pretty(value: &Value, indent: usize) -> String {
 }
 
 /// A flat string mapping as a JSON object, in order.
-pub fn object_of<'a>(entries: impl IntoIterator<Item = (&'a String, &'a String)>) -> Value {
-    Value::Object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-            .collect(),
-    )
+pub fn object_of<'a>(entries: impl IntoIterator<Item = (&'a String, &'a String)>) -> Object {
+    entries
+        .into_iter()
+        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+        .collect()
+}
+
+/// Makes the components among a language file's new `lines` whole again: the
+/// game never asks for one of their texts by itself. The other texts of such
+/// a line are as `full` has them, or else as in `source`.
+pub(crate) fn join_components(source: &str, full: &Entries, lines: &mut Object) {
+    let Ok(source) = load_json_content(source) else {
+        return;
+    };
+    for (key, line) in &source {
+        let mut is_new = false;
+        for part in parts(key, line).into_iter().flatten() {
+            if !source.contains_key(&part.key) {
+                is_new |= lines.remove(&part.key).is_some() && part.is_shown;
+            }
+        }
+        if is_new {
+            let mut line = line.clone();
+            update_line(key, &mut line, full);
+            lines.insert(key.clone(), line);
+        }
+    }
 }
 
 /// The original structure (or the flat data, when the original does not
@@ -206,15 +323,22 @@ pub(crate) fn dump_preserving_target(original: &str, target: &str, data: &Entrie
 }
 
 fn dump(original_content: &str, data: &Entries, target: Option<Object>) -> String {
-    let mut structure = match load_json_content(original_content) {
-        Ok(map) => Value::Object(map),
-        Err(_) => object_of(data),
-    };
-    if let Some(target) = target {
-        merge_target(&mut structure, Value::Object(target));
+    let mut lines = load_json_content(original_content).unwrap_or_else(|_| object_of(data));
+    if let Some(mut target) = target {
+        // `data` has the texts it has for a component, and an older job may
+        // have put words where the colors are.
+        target.retain(|key, _| {
+            let parts = lines.get(key).and_then(|line| parts(key, line));
+            parts.is_none_or(|parts| parts.iter().all(|part| part.is_shown))
+        });
+        let mut merged = Value::Object(lines);
+        merge_target(&mut merged, Value::Object(target));
+        lines = as_object(merged);
     }
-    update_nested(&mut structure, data, "");
-    to_pretty(&structure, 4)
+    for (key, line) in &mut lines {
+        update_line(key, line, data);
+    }
+    to_pretty(&Value::Object(lines), 4)
 }
 
 fn merge_target(original: &mut Value, target: Value) {
@@ -251,6 +375,7 @@ fn merge_target(original: &mut Value, target: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::look::runs::color_of;
 
     fn entries(pairs: &[(&str, &str)]) -> Entries {
         pairs
@@ -313,6 +438,173 @@ mod tests {
     #[test]
     fn top_level_array_is_a_metadata_root() {
         assert!(parse_text(r#"["a","b"]"#).unwrap().is_empty());
+    }
+
+    /// Lines of Accessories, Mythic Upgrades, owo-lib and Tempad.
+    const COMPONENTS: &str = r##"{
+        "accessories.unused_slots.toggle.enabled": ["", {"text": "[", "color": "gray"}, {"text": "✔", "color": "#28FFBF"}, {"text": "]", "color": "gray"}, " Shown"],
+        "text.config.accessories.option.useExperimentalCaching.tooltip": ["Attempts to cache various ItemStack lookups\n", "to be more performant but may cause issues."],
+        "text.config.mythicupgrades-config.title": [{"text": "Mythic Upgrades Config", "color": "aqua", "bold": true}],
+        "text.owo.config.sections": {"text": "Sections", "underlined": true},
+        "text.owo.itemGroup.tab_template": [{"index": 0}, {"text": " > ", "color": "gray"}, {"index": 1, "color": "dark_gray"}],
+        "text.owo.itemGroup.plain": [{"index": 0, "color": "gray"}],
+        "location.tempad.saved": ["", {"text": "Saved location: ", "color": "#ff6f00"}, {"index": 0, "color": "#91450d"}]
+    }"##;
+
+    /// Every string that says how something looks.
+    fn colors(value: &Value) -> Vec<&str> {
+        match value {
+            Value::Array(items) => items.iter().flat_map(colors).collect(),
+            Value::Object(map) => map
+                .iter()
+                .flat_map(|(key, item)| match item {
+                    Value::String(color) if key == "color" => vec![color.as_str()],
+                    _ => colors(item),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_component_gives_only_what_the_game_shows() {
+        let rows = parse_text(COMPONENTS).unwrap();
+        let title = "text.config.mythicupgrades-config.title[0].text";
+        let tooltip = "text.config.accessories.option.useExperimentalCaching.tooltip";
+        assert_eq!(
+            rows,
+            entries(&[
+                ("accessories.unused_slots.toggle.enabled[0]", ""),
+                ("accessories.unused_slots.toggle.enabled[1].text", "["),
+                ("accessories.unused_slots.toggle.enabled[2].text", "✔"),
+                ("accessories.unused_slots.toggle.enabled[3].text", "]"),
+                ("accessories.unused_slots.toggle.enabled[4]", " Shown"),
+                (
+                    &format!("{tooltip}[0]"),
+                    "Attempts to cache various ItemStack lookups\n"
+                ),
+                (
+                    &format!("{tooltip}[1]"),
+                    "to be more performant but may cause issues."
+                ),
+                (title, "Mythic Upgrades Config"),
+                ("text.owo.config.sections.text", "Sections"),
+                ("text.owo.itemGroup.tab_template[1].text", " > "),
+                ("location.tempad.saved[0]", ""),
+                ("location.tempad.saved[1].text", "Saved location: "),
+            ])
+        );
+        assert_eq!(
+            parse_text(
+                r#"{"a.b": [{"translate": "x.y", "fallback": "Text", "with": ["one", {"text": "two", "font": "alt"}]},
+                    {"text": "Open", "insertion": "code", "clickEvent": {"action": "open_url", "value": "https://moru.gg"},
+                     "hoverEvent": {"action": "show_text", "contents": [{"text": "Hint", "color": "red"}]}, "extra": ["!"]},
+                    {"keybind": "key.jump"}, {"selector": "@p", "separator": ", "}]}"#
+            )
+            .unwrap(),
+            entries(&[
+                ("a.b[0].fallback", "Text"),
+                ("a.b[0].with[0]", "one"),
+                ("a.b[0].with[1].text", "two"),
+                ("a.b[1].text", "Open"),
+                ("a.b[1].hoverEvent.contents[0].text", "Hint"),
+                ("a.b[1].extra[0]", "!"),
+                ("a.b[3].separator", ", "),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_group_of_lines_is_no_component() {
+        assert_eq!(
+            parse_text(r#"{"mmorpg": {"talent": {"text": "Talent", "color": "Color"}}}"#).unwrap(),
+            entries(&[
+                ("mmorpg.talent.text", "Talent"),
+                ("mmorpg.talent.color", "Color")
+            ])
+        );
+        assert_eq!(
+            parse_text(r#"{"gui.colors": {"red": "Red", "list": ["One"]}}"#).unwrap(),
+            entries(&[("gui.colors.red", "Red"), ("gui.colors.list[0]", "One")])
+        );
+    }
+
+    /// A job from before has every string of a component translated, its
+    /// colors too, and may already have delivered them.
+    #[test]
+    fn a_component_keeps_all_but_its_texts() {
+        fn all(value: &Value, key: String, found: &mut Entries) {
+            match value {
+                Value::String(_) => _ = found.insert(key.clone(), format!("번역 {key}")),
+                Value::Array(items) => (items.iter().enumerate())
+                    .for_each(|(index, item)| all(item, index_key(&key, index), found)),
+                Value::Object(map) => {
+                    (map.iter()).for_each(|(name, item)| all(item, child_key(&key, name), found));
+                }
+                _ => {}
+            }
+        }
+        let source = Value::Object(load_json_content(COMPONENTS).unwrap());
+        let mut old = Entries::new();
+        all(&source, String::new(), &mut old);
+        assert!(old.contains_key("text.config.mythicupgrades-config.title[0].color"));
+        let mut delivered = source.clone();
+        update_nested(&mut delivered, &old, "");
+        assert!(
+            colors(&delivered)
+                .iter()
+                .all(|color| color_of(color).is_none())
+        );
+
+        let mut lines = object_of(&old);
+        join_components(COMPONENTS, &old, &mut lines);
+        let written = [
+            Value::Object(lines),
+            serde_json::from_str(&dump_text(COMPONENTS, &old)).unwrap(),
+            serde_json::from_str(&dump_preserving_target(
+                COMPONENTS,
+                &delivered.to_string(),
+                &old,
+            ))
+            .unwrap(),
+        ];
+        for (index, written) in written.iter().enumerate() {
+            assert!(
+                colors(written)
+                    .iter()
+                    .all(|color| color_of(color).is_some())
+            );
+            let mut expected = source.clone();
+            let shown = parse_text(COMPONENTS).unwrap();
+            let shown = shown.keys().map(|key| (key.clone(), old[key].clone()));
+            update_nested(&mut expected, &shown.collect(), "");
+            if index == 0 {
+                // Nothing of it is text, so the game's own line stays.
+                expected["text.owo.itemGroup.plain"].take();
+                expected
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|_, line| !line.is_null());
+            }
+            assert_eq!(*written, expected);
+        }
+    }
+
+    /// Flan has a list of lines for a text, and a translation may need more.
+    #[test]
+    fn a_list_of_lines_keeps_those_only_the_translation_has() {
+        let text = dump_preserving_target(
+            r#"{"flan:edit_claim.desc": ["Gives permission to edit the claim"]}"#,
+            r#"{"flan:edit_claim.desc": ["영토를 고칠", "권한을 줘요"]}"#,
+            &entries(&[("flan:edit_claim.desc[0]", "영토를 고칠")]),
+        );
+        assert_eq!(
+            parse_text(&text).unwrap(),
+            entries(&[
+                ("flan:edit_claim.desc[0]", "영토를 고칠"),
+                ("flan:edit_claim.desc[1]", "권한을 줘요"),
+            ])
+        );
     }
 
     #[test]

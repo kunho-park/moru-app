@@ -365,7 +365,7 @@ pub(super) const COLORS: [(&str, u32); 16] = [
     ("white", 0xff_ffff),
 ];
 
-pub(super) fn color_of(name: &str) -> Option<u32> {
+pub(crate) fn color_of(name: &str) -> Option<u32> {
     if let Some(hex) = name.strip_prefix('#') {
         return u32::from_str_radix(hex, 16)
             .ok()

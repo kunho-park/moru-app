@@ -31,6 +31,7 @@ pub use crate::mcmeta::{
 };
 use crate::parsers::{self, Entries, Format, json::to_pretty};
 pub use crate::structured::RowRule;
+use crate::structured::datapack::component::may_lead_into;
 use crate::text;
 use crate::textures;
 use crate::translated::localized;
@@ -289,7 +290,7 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
         }
     }
 
-    let mut buckets: IndexMap<String, (Vec<&str>, Entries)> = IndexMap::new();
+    let mut buckets: IndexMap<String, (Vec<&FileOutput>, Entries)> = IndexMap::new();
     for file in files {
         if textures::is_picture(&file.source_path) {
             continue;
@@ -323,7 +324,7 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
             write_override(config, file).map(|path| result.override_files.extend(path))
         } else {
             let (sources, rows) = buckets.entry(lang_output_path(config, file)).or_default();
-            sources.push(&file.source_path);
+            sources.push(file);
             rows.extend(file.fresh.iter().map(|(k, v)| (k.clone(), v.clone())));
             Ok(())
         };
@@ -345,11 +346,11 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
             .map_err(|error| at(server_pack::DIR, error))?;
     }
     for (output, (sources, data)) in buckets {
-        match write_lang_file(config, &output, sources[0], &data) {
+        match write_lang_file(config, &output, &sources, &data) {
             Ok(()) => result.resourcepack_files.push(output),
             Err(reason) => {
                 for source in sources {
-                    result.leave_out(source, reason.clone());
+                    result.leave_out(&source.source_path, reason.clone());
                 }
             }
         }
@@ -700,16 +701,24 @@ fn lang_output_path(config: &OutputConfig, file: &FileOutput) -> String {
 fn write_lang_file(
     config: &OutputConfig,
     output: &str,
-    source: &str,
+    sources: &[&FileOutput],
     data: &Entries,
 ) -> Result<(), String> {
     let payload = if handlers::suffix(output) == ".lang" {
-        let original = config.source_text(source).unwrap_or_default();
-        Format::Lang.dump_text(&original, data)
+        let original = config.source_text(&sources[0].source_path);
+        Format::Lang.dump_text(&original.unwrap_or_default(), data)
     } else {
-        let mut sorted: Vec<(&String, &String)> = data.iter().collect();
-        sorted.sort();
-        to_pretty(&parsers::json::object_of(sorted), 2)
+        let mut lines = parsers::json::object_of(data);
+        for file in sources {
+            // Most files have none, and reading them all again takes long.
+            if file.fresh.keys().any(|key| may_lead_into(key))
+                && let Ok(source) = config.source_text(&file.source_path)
+            {
+                parsers::json::join_components(&source, &file.full, &mut lines);
+            }
+        }
+        lines.sort_keys();
+        to_pretty(&serde_json::Value::Object(lines), 2)
     };
     write_file(output, payload).map_err(|error| cause(&error))
 }

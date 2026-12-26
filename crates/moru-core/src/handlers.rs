@@ -148,6 +148,9 @@ impl Handler {
 
 /// The first handler claiming the path.
 pub fn handler_for(path: &str) -> Option<Handler> {
+    if is_language_file(path) {
+        return Some(Handler::Language);
+    }
     Handler::REGISTRY
         .into_iter()
         .find(|handler| handler.can_handle(path))
@@ -176,6 +179,15 @@ pub fn is_locale_part(part: &str) -> bool {
 fn is_locale_basename(name: &str) -> bool {
     name.split_at_checked(5)
         .is_some_and(|(locale, rest)| is_locale_part(locale) && matches!(rest, ".json" | ".lang"))
+}
+
+/// Whether it is at the place the game has for language files,
+/// `assets/<mod>/lang/<code>.json`. The mod may be called what another handler
+/// looks for, as Origins is.
+fn is_language_file(path: &str) -> bool {
+    let assets = path.rsplit(['/', '\\']).nth(3);
+    lang_filename_locale(path).is_some()
+        && assets.is_some_and(|folder| folder.eq_ignore_ascii_case("assets"))
 }
 
 /// The locale slot in `lang/<code>.json` or `.lang`. A regionless code like
@@ -341,6 +353,10 @@ mod tests {
         assert_eq!(
             handler_for("mods/a.jar!/data/x/origins/a.png"),
             Some(Handler::Origins)
+        );
+        assert_eq!(
+            handler_for("mods/a.jar!/assets/origins/lang/en_us.json"),
+            Some(Handler::Language)
         );
         assert_eq!(
             handler_for("patchouli_books/b/ko_kr/e.json"),

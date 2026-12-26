@@ -5,7 +5,7 @@ use crate::art::{Colours, Drawn};
 use crate::colour::Lab;
 use crate::find::{enough, find, line_height, reach};
 use crate::frame::Frame;
-use crate::label;
+use crate::label::{self, Base};
 use crate::near::{Ground, Near};
 use crate::view::View;
 use crate::{Image, Piece, Reading};
@@ -17,15 +17,18 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
     struct Told {
         bounds: [f32; 4],
         piece: Piece,
+        /// What its letters stand on.
+        label: Option<Base>,
         /// Whether there may be more of its letters further on.
         grows: bool,
     }
     let told = label::all_off(image, &std::mem::take(&mut reading.pieces));
     let mut told: Vec<Told> = told
         .into_iter()
-        .map(|piece| Told {
+        .map(|(piece, label)| Told {
             bounds: piece.bounds,
             piece,
+            label,
             grows: true,
         })
         .collect();
@@ -35,7 +38,13 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
         let frames: Vec<Frame> = told.iter().map(frame).collect();
         let mut left = enough(image);
         let mut at = 0;
-        told.retain_mut(|Told { piece, grows, .. }| {
+        told.retain_mut(|one| {
+            let Told {
+                piece,
+                label,
+                grows,
+                ..
+            } = one;
             let own = at;
             at += 1;
             // Once more with the others where they belong.
@@ -51,7 +60,7 @@ pub(crate) fn settle(image: &Image, reading: &mut Reading) -> usize {
             left = rest;
             let others = Frame::beside(&frames, own, frame.height * 3.0);
             let others: Vec<Frame> = others.map(|other| frames[other]).collect();
-            let found = letters(image, piece, frame, &others);
+            let found = letters(image, piece, label.as_ref(), frame, &others);
             match found {
                 Letters::Here(ends) if is_likely(ends, frame) => {
                     right += usize::from(round == 0);
@@ -139,19 +148,32 @@ struct Part {
     kind: Kind,
 }
 
-fn letters(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letters {
+fn letters(
+    image: &Image,
+    piece: &Piece,
+    label: Option<&Base>,
+    frame: &Frame,
+    others: &[Frame],
+) -> Letters {
     let line = line_height(piece, frame);
     let bounds = frame.bounds(reach(line), image.width, image.height);
     let Some(view) = View::of(image, bounds, line) else {
-        return look(image, piece, frame, others);
+        return look(image, piece, label, frame, others);
     };
-    match look(&view.image, piece, &view.frame(frame), &view.frames(others)) {
+    let (frame, others) = (view.frame(frame), view.frames(others));
+    match look(&view.image, piece, label, &frame, &others) {
         Letters::Here(ends) => Letters::Here(ends.map(|end| end * view.by as f32)),
         other => other,
     }
 }
 
-fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letters {
+fn look(
+    image: &Image,
+    piece: &Piece,
+    label: Option<&Base>,
+    frame: &Frame,
+    others: &[Frame],
+) -> Letters {
     let line = line_height(piece, frame);
     // To the sides as far as the widest letter and the gap before it.
     let (aside, above) = ((line * 1.3).max(3.0), (line * 0.9).max(3.0));
@@ -188,7 +210,12 @@ fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letter
             let most = (line * 0.15).max(1.0);
             let inside = near.those(|at| near.beyond[at] <= most && mine(at));
             let colours = Colours::of(&near, frame, letter, &told, mine);
-            colours.map(|colours| colours.drawn(&near, line, (letter, &told), &inside))
+            let is_base = |at| label.is_some_and(|label| label.is_mostly(near.labs[at]));
+            colours.map(|colours| {
+                let mut art = colours.drawn(&near, line, (letter, &told), &inside);
+                art.letters = near.those(|at| art.letters.on[at] && !is_base(at));
+                art
+            })
         }
         _ => None,
     };
@@ -298,7 +325,7 @@ fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letter
         let core = all(core.map(|part| part.ends));
         let rest = kept.iter().filter(|part| part.kind != Kind::Core);
         let rest = rest.map(|part| part.ends);
-        ends = all(rest.chain([with_sides(image, piece, frame, core, others)]));
+        ends = all(rest.chain([with_sides(image, (piece, label), frame, core, others)]));
     }
     let lost = rest.or(&strange);
     let out: Ends = std::array::from_fn(|side| match side < 2 {
@@ -336,14 +363,14 @@ fn look(image: &Image, piece: &Piece, frame: &Frame, others: &[Frame]) -> Letter
 /// The ends of letters with what is drawn on their sides.
 fn with_sides(
     image: &Image,
-    piece: &Piece,
+    (piece, label): (&Piece, Option<&Base>),
     frame: &Frame,
     [left, top, right, bottom]: Ends,
     others: &[Frame],
 ) -> Ends {
     let tight = frame.moved((left + right) / 2.0, (top + bottom) / 2.0);
     let tight = tight.sized(right - left, bottom - top);
-    let look = find(image, piece, &tight, others, &[]).map(|old| old.look);
+    let look = find(image, piece, label, &tight, others, &[]).map(|old| old.look);
     let line = look.as_ref().and_then(|look| look.outline);
     let line = line.map_or(0.0, |(_, width)| width);
     let depth = look.and_then(|look| look.depth);

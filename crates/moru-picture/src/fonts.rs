@@ -227,7 +227,7 @@ pub(crate) fn is_unseen(c: char) -> bool {
 
 /// Whether a letter fills a square, as those of Chinese, Japanese and Korean
 /// do.
-fn is_wide(c: char) -> bool {
+pub(crate) fn is_wide(c: char) -> bool {
     matches!(c,
         '\u{1100}'..='\u{11ff}'
         | '\u{2e80}'..='\u{9fff}'

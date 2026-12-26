@@ -5,6 +5,7 @@ use super::picture::*;
 use super::{fonts, plain, set, taken_out};
 use crate::find::find;
 use crate::frame::Frame;
+use crate::set::with_signs;
 use crate::{Align, Canvas, Colour, Face, Fonts, Image, Outcome, redraw};
 
 const SIZE: (u32, u32) = (170, 70);
@@ -195,7 +196,7 @@ fn a_line_and_a_shadow_are_measured() {
                 let image = plate.clone().with(&[&one]);
                 let piece = one.piece(&image);
                 let frame = Frame::of(&piece, image.width, image.height);
-                let look = find(&image, &piece, &frame, &[], &[]).unwrap().look;
+                let look = find(&image, &piece, None, &frame, &[], &[]).unwrap().look;
                 let case = format!("{line} and {by:?} at {square} on {ground}: {look:?}");
 
                 let (colour, width) = look.outline.unwrap_or((BLACK, 0.0));
@@ -243,7 +244,7 @@ fn letters_of_any_size_are_measured_and_go() {
             assert!((end - due).abs() < 12.0, "{found:?} on {ground}");
         }
         let frame = Frame::of(&read.pieces[0], image.width, image.height);
-        let old = find(&image, &read.pieces[0], &frame, &[], &[]).unwrap();
+        let old = find(&image, &read.pieces[0], None, &frame, &[], &[]).unwrap();
         assert!(
             (old.capital - 245.0).abs() < 8.0,
             "{} on {ground}",
@@ -328,7 +329,7 @@ fn a_line_under_the_letters_is_no_part_of_their_height() {
                 read.pieces[0].bounds[3] += 4000.0 / SIZE.1 as f32;
             }
             let frame = Frame::of(&read.pieces[0], image.width, image.height);
-            let old = find(&image, &read.pieces[0], &frame, &[], &[]).unwrap();
+            let old = find(&image, &read.pieces[0], None, &frame, &[], &[]).unwrap();
             assert_eq!(old.capital, 14.0, "{text} on {ground}, underlined: {line}");
         }
     }
@@ -601,13 +602,25 @@ fn lines_of_a_list_stay_alike() {
         }
     }
 
-    // A text far too long for its place makes no other small.
-    let long = "나무 다리 마을 ".repeat(9);
+    // A text too long for its place makes no other small.
+    let long = "나무 다리 마을 ".repeat(3);
     let alone = set(&image, &read, &["나무"; 4]).1;
     let beside = set(&image, &read, &["나무", &long, "나무", "나무"]).1;
     assert!(height(beside[1]) < height(alone[1]) * 0.6);
     assert_eq!(beside[0], alone[0]);
     assert_eq!(beside[2], alone[2]);
+}
+
+#[test]
+fn signs_get_no_line_of_their_own() {
+    for (text, one) in [
+        ("64% 더\n!!!", "64% 더!!!"),
+        ("나무\n - \n다리\n?", "나무-\n다리?"),
+        ("- 나무\n- 다리", "- 나무\n- 다리"),
+        ("!!!\n나무\n\n5", "!!!\n나무\n\n5"),
+    ] {
+        assert_eq!(with_signs(text), one);
+    }
 }
 
 #[test]

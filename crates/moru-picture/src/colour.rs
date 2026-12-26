@@ -78,6 +78,14 @@ impl Lab {
         self.0.map(|c| (c * 50.0).floor() as i16)
     }
 
+    /// Whether it is another colour in more or in less light. Nearly grey ones
+    /// have none of their own to tell by.
+    pub fn is_shade_of(self, other: Lab) -> bool {
+        let ([a, b], [c, d]) = (self.hue(), other.hue());
+        let (one, two) = (a.hypot(b), c.hypot(d));
+        one.min(two) > 0.05 && (a * c + b * d) > one * two * 0.98
+    }
+
     /// Whether it is one of `colours`, or part one and part another, as a
     /// pixel is where one of them ends on the other.
     pub fn is_mixed(self, colours: &[Lab]) -> bool {
@@ -96,6 +104,7 @@ impl Lab {
 }
 
 /// About which colours a part of a picture has.
+#[derive(Clone)]
 pub(crate) struct Shades(HashSet<[i8; 3]>);
 
 impl Shades {

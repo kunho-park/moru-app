@@ -31,8 +31,9 @@ fn plain(image: &Image) -> Canvas<'_> {
 
 /// The same when there is no doubt about any of it.
 fn surely_out(image: &Image, reading: &Reading) -> Option<Image> {
-    let pieces = label::all_off(image, &reading.pieces);
-    let mut boxes = Boxes::of(image, &pieces);
+    let (pieces, labels): (Vec<_>, Vec<_>) =
+        label::all_off(image, &reading.pieces).into_iter().unzip();
+    let mut boxes = Boxes::of(image, &pieces, labels);
     boxes.goes.fill(true);
     let olds = olds(image, &pieces, &boxes);
     let olds: Vec<_> = olds.iter().map(|(_, old)| old).collect();
@@ -44,7 +45,7 @@ fn surely_out(image: &Image, reading: &Reading) -> Option<Image> {
 
 /// `image` with all that `reading` tells of taken out and nothing set.
 fn taken_out(image: &Image, reading: &Reading, plate: Option<&Image>) -> Image {
-    let mut boxes = Boxes::of(image, &reading.pieces);
+    let mut boxes = Boxes::of(image, &reading.pieces, vec![None; reading.pieces.len()]);
     boxes.goes.fill(true);
     let olds = olds(image, &reading.pieces, &boxes);
     assert_eq!(olds.len(), reading.pieces.len(), "letters found");

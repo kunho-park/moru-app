@@ -80,6 +80,7 @@ impl View {
             letters: self.mask(&old.letters),
             doubt: old.doubt,
             ground: old.ground,
+            label: old.label,
             look: Look {
                 fill,
                 outline: outline.map(|(colour, width)| (colour, width * by)),

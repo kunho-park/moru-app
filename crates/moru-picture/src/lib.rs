@@ -190,6 +190,8 @@ pub enum Outcome {
     Unclear,
     /// New letters would hardly be seen.
     Faint,
+    /// It could be set, but a line it is read with stays as it was.
+    Beside,
 }
 
 /// The picture with each piece that has a text in `texts` set anew, and what

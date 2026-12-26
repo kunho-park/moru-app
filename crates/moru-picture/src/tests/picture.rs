@@ -76,6 +76,20 @@ impl Image {
         }
     }
 
+    /// Fill what is up to `half` its width and height around a middle, turned
+    /// like lettering.
+    pub fn label(&mut self, (x0, y0): (f32, f32), half: (f32, f32), angle: f32, colour: Rgb) {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let ([r, g, b], wide, high) = (colour, self.width, self.height);
+        for (x, y) in (0..high).flat_map(|y| (0..wide).map(move |x| (x, y))) {
+            let (u, v) = (x as f32 + 0.5 - x0, y as f32 + 0.5 - y0);
+            let (u, v) = (u * cos - v * sin, u * sin + v * cos);
+            if u.abs() <= half.0 && v.abs() <= half.1 {
+                *self.at_mut(x, y) = [r, g, b, 255];
+            }
+        }
+    }
+
     pub fn with(mut self, lettering: &[&Lettering]) -> Self {
         lettering.iter().for_each(|one| one.draw(&mut self));
         self

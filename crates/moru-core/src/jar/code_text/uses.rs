@@ -107,11 +107,11 @@ const BY_ID: &[(&str, Rule)] = &[
     // I18n.get, Language.getOrDefault, and what they were before
     (
         "func_135052_a m_118938_ method_4662 func_230503_a_ m_118919_ m_6834_ method_4679 method_48307 \
-         func_74838_a func_74837_a",
+         func_74838_a func_74837_a func_150826_b",
         Rule::Uses(&[KEY, SHOWN]),
     ),
     (
-        "func_188566_a m_118936_ method_4663 func_230506_b_ m_6722_ method_4678",
+        "func_188566_a m_118936_ method_4663 func_230506_b_ m_6722_ method_4678 func_94522_b",
         NAME,
     ),
     // Font.draw, drawShadow, drawInBatch
@@ -139,6 +139,17 @@ const BY_ID: &[(&str, Rule)] = &[
          func_96094_a func_94058_c",
         SHOW,
     ),
+    // StringSplitter.splitLines, FormattedCharSequence.forward and backward: what the font is given to draw
+    (
+        "func_238365_g_ m_92432_ method_27498 func_242239_a m_13714_ method_30747 m_144717_ method_34908 \
+         m_144723_ method_34910 func_242246_b m_13740_ method_30754",
+        SHOW,
+    ),
+    // Before 1.13: Potion.setPotionName, ItemStack.setTranslatableName, a command that says what it did
+    (
+        "func_76390_b func_190924_f func_152373_a func_152374_a",
+        Rule::Uses(&[KEY, SHOWN]),
+    ),
     // EditBox.setSuggestion shows, setValue and insertText are somebody's to change
     ("func_195612_c m_94167_ method_1887", SHOW),
     (
@@ -148,7 +159,7 @@ const BY_ID: &[(&str, Rule)] = &[
     // Font.plainSubstrByWidth, bidirectionalShaping, ChatFormatting.stripFormatting
     (
         "func_238412_a_ func_238413_a_ m_92834_ m_92837_ method_27523 method_27524 func_78269_a func_78262_a \
-         func_238361_b_ m_92410_ method_27494 func_147647_b m_92801_ method_1721 func_110646_a m_126649_ \
+         func_238361_b_ m_92410_ method_27494 func_238364_c_ m_92423_ method_27497 func_147647_b m_92801_ method_1721 func_110646_a m_126649_ \
          method_539 func_78271_c",
         Rule::Through,
     ),
@@ -243,26 +254,36 @@ fn game(class: &str, name: &str) -> Option<Rule> {
             ("I18n", "get" | "format") | ("Language", "getOrDefault" | "getElement") => {
                 Rule::Uses(&[KEY, SHOWN])
             }
+            ("I18n", "exists") | ("Language", "has") => NAME,
             // A command that fails says why.
             (
                 "CommandException"
                 | "WrongUsageException"
                 | "SyntaxErrorException"
                 | "NumberInvalidException"
-                | "PlayerNotFoundException",
+                | "PlayerNotFoundException"
+                | "EntityNotFoundException",
                 "<init>",
             ) => Rule::Uses(&[KEY, SHOWN]),
             ("GuiButton" | "GuiOptionButton" | "GuiLockIconButton", "<init>") => SHOW,
             ("SplashRenderer", "<init>") => SHOW,
+            // The name of a biome until 1.12, and of a chest whose third argument tells whether it is a key.
+            ("BiomeProperties", "<init>") => SHOW,
+            ("InventoryBasic" | "InventoryLargeChest", "<init>") => Rule::Uses(&[KEY, SHOWN]),
             (_, "setSuggestion") => SHOW,
             (
                 "Font" | "StringSplitter",
-                "plainSubstrByWidth" | "bidirectionalShaping" | "plainHeadByWidth",
+                "plainSubstrByWidth"
+                | "bidirectionalShaping"
+                | "plainHeadByWidth"
+                | "plainTailByWidth",
             )
             | ("ChatFormatting", "stripFormatting") => Rule::Through,
             ("Font" | "StringSplitter", "width" | "stringWidth" | "wordWrapHeight") => {
                 Rule::Uses(&[])
             }
+            ("StringSplitter", "splitLines")
+            | ("FormattedCharSequence", "forward" | "backward") => SHOW,
             (_, "setValue" | "insertText") if simple.ends_with("Box") => NAME,
             _ if class.starts_with("client/gui/")
                 && (name.starts_with("draw")
@@ -404,6 +425,9 @@ fn library(owner: &str, name: &str, desc: &str) -> Option<Rule> {
             _ => Rule::Through,
         },
         "imgui" => NAME,
+        "com" if owner.starts_with("com/simibubi/create/") && owner.ends_with("/Components") => {
+            return game("network/chat/Component", name);
+        }
         "mcjty" => return mcjty(owner, name, desc),
         "javax" if owner == "javax/swing/JOptionPane" && name.starts_with("show") => SHOW,
         "org" if owner == "org/lwjgl/util/tinyfd/TinyFileDialogs" => SHOW,
@@ -443,6 +467,12 @@ fn mcjty(owner: &str, name: &str, desc: &str) -> Option<Rule> {
         ("ComponentFactory", "keybind") => Rule::Component(&[READ]),
         ("ComponentFactory", "empty") => Rule::Component(&[]),
         ("Logging", "message" | "warn") => SHOW,
+        // The title of a machine's screen.
+        ("DefaultContainerProvider", "<init>") => SHOW,
+        // The One Probe, with strings until 1.13.
+        ("IProbeInfo" | "CompoundText", "text") => SHOW,
+        ("CompoundText", "createLabelInfo") => Rule::Uses(&[SHOWN, SHOWN]),
+        ("IProgressStyle" | "ProgressStyle", "prefix" | "suffix") => SHOW,
         ("Logging", _) => Rule::Uses(&[]),
         ("RenderHelper" | "HudRenderHelper", _) if name.starts_with("render") => SHOW,
         // A title, and what the box has in it.
@@ -513,7 +543,12 @@ fn loader(owner: &str, name: &str, desc: &str) -> Option<Rule> {
 
 /// What a method of an unknown library most likely does with a text.
 pub fn guess(name: &str) -> Option<Rule> {
-    name.starts_with("register").then_some(NAME)
+    match name {
+        "setTooltip" | "setToolTip" | "addTooltip" | "addToolTip" | "sendMessage" => Some(SHOW),
+        _ if name.starts_with("draw") => Some(SHOW),
+        _ if name.starts_with("register") => Some(NAME),
+        _ => None,
+    }
 }
 
 /// What becomes of what the game puts into a field of its own.

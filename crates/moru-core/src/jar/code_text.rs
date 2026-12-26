@@ -148,7 +148,8 @@ static TRIES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
         (?:^|/)(?i:gametests?|tests?|testplots|debug)/
-        | (?:Test|Tests|Testing|TestPlots?|GameTest\w*|Debug\w*Command|Demo)$",
+        | (?:^|/)GameTest\w*$
+        | (?:Test|Tests|Testing|TestPlots?|TestInstance|GameTest\w*|Debug\w*Command|Demo)$",
     )
     .expect("test pattern compiles")
 });

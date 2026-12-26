@@ -451,6 +451,8 @@ struct Walk<'p, 'a> {
     /// The parts of each builder and component, in the order one block of the
     /// code adds them.
     parts: HashMap<(Node, usize), Vec<(usize, Node)>>,
+    /// What one block of the code puts into each array of texts it makes.
+    arrays: HashMap<(Node, usize), Vec<(usize, Node)>>,
     block: usize,
 }
 
@@ -485,6 +487,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             method: "",
             made: HashMap::new(),
             parts: HashMap::new(),
+            arrays: HashMap::new(),
             block: 0,
         }
     }
@@ -494,6 +497,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             self.method = self.class.methods[index].name;
             self.made.clear();
             self.parts.clear();
+            self.arrays.clear();
             let first = self.found.texts.len();
             // A method that can't be read is one whose texts nobody finds.
             let _ = self.method(index);
@@ -573,11 +577,11 @@ impl<'p, 'a> Walk<'p, 'a> {
         if joined == NOTHING { one } else { joined }
     }
 
-    fn text(&mut self, at: usize, text: Cow<'a, str>) -> Node {
-        if let Some(&node) = self.made.get(&(at, 0)) {
+    fn text(&mut self, at: usize, which: u8, text: Cow<'a, str>) -> Node {
+        if let Some(&node) = self.made.get(&(at, which)) {
             return node;
         }
-        let node = self.made(at, 0);
+        let node = self.made(at, which);
         self.found.texts.push((
             node,
             Text {
@@ -740,7 +744,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                     _ => u16_at(code, at + 1)? as u16,
                 };
                 let node = match self.class.pool.text(index) {
-                    Some(text) if !text.is_empty() => self.text(at, text),
+                    Some(text) if !text.is_empty() => self.text(at, 0, text),
                     _ => NOTHING,
                 };
                 slots.push(node);
@@ -786,10 +790,18 @@ impl<'p, 'a> Walk<'p, 'a> {
                 pop(slots)?;
                 let array = pop(slots)?;
                 self.put(value, array);
+                if let Some(lines) = self.arrays.get_mut(&(array, self.block))
+                    && !lines.iter().any(|&(place, _)| place == at)
+                {
+                    lines.push((at, value));
+                }
             }
             op::ANEWARRAY => {
                 pop(slots)?;
                 let node = self.holder(at);
+                if self.class.pool.class(u16_at(code, at + 1)? as u16) == "java/lang/String" {
+                    self.arrays.entry((node, self.block)).or_default();
+                }
                 slots.push(node);
             }
             op::MULTIANEWARRAY => {
@@ -1096,6 +1108,62 @@ impl<'p, 'a> Walk<'p, 'a> {
                 self.meets(node + 1, uses);
                 node
             }
+            Rule::Cut(uses) => {
+                let mut texts = 0;
+                for (argument, &value) in call.arguments.iter().zip(values) {
+                    if argument.desc == "[Ljava/lang/String;" {
+                        self.lines(at, value);
+                    } else if argument.is_text {
+                        self.meets(value, *uses.get(texts).unwrap_or(&uses[uses.len() - 1]));
+                        texts += 1;
+                    }
+                }
+                NOTHING
+            }
+        }
+    }
+
+    /// An array is shown as one text in lines. Those that are written one
+    /// behind the other are one row; a line that is made while the mod runs is
+    /// one by itself.
+    fn lines(&mut self, at: usize, array: Node) {
+        let Some(lines) = self.arrays.get(&(array, self.block)).cloned() else {
+            // Made elsewhere, where nobody knows how it is shown.
+            self.meets(array, uses::SHOWN);
+            return;
+        };
+        let written: Vec<Option<usize>> = lines
+            .iter()
+            .map(|&(_, line)| self.found.texts.iter().rposition(|&(node, _)| node == line))
+            .collect();
+        let said: Vec<Cow<'a, str>> = written
+            .iter()
+            .map(|text| text.map_or("\u{1}".into(), |text| self.found.texts[text].1.text.clone()))
+            .collect();
+        let whole = (lines.len() > 1).then(|| said.join("\n"));
+        let mut from = 0;
+        while from < lines.len() {
+            let behind = said[from..].iter();
+            let written_so = behind.take_while(|line| !line.contains('\u{1}')).count();
+            let text = if written_so > 1 {
+                let row = said[from..from + written_so].join("\n");
+                let node = self.text(at, (from as u8).wrapping_add(1), row.into());
+                self.meets(node, uses::SHOWN);
+                self.found
+                    .texts
+                    .iter()
+                    .rposition(|&(known, _)| known == node)
+            } else {
+                self.meets(lines[from].1, uses::SHOWN);
+                written[from]
+            };
+            if let Some(text) = text {
+                let text = &mut self.found.texts[text].1;
+                if text.whole.is_none() && whole.as_deref() != Some(&*text.text) {
+                    text.whole.clone_from(&whole);
+                }
+            }
+            from += written_so.max(1);
         }
     }
 
@@ -1182,7 +1250,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let node = if recipe.contains('\u{2}') || recipe.chars().all(|c| c == '\u{1}') {
                     self.made(at, 0)
                 } else {
-                    self.text(at, recipe)
+                    self.text(at, 0, recipe)
                 };
                 for &value in values {
                     self.flow(value, node);

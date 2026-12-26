@@ -1,4 +1,12 @@
 [
+  {"text": "Apply", "use": "shown", "class": "sample/Machine", "method": "<init>", "key": "moru.sample.adffbe81b8b154f3"},
+  {"text": "Send the recipe\nto the machine", "use": "shown", "class": "sample/Machine", "method": "<init>", "key": "moru.sample.a96454b5dc9d0f44"},
+  {"text": "Ignored", "use": "shown", "class": "sample/Machine", "method": "redstone", "key": "moru.sample.f6322d1358638747"},
+  {"text": "Pulse", "use": "shown", "class": "sample/Machine", "method": "redstone", "key": "moru.sample.cf9f995dc464af65"},
+  {"text": "Redstone mode:\nIgnored", "use": "shown", "class": "sample/Machine", "method": "redstone", "key": "moru.sample.4bf83a00cf9c8a09"},
+  {"text": "Wait %s ticks", "use": "shown", "class": "sample/Machine", "method": "redstone", "whole": "Loop the cycle\nall the time.\nWait %s ticks", "key": "moru.sample.927b3bca82ab39c1"},
+  {"text": "Loop the cycle\nall the time.", "use": "shown", "class": "sample/Machine", "method": "redstone", "whole": "Loop the cycle\nall the time.\nWait %s ticks", "key": "moru.sample.9e69f5d0e96012a6"},
+  {"text": "Mode whitelist", "use": "shown", "class": "sample/Machine", "method": "lambda$new$0", "key": "moru.sample.444b1328b7a2bfde"},
   {"text": "Sections drawn: %s", "use": "debug", "class": "sample/MixinDebugScreenOverlay", "method": "addLines", "key": "moru.sample.dceb6fb2d7292aa6"},
   {"text": "Removed ", "use": "shown", "class": "sample/Old", "method": "joined", "whole": "Removed %s couplings", "key": "moru.sample.f9d476b7bb580faa"},
   {"text": " couplings", "use": "shown", "class": "sample/Old", "method": "joined", "whole": "Removed %s couplings", "key": "moru.sample.0ab356b4c3fca9aa"},
@@ -30,5 +38,7 @@
   {"text": "Said later, %s times", "use": "shown", "class": "sample/Ways", "method": "lambda$throughALambda$0", "key": "moru.sample.04432fe3cbba523c"},
   {"text": "Turn around the axis", "use": "shown", "class": "sample/Ways", "method": "<clinit>", "key": "moru.sample.17f54ddb7ed78c11"},
   {"text": "Look the other way", "use": "shown", "class": "sample/Ways", "method": "<clinit>", "key": "moru.sample.d4dcb807a0141435"},
+  {"text": "Clear", "use": "shown", "class": "machine.gui", "method": "", "key": "moru.sample.cdb5e22bd5813a55"},
+  {"text": "Don't keep what\nis in there", "use": "shown", "class": "machine.gui", "method": "", "key": "moru.sample.6bbf84a18802b744"},
   {"text": "Said by the inner mod", "use": "shown", "class": "inner/Inner", "method": "text", "key": "moru.inner.172080c60b93dd68"}
 ]

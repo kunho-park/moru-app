@@ -10,7 +10,8 @@ javac --release 17 -cp "$OUT/stubs" -d "$OUT/sample" $(ls src/sample/*.java | gr
 javac --release 8 -Xlint:-options -cp "$OUT/stubs" -d "$OUT/sample" src/sample/Old.java
 javac --release 17 -cp "$OUT/stubs" -d "$OUT/inner" src/inner/Inner.java
 printf '{"schemaVersion": 1, "id": "inner", "version": "0.3"}\n' > "$OUT/inner/fabric.mod.json"
-mkdir -p "$OUT/sample/META-INF/jarjar" "$OUT/sample/assets/sample/lang"
+mkdir -p "$OUT/sample/META-INF/jarjar" "$OUT/sample/assets/sample/lang" "$OUT/sample/assets/sample/gui"
+cp src/sample/machine.gui "$OUT/sample/assets/sample/gui/"
 printf '[[mods]]\nmodId = "sample"\nversion = "1.2"\n' > "$OUT/sample/META-INF/mods.toml"
 printf '{"sample.title": "Sample Mod"}\n' > "$OUT/sample/assets/sample/lang/en_us.json"
 DATE=2020-01-01T00:00:00Z

@@ -6,8 +6,12 @@
 //! to a call that puts it on the screen. The game mod shows a translation
 //! only where such a text is drawn, so one found too many is a line nobody
 //! sees, and what is found is taken broadly.
+//!
+//! Some mods keep what their screens say in files that only they read
+//! ([`gui_files`]). To the game mod that is text like any other in the code.
 
 mod flow;
+mod gui_files;
 mod opcodes;
 mod shape;
 mod uses;
@@ -37,6 +41,8 @@ const CLASS_LIMIT: u64 = 16 * 1024 * 1024;
 const CLASSES_LIMIT: usize = 256 * 1024 * 1024;
 const LANG_LIMIT: u64 = 32 * 1024 * 1024;
 const METADATA_LIMIT: u64 = 1024 * 1024;
+/// The largest screen has 47 KB.
+const SCREEN_LIMIT: u64 = 1024 * 1024;
 /// Jars within a jar: how large, how many, and how deep.
 const NESTED_LIMIT: u64 = 128 * 1024 * 1024;
 const NESTED_COUNT: usize = 256;
@@ -183,6 +189,7 @@ fn find_in<R: Read + Seek>(
             classes.push(bytes);
         }
     }
+    let first = found.len();
     if !classes.is_empty() {
         let texts = texts_of(zip, &names, &classes, source_locale, interrupted)?;
         if let Some((id, version, texts)) = texts {
@@ -195,6 +202,7 @@ fn find_in<R: Read + Seek>(
         }
     }
     drop(classes);
+    add_screens(zip, &names, &inside, first, found);
     let Some(deeper) = deeper.checked_sub(1) else {
         return Some(());
     };
@@ -234,6 +242,73 @@ fn find_in<R: Read + Seek>(
         }
     }
     Some(())
+}
+
+/// Adds what the files of its screens say to what is found in the jar's code,
+/// which begins at `first`. They belong to the mod of their namespace.
+fn add_screens<R: Read + Seek>(
+    zip: &mut Archive<R>,
+    names: &[(usize, String)],
+    inside: &str,
+    first: usize,
+    found: &mut Vec<CodeMod>,
+) {
+    // Where each text of each mod is, once there is a screen to ask for.
+    let mut known: Option<HashMap<(String, String), (usize, usize)>> = None;
+    for (index, name) in names {
+        let Some(namespace) = gui_files::namespace(name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if zip
+            .read_index_into(*index, &mut bytes, SCREEN_LIMIT)
+            .is_err()
+        {
+            continue;
+        }
+        let known = known.get_or_insert_with(|| {
+            let mut known = HashMap::new();
+            for (of, code) in found.iter().enumerate().skip(first) {
+                for (at, text) in code.texts.iter().enumerate() {
+                    known.insert((code.id.clone(), text.text.clone()), (of, at));
+                }
+            }
+            known
+        });
+        for text in gui_files::texts(&crate::text::decode(&bytes)) {
+            if !shape::is_translatable(&text) {
+                continue;
+            }
+            let row = (namespace.to_owned(), text);
+            if let Some(&(of, at)) = known.get(&row) {
+                found[of].texts[at].used = TextUse::Shown;
+                continue;
+            }
+            let of = found.iter().skip(first).position(|of| of.id == namespace);
+            let of = of.map_or(found.len(), |of| first + of);
+            if of == found.len() {
+                let declared = declared_mod(zip).filter(|(id, _)| id == namespace);
+                found.push(CodeMod {
+                    id: namespace.to_owned(),
+                    version: declared.and_then(|(_, version)| version),
+                    jar: inside.to_owned(),
+                    texts: Vec::new(),
+                });
+            }
+            let texts = &mut found[of].texts;
+            if texts.len() == MAX_TEXTS {
+                return;
+            }
+            texts.push(CodeText {
+                text: row.1.clone(),
+                used: TextUse::Shown,
+                class: name.rsplit('/').next().unwrap_or(name).to_owned(),
+                method: String::new(),
+                whole: None,
+            });
+            known.insert(row, (of, texts.len() - 1));
+        }
+    }
 }
 
 type OfOneMod = (String, Option<String>, Vec<CodeText>);

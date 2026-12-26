@@ -38,6 +38,7 @@ pub(crate) fn parts<N: Node>(object: N) -> Parse<Parts<N>> {
         selector,
         keybind,
         nbt,
+        index,
         old,
         new,
     ] = object.fields([
@@ -52,6 +53,8 @@ pub(crate) fn parts<N: Node>(object: N) -> Parse<Parts<N>> {
         "selector",
         "keybind",
         "nbt",
+        // A value of a line in a language file, for owo-lib and NeoForge.
+        "index",
         "hoverEvent",
         "hover_event",
     ])?;
@@ -91,7 +94,8 @@ pub(crate) fn parts<N: Node>(object: N) -> Parse<Parts<N>> {
                 || score.is_some()
                 || selector.is_some()
                 || keybind.is_some()
-                || nbt.is_some()),
+                || nbt.is_some()
+                || index.is_some_and(|value| value.kind() == Kind::Other)),
         text,
         with: with.filter(|_| content == Content::Translatable),
         extra,
@@ -101,6 +105,38 @@ pub(crate) fn parts<N: Node>(object: N) -> Parse<Parts<N>> {
             new.map(modern_hover).transpose()?.flatten(),
         ],
     })
+}
+
+/// Whether the key of a line in a language file may lead into a component,
+/// `a.b[1].text`. When it says no, there is none.
+pub(crate) fn may_lead_into(key: &str) -> bool {
+    key.contains('[')
+        || [".hoverEvent.", ".hover_event."]
+            .iter()
+            .any(|field| key.contains(field))
+        || [".text", ".fallback", ".separator", ".color", ".font"]
+            .iter()
+            .any(|field| key.ends_with(field))
+}
+
+/// Whether the game finds anything in it to show.
+pub(crate) fn is_component<N: Node>(value: N) -> Parse<bool> {
+    match value.kind() {
+        Kind::String => Ok(true),
+        Kind::List => {
+            let mut found = false;
+            value.items(&mut |item| {
+                found |= is_component(item)?;
+                Ok(())
+            })?;
+            Ok(found)
+        }
+        Kind::Object => {
+            let parts = parts(value)?;
+            Ok(parts.text.is_some() || parts.filled || parts.extra.is_some())
+        }
+        Kind::Other => Ok(false),
+    }
 }
 
 /// Every text of a component, in the order the file has them.

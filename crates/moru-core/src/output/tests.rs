@@ -262,6 +262,48 @@ fn same_namespace_sources_merge_into_one_lang_file() {
     );
 }
 
+/// owo-lib reads such a line as a text component; one of its texts under a
+/// key of its own is nothing the game asks for.
+#[test]
+fn a_component_among_the_lines_is_written_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = config(tmp.path());
+    let source = r##"{"a.name": "Name", "b.toggle": ["", {"text": "[", "color": "gray"}, {"text": "On", "color": "#28FFBF"}, " Shown"],
+        "c.hint": {"text": "Hint", "color": "gray"}, "c.hint.text": "A line of its own", "d.old": [{"text": "Same", "color": "aqua"}]}"##;
+    jar(tmp.path(), "m.jar", &[("assets/m/lang/en_us.json", source)]);
+    let fresh = [
+        ("a.name", "이름"),
+        ("b.toggle[3]", " 보임"),
+        // From a job that took every string for a text.
+        ("b.toggle[1].color", "회색"),
+        ("c.hint.color", "회색"),
+        ("c.hint.text", "따로 있는 줄"),
+        ("d.old[0].color", "아쿠아"),
+    ];
+    let mut full = fresh.to_vec();
+    full.push(("b.toggle[2].text", "켜짐"));
+    let result = generate(
+        &config,
+        &[file(
+            "mods/m.jar!/assets/m/lang/en_us.json",
+            &fresh,
+            &full,
+            "m",
+        )],
+    )
+    .unwrap();
+    assert!(result.left_out.is_empty());
+    let written = fs::read_to_string(&result.resourcepack_files[0]).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&written).unwrap(),
+        serde_json::json!({
+            "a.name": "이름",
+            "b.toggle": ["", {"text": "[", "color": "gray"}, {"text": "켜짐", "color": "#28FFBF"}, " 보임"],
+            "c.hint.text": "따로 있는 줄",
+        })
+    );
+}
+
 #[test]
 fn format_three_lang_file_is_lowercase_and_loadable() {
     let tmp = tempfile::tempdir().unwrap();

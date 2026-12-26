@@ -34,7 +34,10 @@ public static class Window {
 
 function Install([string] $File, [string[]] $How) {
     Write-Host "Installing $(Split-Path $File -Leaf) $How"
-    $setup = Start-Process $File -ArgumentList $How -PassThru -Wait
+    $setup = Start-Process $File -ArgumentList $How -PassThru
+    [void] $setup.Handle # Without it the exit code is lost.
+    # -Wait would also wait for the app the installer starts again.
+    if (-not $setup.WaitForExit(180000)) { throw 'the installer did not end in three minutes' }
     if ($setup.ExitCode -ne 0) { throw "the installer ended with $($setup.ExitCode)" }
 }
 

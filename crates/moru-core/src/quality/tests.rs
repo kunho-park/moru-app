@@ -446,6 +446,9 @@ fn korean_particles_follow_the_sound_before_them() {
         ("%s를 얻었어요", "%s을(를) 얻었어요"),
         ("%1$s이 %2$s로 갔어요", "%1$s이(가) %2$s(으)로 갔어요"),
         ("%s%%을 채워요", "%s%%를 채워요"),
+        // A word begins after any blank, whatever its size in bytes.
+        ("두\u{a0}열쇠을 찾아요", "두\u{a0}열쇠를 찾아요"),
+        ("나무\u{2028}열쇠을 찾아요", "나무\u{2028}열쇠를 찾아요"),
     ] {
         assert_eq!(tidy("ko_kr", "x", given), right);
         assert_eq!(tidy("ko_kr", "x", right), right, "stays as it is");

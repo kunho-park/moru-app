@@ -124,10 +124,8 @@ pub(super) fn particles(text: &str) -> Vec<(Range<usize>, &'static str)> {
                         Before::Nothing
                     } else {
                         let end = from + c.len_utf8();
-                        let begin = words[..end]
-                            .rfind(char::is_whitespace)
-                            .map_or(0, |space| space + 1);
-                        Before::Word(&words[begin..end])
+                        let word = words[..end].rsplit(char::is_whitespace).next();
+                        Before::Word(word.unwrap_or_default())
                     };
                 }
                 at += words.len();

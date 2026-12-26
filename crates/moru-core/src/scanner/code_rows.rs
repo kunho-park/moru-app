@@ -120,6 +120,8 @@ fn note(text: &CodeText) -> String {
         note.push(format!("in {class}"));
     }
     if let Some(whole) = &text.whole {
+        // With `%s` for the rest, a translation of the piece gets one too.
+        let whole = whole.replace("%s", "…").replace("%%", "%");
         note.push(format!("a piece of \"{}\"", whole.trim()));
     }
     note.join(", ")

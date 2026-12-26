@@ -330,6 +330,16 @@ fn values_turned_round_without_numbers_are_seen() {
     assert_eq!(shield("+10%,decreases").protected, "+10%,decreases");
 }
 
+/// "Adding " is all a mod's code has of "Adding <item>", so a translation that
+/// says where the item goes says it on the screen.
+#[test]
+fn a_value_of_the_translations_own_is_seen() {
+    assert_eq!(added_value("Adding ", "%s을(를) 추가합니다 "), Some("%s"));
+    assert_eq!(added_value("%s of ", "%2$s의 %1$s"), Some("%1$s"));
+    assert_eq!(added_value("%s of %s", "%2$s의 %1$s"), None);
+    assert_eq!(added_value("50% more", "50% 더"), None);
+}
+
 /// Codes as a model sees them in a translation that is there already.
 #[test]
 fn a_translation_is_told_in_the_tokens_of_its_source() {

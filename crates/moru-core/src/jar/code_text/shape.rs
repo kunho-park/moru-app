@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Two letters in a row, in any script.
-fn has_word(text: &str) -> bool {
+pub fn has_word(text: &str) -> bool {
     let mut after_letter = false;
     text.chars().any(|c| {
         let is_word = after_letter && c.is_alphabetic();

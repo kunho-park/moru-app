@@ -19,6 +19,7 @@ use std::rc::Rc;
 use rayon::prelude::*;
 
 use super::opcodes::{self as op, u16_at};
+use super::shape;
 use super::uses::{self, Rule, Uses};
 use crate::jar::class_file::{ACC_STATIC, ClassFile, Member};
 
@@ -39,6 +40,9 @@ const MAX_SLOTS: usize = 4 * 1024 * 1024;
 const MAX_ROUNDS: usize = 64;
 /// Ancestors of a class looked at for a method it has from them.
 const MAX_ANCESTORS: usize = 64;
+/// The sentences made of one that the code chooses words for. Somebody
+/// translates each of them.
+const MAX_SENTENCES: usize = 4;
 
 /// A text as a class has it.
 pub struct Text<'a> {
@@ -453,6 +457,8 @@ struct Walk<'p, 'a> {
     parts: HashMap<(Node, usize), Vec<(usize, Node)>>,
     /// What one block of the code puts into each array of texts it makes.
     arrays: HashMap<(Node, usize), Vec<(usize, Node)>>,
+    /// What each value can be that more than one way leads to.
+    chosen: HashMap<Node, Vec<Node>>,
     block: usize,
 }
 
@@ -488,6 +494,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             made: HashMap::new(),
             parts: HashMap::new(),
             arrays: HashMap::new(),
+            chosen: HashMap::new(),
             block: 0,
         }
     }
@@ -498,6 +505,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             self.made.clear();
             self.parts.clear();
             self.arrays.clear();
+            self.chosen.clear();
             let first = self.found.texts.len();
             // A method that can't be read is one whose texts nobody finds.
             let _ = self.method(index);
@@ -1250,11 +1258,12 @@ impl<'p, 'a> Walk<'p, 'a> {
                 let node = if recipe.contains('\u{2}') || recipe.chars().all(|c| c == '\u{1}') {
                     self.made(at, 0)
                 } else {
-                    self.text(at, 0, recipe)
+                    self.text(at, 0, recipe.clone())
                 };
                 for &value in values {
                     self.flow(value, node);
                 }
+                self.sentences(at, node, &recipe, desc, values);
                 node
             }
             ("java/lang/invoke/StringConcatFactory", _) => self.join(at, 0, values.iter().copied()),
@@ -1325,6 +1334,98 @@ impl<'p, 'a> Walk<'p, 'a> {
             self.flow(method.gives, declared.gives);
         }
         node
+    }
+
+    /// The sentences in a joined text without a word of its own, for which the
+    /// code chooses one: `(open ? "Greater than " : "From ") + least`. Where the
+    /// value goes in another language only the whole says. The game mod looks
+    /// for it when the mod joins the text, and takes the pieces if it isn't
+    /// there.
+    fn sentences(&mut self, at: usize, node: Node, recipe: &str, desc: &str, values: &[Node]) {
+        if shape::has_word(recipe) || is_name(recipe) || recipe.contains('\u{2}') {
+            return;
+        }
+        let mut sentences = vec![String::new()];
+        let mut chosen = Vec::new();
+        let mut parts = 0;
+        let mut values = values.iter().zip(arguments(desc));
+        for c in recipe.chars() {
+            let mut texts = Vec::new();
+            if c == '\u{1}' {
+                let Some((&value, desc)) = values.next() else {
+                    return;
+                };
+                texts = self.choices(value);
+                parts += usize::from(!texts.is_empty() || !is_color(desc));
+            }
+            if texts.is_empty() {
+                sentences.iter_mut().for_each(|sentence| sentence.push(c));
+                continue;
+            }
+            if sentences.len() * texts.len() > MAX_SENTENCES {
+                return;
+            }
+            sentences = sentences
+                .iter()
+                .flat_map(|sentence| texts.iter().map(move |text| (sentence, text)))
+                .map(|(sentence, &text)| format!("{sentence}{}", self.found.texts[text].1.text))
+                .collect();
+            chosen.extend(texts);
+        }
+        // Alone behind a colour it is all there is to say.
+        if chosen.is_empty() || parts < 2 {
+            return;
+        }
+        for piece in chosen {
+            let piece = &mut self.found.texts[piece].1;
+            if piece.whole.is_none() {
+                piece.whole = sentences
+                    .iter()
+                    .find(|sentence| sentence.contains(&*piece.text))
+                    .cloned();
+            }
+        }
+        for (which, sentence) in (1..).zip(sentences) {
+            let text = self.text(at, which, sentence.into());
+            self.flow(text, node);
+        }
+    }
+
+    /// The texts of which the code chooses this one, by their places in
+    /// `found`; none when it can be something else too.
+    fn choices(&self, value: Node) -> Vec<usize> {
+        let mut texts = Vec::new();
+        let mut nodes = vec![value];
+        let mut next = 0;
+        while let Some(&node) = nodes.get(next) {
+            next += 1;
+            if let Some(chosen) = self.chosen.get(&node) {
+                for node in chosen {
+                    if !nodes.contains(node) {
+                        nodes.push(*node);
+                    }
+                }
+                continue;
+            }
+            let text = self
+                .found
+                .texts
+                .iter()
+                .rposition(|&(known, _)| known == node);
+            match text {
+                Some(text) if !self.found.texts[text].1.text.contains('\u{1}') => texts.push(text),
+                _ => return Vec::new(),
+            }
+        }
+        texts
+    }
+
+    /// `node` can be `value`.
+    fn choose(&mut self, node: Node, value: Node) {
+        let chosen = self.chosen.entry(node).or_default();
+        if !chosen.contains(&value) {
+            chosen.push(value);
+        }
     }
 
     /// Remembers what was added to a builder or a component, for the whole it
@@ -1425,13 +1526,16 @@ impl Blocks<'_> {
             }
             if *joined {
                 walk.flow(value, *known);
+                walk.choose(*known, value);
             } else if *known == NOTHING {
                 *known = value;
                 changed = true;
             } else {
                 let node = walk.node();
-                walk.flow(*known, node);
-                walk.flow(value, node);
+                for value in [*known, value] {
+                    walk.flow(value, node);
+                    walk.choose(node, value);
+                }
                 *known = node;
                 *joined = true;
                 changed = true;
@@ -1450,6 +1554,23 @@ impl Blocks<'_> {
         thrown.push(NOTHING);
         let _ = self.enter(walk, place, &thrown);
     }
+}
+
+/// Whether a joined text looks like the name of something, `textures/\1.png`:
+/// only small letters, digits and what is between them. The game mod has the
+/// same rule and does not follow such a one.
+fn is_name(recipe: &str) -> bool {
+    recipe.chars().any(|c| c != '\u{1}')
+        && recipe.chars().all(
+            |c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-' | '.' | '/' | ':' | '#' | '\u{1}'),
+        )
+}
+
+fn is_color(desc: &str) -> bool {
+    matches!(
+        desc.rsplit('/').next(),
+        Some("ChatFormatting;" | "TextFormatting;" | "EnumChatFormatting;" | "class_124;")
+    )
 }
 
 /// `dup` and its like, and `swap`.

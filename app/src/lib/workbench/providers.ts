@@ -1,4 +1,4 @@
-import type { BillingPage, Model, ModelRole, ModelUse } from './ipc';
+import type { AiConnection, BillingPage, Model, ModelRole, ModelUse } from './ipc';
 
 export const chatgptProvider = 'chatgpt';
 /** ChatGPT by the sign-in Codex uses. */
@@ -104,6 +104,19 @@ export function recommendedFor<T extends Pick<Model, 'recommended'>>(models: rea
 export function recommendedFirst<T extends Pick<Model, 'recommended'>>(models: readonly T[], use: ModelUse | null): readonly T[] {
   const first = use && recommendedFor(models, use);
   return first ? [first, ...models.filter((model) => model !== first)] : models;
+}
+
+/** `models` with the model matching `id` first, if it is in the list. */
+export function modelFirst<T extends Pick<Model, 'id'>>(models: readonly T[], id: string | null | undefined): readonly T[] {
+  if (!id) return models;
+  const first = models.find((model) => model.id === id);
+  return first ? [first, ...models.filter((model) => model !== first)] : models;
+}
+
+/** The account's best picture reader for `provider` from `ai_connections`, when one is reported. */
+export function pictureReaderFor(connections: readonly AiConnection[], provider: string): string | null {
+  const id = provider.trim();
+  return connections.find((item) => item.provider === id && item.models?.pictures)?.models?.pictures ?? null;
 }
 
 /** The use a role's model is suggested for, if moru suggests one. */

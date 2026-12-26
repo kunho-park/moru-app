@@ -4,13 +4,13 @@
   import ClaudeCodeAccount from './ClaudeCodeAccount.svelte';
   import { locales, roles } from './copy';
   import { flowCopy, fmt } from './flowCopy';
-  import { errorDetail, errorText, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SettingsPatch, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
+  import { errorDetail, errorText, type AiConnection, type Connections, type Model, type ModelRole, type PresetChoice, type Settings, type SettingsPatch, type SpeechLevel, type TermStyle, type TranslationDefaults } from './ipc';
   import ModelEfforts from './ModelEfforts.svelte';
   import { selectedEfforts, type EffortChoice } from './modelEfforts';
   import { PlanConnections } from './plans.svelte';
   import Provider from './Provider.svelte';
   import ProviderAccounts from './ProviderAccounts.svelte';
-  import { customProvider, isAccount, isLocalModel, modelName, providerName, roleUse } from './providers';
+  import { customProvider, isAccount, isLocalModel, modelName, pictureReaderFor, providerName, roleUse } from './providers';
   import { fallbacksFor } from './roleChains';
   import { selectedModelFacts } from './selectedModelFacts.svelte';
   import { settingsCopy } from './settingsCopy';
@@ -40,6 +40,7 @@
   let picking = $state(false);
   let pending = $state(0);
   let connections = $state.raw<Connections | null>(null);
+  let aiConnections = $state.raw<AiConnection[]>([]);
   let presetName = $state('');
   let kept = $state<number | null>(null);
   let compactionDraft = $state('');
@@ -134,9 +135,18 @@
     return connections.keys.includes(source) ? copy.connected : copy.needsKey;
   }
 
+  async function loadAiConnections() {
+    try { aiConnections = await wb.client.call('ai_connections', {}); } catch { aiConnections = []; }
+  }
+
   async function loadConnections() {
+    void loadAiConnections();
     try { connections = await wb.client.call('model_connections', {}); } catch { connections = null; }
   }
+
+  let recommendedPictureModel = $derived(
+    role === 'pictures_model' && slot === 'model' ? pictureReaderFor(aiConnections, provider) : null,
+  );
 
   function chooseModel(value: string) {
     if (!plans.canAssign(value)) return;
@@ -201,6 +211,7 @@
     provider = (current.includes('/') && current.split('/')[0]) || provider;
     compactionDraft = settings.compaction?.lead_model ? String(settings.compaction.lead_model / 1000) : '';
     picking = true;
+    if (next === 'pictures_model') void loadAiConnections();
     await tick();
     document.getElementById(pickerHeading)?.focus();
   }
@@ -472,7 +483,9 @@
               </div>
             {/if}
             <Provider {wb} {plans} bind:provider {columns} disabled={busy} selected={slot === 'model' ? roleValue(role) : chain(role)[slot]}
-              use={slot === 'model' && role !== 'pictures_model' ? roleUse(role) : null} onChoose={chooseModel} unavailable={refusal} />
+              use={slot === 'model' && role !== 'pictures_model' ? roleUse(role) : null}
+              recommended={recommendedPictureModel ? { id: recommendedPictureModel, label: copy.recommendedPicture } : null}
+              onChoose={chooseModel} unavailable={refusal} />
             {#if slot === 'model' && roleValue(role)}
               <button class="btn btn-sm btn-ghost" type="button" disabled={busy} onclick={() => chooseModel('')}>
                 {emptyRoleLabel(role)}

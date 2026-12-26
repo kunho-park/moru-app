@@ -423,11 +423,25 @@
         const next = { ...wb.settings!, ...patch, translation: { ...wb.settings!.translation, ...patch.translation } };
         return next as never;
       }
+      if (command === 'ai_connections') return [
+        {
+          provider: 'openrouter', kind: 'key', state: 'ready', account: null, detail: null,
+          models: { fast: 'openrouter/gemini-2.5-flash', strong: 'openrouter/google/gemini-2.5-pro', pictures: 'openrouter/google/gemini-2.5-pro' },
+        },
+        {
+          provider: 'openai-codex', kind: 'plan', state: 'ready', account: 'player@example.com', detail: 'Plus',
+          models: { fast: 'openai-codex/gpt-6-luna', strong: 'openai-codex/gpt-6-sol', pictures: 'openai-codex/gpt-6-sol' },
+        },
+        {
+          provider: 'anthropic', kind: 'key', state: 'ready', account: null, detail: null,
+          models: { fast: 'anthropic/claude-haiku-5-5', strong: 'anthropic/claude-sonnet-5-5', pictures: 'anthropic/claude-sonnet-5-5' },
+        },
+      ] as never;
       if (command === 'chatgpt_account') return 'signed_out' as never;
       if (command === 'codex_account') return { state: 'connected', email: 'player@example.com', plan: 'Plus' } as never;
       if (command === 'model_catalog') return [
-        { id: 'openrouter/google/gemini-2.5-pro', name: 'Gemini 2.5 Pro', context_tokens: 1000000, input_usd_per_m: 1.25, output_usd_per_m: 10, tool_calls: true, sees: true },
-        { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true, sees: true },
+        { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true, sees: true, recommended: ['translate_model'] },
+        { id: 'openrouter/google/gemini-2.5-pro', name: 'Gemini 2.5 Pro', context_tokens: 1000000, input_usd_per_m: 1.25, output_usd_per_m: 10, tool_calls: true, sees: true, recommended: ['review_model'] },
         { id: 'openrouter/deepseek/deepseek-chat', name: 'DeepSeek Chat', context_tokens: 128000, input_usd_per_m: 0.27, output_usd_per_m: 1.1, tool_calls: true, sees: false },
         { id: 'openrouter/meta-llama/llama-3.3-70b', name: 'Llama 3.3 70B', context_tokens: 131072, input_usd_per_m: 0.12, output_usd_per_m: 0.3, tool_calls: true, sees: null },
       ] as never;

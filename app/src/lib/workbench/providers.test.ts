@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
-import type { Model } from './ipc';
-import { billingPage, canAssignModel, readableModelName, recommendedFirst, recommendedFor, roleUse } from './providers';
+import type { AiConnection, Model } from './ipc';
+import { billingPage, canAssignModel, modelFirst, pictureReaderFor, readableModelName, recommendedFirst, recommendedFor, roleUse } from './providers';
 
 test('an account’s role assignments require the exact ID in its own list', () => {
   for (const plan of ['chatgpt', 'openai-codex', 'claude-code']) {
@@ -47,4 +47,36 @@ test('readableModelName formats model slugs into concise names', () => {
   expect(readableModelName('openrouter/google/gemini-2.5-flash')).toBe('Gemini 2.5 Flash');
   expect(readableModelName('anthropic/claude-sonnet-4-5')).toBe('Claude Sonnet 4.5');
   expect(readableModelName('openai/gpt-6-sol', { name: 'GPT-6 Sol' })).toBe('GPT-6 Sol');
+});
+
+test('modelFirst moves a matching model id to the top and leaves absent ids untouched', () => {
+  const models: Model[] = [
+    { id: 'openrouter/gemini-2.5-flash', name: 'Flash', recommended: ['translate_model'] },
+    { id: 'openrouter/google/gemini-2.5-pro', name: 'Pro' },
+    { id: 'openrouter/deepseek/deepseek-chat', name: 'DeepSeek' },
+  ];
+  expect(modelFirst(models, 'openrouter/google/gemini-2.5-pro').map((m) => m.name)).toEqual(['Pro', 'Flash', 'DeepSeek']);
+  expect(modelFirst(models, 'openrouter/missing')).toBe(models);
+  expect(modelFirst(models, null)).toBe(models);
+});
+
+test('pictureReaderFor reads models.pictures for the matching provider', () => {
+  const connections: AiConnection[] = [
+    {
+      provider: 'openrouter', kind: 'key', state: 'ready', account: null, detail: null,
+      models: { fast: 'openrouter/gemini-2.5-flash', strong: 'openrouter/google/gemini-2.5-pro', pictures: 'openrouter/google/gemini-2.5-pro' },
+    },
+    {
+      provider: 'ollama', kind: 'local', state: 'ready', account: null, detail: null,
+      models: { fast: 'ollama/qwen3:8b', strong: 'ollama/qwen3:32b', pictures: null },
+    },
+    {
+      provider: 'openai-codex', kind: 'plan', state: 'signed_out', account: null, detail: null,
+      models: null,
+    },
+  ];
+  expect(pictureReaderFor(connections, 'openrouter')).toBe('openrouter/google/gemini-2.5-pro');
+  expect(pictureReaderFor(connections, 'ollama')).toBeNull();
+  expect(pictureReaderFor(connections, 'openai-codex')).toBeNull();
+  expect(pictureReaderFor(connections, 'anthropic')).toBeNull();
 });

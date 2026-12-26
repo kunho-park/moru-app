@@ -604,14 +604,14 @@ export type Storage = { folder: string; bytes: number; cache_bytes: number };
  * reviewers read what checks flagged; the strong one settles names and reviews every line; or it does it all. */
 export type Preset = 'quick' | 'balanced' | 'best';
 /** An AI that can translate, as this computer has it. `kind`: who pays; `account`: who is signed in, or the
- * organization that is billed. `models`: what presets use, when it is `ready`. */
+ * organization that is billed. `models`: what presets use, when it is `ready` (`pictures`: best picture reader, or null). */
 export type AiConnection = {
   provider: string;
   kind: 'plan' | 'key' | 'local';
   state: 'ready' | 'signed_out' | 'expired' | 'not_installed' | 'too_old' | 'needs_consent' | 'offline' | 'failed';
   account: string | null;
   detail: string | null;
-  models: { fast: string; strong: string } | null;
+  models: { fast: string; strong: string; pictures?: string | null } | null;
 };
 /** A map's translation on moru.gg. `exact`: made from the very same text. `lines` of the map's `of` lines fit. */
 export type SharedMap = {

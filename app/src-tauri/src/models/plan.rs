@@ -70,6 +70,15 @@ pub(crate) struct PlanModel {
     pub(crate) input: Option<Vec<InputKind>>,
 }
 
+impl PlanModel {
+    pub(crate) fn sees(&self) -> bool {
+        match &self.input {
+            Some(input) => input.contains(&InputKind::Image),
+            None => chatgpt_model(&self.id).accepts_images(),
+        }
+    }
+}
+
 const UNREADABLE: Problem = Problem::new(Cause::Failed, "ChatGPT 모델 목록을 읽을 수 없어요.");
 
 /// The models an account's list offers, in its order. `private` text never

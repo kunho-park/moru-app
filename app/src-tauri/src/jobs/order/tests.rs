@@ -7,6 +7,7 @@ fn pair() -> ModelPair {
     ModelPair {
         fast: "openai-codex/gpt-6-luna".into(),
         strong: "openai-codex/gpt-6.1-terra".into(),
+        pictures: Some("openai-codex/gpt-6.2-sol".into()),
     }
 }
 
@@ -24,7 +25,7 @@ fn crew(settings: &Settings, preset: Preset) -> [String; 4] {
 
 #[test]
 fn a_preset_puts_the_two_models_of_the_ai_to_work_and_keeps_the_persons_own() {
-    let ModelPair { fast, strong } = pair();
+    let ModelPair { fast, strong, .. } = pair();
     let mut settings = Settings::default();
     let all = |model: &String| [(); 4].map(|()| model.clone());
     let fast_first = |translate: &str, rest: &String| {
@@ -71,6 +72,26 @@ fn a_preset_puts_the_two_models_of_the_ai_to_work_and_keeps_the_persons_own() {
         RunCrew::of(&Settings::default(), None, Preset::Balanced),
         None
     );
+}
+
+#[test]
+fn pictures_are_read_by_the_preset_or_by_whom_the_person_named() {
+    let pair = pair();
+    let read = |settings: &Settings, preset| {
+        let crew = RunCrew::of(settings, Some(&pair), preset).unwrap();
+        (crew.options(settings, None).pictures_model, crew.pictures)
+    };
+    let mut settings = Settings::default();
+    assert_eq!(read(&settings, Preset::Quick), (None, pair.fast.clone()));
+    assert_eq!(
+        read(&settings, Preset::Balanced),
+        (None, pair.strong.clone())
+    );
+    let sol = "openai-codex/gpt-6.2-sol".to_owned();
+    settings.pictures_model = sol.clone();
+    for preset in Preset::ALL {
+        assert_eq!(read(&settings, preset), (Some(sol.clone()), sol.clone()));
+    }
 }
 
 /// The job as 2.0 leaves one it finished: none of the files and options that

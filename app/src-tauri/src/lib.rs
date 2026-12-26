@@ -37,7 +37,6 @@ use std::time::{Duration, Instant};
 
 use moru_core::world::MapSource;
 use moru_llm::Effort;
-use moru_translate::pictures::Readings;
 use moru_translate::{
     JobBudget, JobControl, JobDir, JobRecord, JobState, Pause, Preset, Quality, ReviewDepth, Scope,
     UsageTotals,
@@ -253,6 +252,8 @@ pub struct Settings {
     pub terms_model: String,
     pub summarize_model: String,
     pub review_merge_model: String,
+    /// Who reads what is drawn into pictures; empty follows the preset.
+    pub pictures_model: String,
     /// Up to two models each role moves to, in order, when its own model's
     /// route fails.
     pub fallbacks: BTreeMap<models::Role, Vec<String>>,
@@ -317,6 +318,7 @@ impl Default for Settings {
             terms_model: String::new(),
             summarize_model: String::new(),
             review_merge_model: String::new(),
+            pictures_model: String::new(),
             fallbacks: BTreeMap::new(),
             presets: BTreeMap::new(),
             compaction: BTreeMap::new(),
@@ -890,6 +892,13 @@ impl Workbench {
                 self.resolve_model(model)?;
             }
         }
+        let reads = &settings.pictures_model;
+        if !reads.is_empty()
+            && *reads != self.settings().pictures_model
+            && !self.resolve_model(reads)?.accepts_images()
+        {
+            return Err("pictures-blind: This model reads only text.".into());
+        }
         self.validate_model_efforts(settings).await?;
         self.validate_roles(settings, &self.settings())?;
         models::check_saved_presets(&settings.presets)?;
@@ -1079,7 +1088,7 @@ impl Workbench {
             again: jobs::reads_again(job),
             after: self.after_view(job),
             plan_use: jobs::plan_use(job),
-            pictures_unread: Readings::load(job).map_or(0, |pictures| pictures.unread.len()),
+            pictures_unread: moru_runtime::pictures::left_alone(job),
         })
     }
 

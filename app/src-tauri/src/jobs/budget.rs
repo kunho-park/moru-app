@@ -18,7 +18,13 @@ use crate::models::rated;
 /// A model and the reasoning level it is asked at.
 pub(super) type Member = (Model, Option<Effort>);
 
-const ROLES: [Role; 4] = [Role::Translate, Role::Terms, Role::Review, Role::Merge];
+const ROLES: [Role; 5] = [
+    Role::Translate,
+    Role::Terms,
+    Role::Pictures,
+    Role::Review,
+    Role::Merge,
+];
 
 /// Whom a run asks, by role: the role's own model, then the ones that stand
 /// in for it. None for a role the run has no work for.
@@ -27,6 +33,7 @@ pub(super) struct Chains {
     pub(super) terms: Vec<Member>,
     pub(super) review: Vec<Member>,
     pub(super) merge: Vec<Member>,
+    pub(super) pictures: Vec<Member>,
     /// The lines go out as batch requests, at that price.
     pub(super) slow: bool,
 }
@@ -56,6 +63,12 @@ impl Workbench {
             &options.terms_fallbacks,
             &translate,
         )?;
+        let pictures = named(
+            &options.pictures_model,
+            options.pictures_effort,
+            &[],
+            &terms,
+        )?;
         let (mut review, mut merge) = (Vec::new(), Vec::new());
         if !options.review.is_off() {
             review = named(
@@ -81,6 +94,7 @@ impl Workbench {
             terms,
             review,
             merge,
+            pictures,
             slow,
         })
     }
@@ -94,6 +108,7 @@ impl Chains {
             terms: Vec::new(),
             review: Vec::new(),
             merge: Vec::new(),
+            pictures: Vec::new(),
             slow: false,
         }
     }
@@ -102,6 +117,7 @@ impl Chains {
         match role {
             Role::Translate => &self.translate,
             Role::Terms => &self.terms,
+            Role::Pictures => &self.pictures,
             Role::Review => &self.review,
             Role::Merge => &self.merge,
         }

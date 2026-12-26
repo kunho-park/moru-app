@@ -56,6 +56,8 @@ pub(crate) struct Offer {
     pub(crate) preset: Preset,
     #[serde(flatten)]
     pub(crate) crew: RunCrew,
+    /// A model that reads pictures surer than the crew's.
+    pub(crate) better_reader: Option<String>,
     pub(crate) quote: Quote,
     /// In batches at the batch price, where the translator's route has them.
     pub(crate) slow: Option<Quote>,
@@ -121,6 +123,7 @@ impl Workbench {
                 preset,
                 quote: streamed,
                 slow: quote(true),
+                better_reader: self.better_reader(&crew.pictures),
                 crew,
             });
         }

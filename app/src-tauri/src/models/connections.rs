@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use url::Url;
 
 use super::plan::CODEX_PROVIDER;
-use super::presets::{FAMILIES, pair_of};
+use super::presets::{FAMILIES, pair_of, price, sees};
 use super::{CHATGPT_PROVIDER, CUSTOM, CatalogEntry, LOCALS, PUBLIC, QWEN, Role, custom, local};
 use crate::claude_code::{self, ClaudePays, ClaudeState};
 use crate::codex::CodexState;
@@ -64,6 +64,8 @@ pub struct AiConnection {
 pub struct ModelPair {
     pub fast: String,
     pub strong: String,
+    /// The one that reads pictures surest, where it is known.
+    pub pictures: Option<String>,
 }
 
 /// The last answer, for whoever cannot wait for another.
@@ -146,6 +148,7 @@ fn only(models: &[CatalogEntry], used: &str, any: bool) -> Option<ModelPair> {
     Some(ModelPair {
         fast: model.to_owned(),
         strong: model.to_owned(),
+        pictures: None,
     })
 }
 
@@ -217,9 +220,20 @@ impl Workbench {
                 Some(ModelPair {
                     fast: first(family.cheap)?,
                     strong: first(family.mid)?,
+                    pictures: first(family.top).filter(|model| sees(model)),
                 })
             }
         }
+    }
+
+    /// A model of the account `reader` is of that reads pictures surer, for
+    /// the person to choose.
+    pub(crate) fn better_reader(&self, reader: &str) -> Option<String> {
+        let (provider, _) = reader.split_once('/')?;
+        let best = self.model_pair(provider)?.pictures?;
+        // One the person chose may be the dearer one.
+        let dearer = price(&best)? > price(reader)?;
+        (best != reader && dearer).then_some(best)
     }
 
     /// New translations use `provider`, whatever models were named before.
@@ -241,6 +255,7 @@ impl Workbench {
         settings.review_model.clear();
         settings.terms_model.clear();
         settings.review_merge_model.clear();
+        settings.pictures_model.clear();
         for role in [
             Role::TranslateModel,
             Role::ReviewModel,

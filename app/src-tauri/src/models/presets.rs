@@ -11,7 +11,8 @@ use moru_llm::{Model, catalog};
 use serde::{Deserialize, Serialize};
 
 use super::connections::ModelPair;
-use super::plan::{CODEX_PROVIDER, PLANS};
+use super::plan::{self, CODEX_PROVIDER, PLANS};
+use super::recommend::{self, Use};
 use super::roles::{Connections, MAX_FALLBACKS, Role, fallbacks};
 use super::{CHATGPT_PROVIDER, is_local_provider};
 use crate::{Settings, Workbench, claude_code};
@@ -191,21 +192,34 @@ pub(crate) fn is_fast(id: &str) -> bool {
     })
 }
 
+/// Whether the catalog knows that `model` takes pictures.
+pub(super) fn sees(model: &str) -> bool {
+    let known = model.split_once('/').and_then(|(provider, name)| {
+        let providers = [provider, maker(provider)];
+        providers
+            .into_iter()
+            .find_map(|of| catalog().model(of, name))
+    });
+    known.is_some_and(Model::accepts_images)
+}
+
+/// What a million tokens of `model`'s answers cost at its maker's API.
+pub(super) fn price(model: &str) -> Option<f64> {
+    let (provider, name) = model.split_once('/')?;
+    catalog()
+        .model(maker(provider), name)
+        .map(|model| model.cost.rates.output)
+        .filter(|price| *price > 0.0)
+}
+
 /// An account has no table: its models are the ones it lists. The
 /// catalog's API prices for the same names order them, the account's own
 /// order breaking ties; a model with no price counts as mid.
 fn plan_step(models: &[String], tier: Tier) -> Vec<String> {
-    let output = |id: &str| {
-        let (provider, name) = id.split_once('/')?;
-        catalog()
-            .model(maker(provider), name)
-            .map(|model| model.cost.rates.output)
-            .filter(|price| *price > 0.0)
-    };
     let mut priced: Vec<(usize, Option<f64>, &String)> = models
         .iter()
         .enumerate()
-        .map(|(order, id)| (order, output(id), id))
+        .map(|(order, id)| (order, price(id), id))
         .collect();
     let known: Vec<f64> = priced.iter().filter_map(|(_, price, _)| *price).collect();
     let middle = {
@@ -235,7 +249,23 @@ pub(super) fn pair_of(models: &[String]) -> Option<ModelPair> {
     Some(ModelPair {
         fast: first(Tier::Cheap)?,
         strong: first(Tier::Mid)?,
+        pictures: best_eyes(models).filter(|model| sees(model)),
     })
+}
+
+/// Who of `models`, all of one account, reads pictures best: a ChatGPT plan's
+/// newest large model, another account's dearest.
+fn best_eyes(models: &[String]) -> Option<String> {
+    let (provider, _) = models.first()?.split_once('/')?;
+    if !plan::is_plan_provider(provider) {
+        return plan_step(models, Tier::Top).into_iter().next();
+    }
+    let mut named = models
+        .iter()
+        .filter_map(|id| Some((id, id.split_once('/')?.1)));
+    let listed = recommend::among(provider, named.clone().map(|(_, name)| name));
+    let best = named.find(|(_, name)| listed.uses(name).contains(&Use::LongChat));
+    best.map(|(id, _)| id.clone())
 }
 
 /// What the account `provider` names lists, if it is one.

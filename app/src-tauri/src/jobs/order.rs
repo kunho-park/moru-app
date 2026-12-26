@@ -59,6 +59,7 @@ pub(crate) struct RunCrew {
     pub(crate) terms: String,
     pub(crate) review: String,
     pub(crate) merge: String,
+    pub(crate) pictures: String,
     pub(crate) depth: ReviewDepth,
 }
 
@@ -85,9 +86,12 @@ impl RunCrew {
             Strength::Fast => fast.clone(),
             Strength::Strong => named(own).unwrap_or_else(|| strong.clone()),
         };
+        let terms = of(Work::Terms, &settings.terms_model);
         Some(RunCrew {
             translate: of(Work::Translate, ""),
-            terms: of(Work::Terms, &settings.terms_model),
+            // Without one of their own the preset's reads them.
+            pictures: named(&settings.pictures_model).unwrap_or_else(|| terms.clone()),
+            terms,
             review: of(Work::Review, ""),
             merge: of(Work::Merge, &settings.review_merge_model),
             depth: settings.review.unwrap_or(preset.review()),
@@ -98,15 +102,13 @@ impl RunCrew {
     pub(crate) fn of_job(record: &JobRecord) -> RunCrew {
         let options = &record.options;
         let review = options.review_model.as_ref().unwrap_or(&record.model);
+        let terms = options.terms_model.as_ref().unwrap_or(&record.model);
         RunCrew {
             translate: record.model.clone(),
-            terms: options
-                .terms_model
-                .as_ref()
-                .unwrap_or(&record.model)
-                .clone(),
+            terms: terms.clone(),
             review: review.clone(),
             merge: options.merge_model.as_ref().unwrap_or(review).clone(),
+            pictures: options.pictures_model.as_ref().unwrap_or(terms).clone(),
             depth: options.review,
         }
     }
@@ -121,6 +123,8 @@ impl RunCrew {
             terms_model: own.terms_model,
             terms_effort: own.terms_effort,
             terms_fallbacks: own.terms_fallbacks,
+            pictures_model: own.pictures_model,
+            pictures_effort: own.pictures_effort,
             review_model: own.review_model,
             review_effort: own.review_effort,
             review_fallbacks: own.review_fallbacks,
@@ -165,6 +169,7 @@ impl RunCrew {
         // What the job's record leaves out follows the model before it.
         let other = |model: &str, than: &str| (model != than).then(|| model.to_owned());
         let terms_model = other(&self.terms, &self.translate);
+        let pictures_model = other(&self.pictures, &self.terms);
         let review_model = other(&self.review, &self.translate);
         let merge_model = other(&self.merge, &self.review);
         let chain = |model: &Option<String>| {
@@ -180,6 +185,8 @@ impl RunCrew {
             terms_effort: terms_model.as_deref().and_then(effort),
             terms_fallbacks: chain(&terms_model),
             terms_model,
+            pictures_effort: pictures_model.as_deref().and_then(effort),
+            pictures_model,
             review: self.depth,
             review_effort: review_model.as_deref().and_then(effort),
             review_fallbacks: chain(&review_model),

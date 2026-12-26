@@ -95,6 +95,8 @@ pub struct CatalogEntry {
     input_usd_per_m: Option<f64>,
     output_usd_per_m: Option<f64>,
     tool_calls: Option<bool>,
+    /// Whether it takes pictures, where that is known.
+    sees: Option<bool>,
     efforts: Vec<Effort>,
     /// What moru suggests it for among its provider's models.
     recommended: &'static [Use],
@@ -164,6 +166,7 @@ impl Workbench {
                     push_catalog(&mut result, &provider, &model.id, &model.name, &query, None)
                 {
                     row.context_tokens = model.context_window;
+                    row.sees = Some(model.sees());
                     row.efforts = model.efforts.clone();
                     row.recommended = recommended.uses(&model.id);
                 }
@@ -621,6 +624,7 @@ fn push_catalog<'a>(
             input_usd_per_m: rates.map(|rates| rates.input),
             output_usd_per_m: rates.map(|rates| rates.output),
             tool_calls: model.and_then(|m| m.supports_tools),
+            sees: model.map(Model::accepts_images),
             efforts: model.map_or_else(Vec::new, |m| m.configurable_efforts().collect()),
             recommended: &[],
         });

@@ -20,6 +20,7 @@ fn both(model: &str) -> Option<ModelPair> {
     Some(ModelPair {
         fast: model.into(),
         strong: model.into(),
+        pictures: None,
     })
 }
 
@@ -88,10 +89,11 @@ fn the_pair_of_a_plan_is_its_quick_model_and_the_step_above() {
             .map(|model| format!("{provider}/{model}"))
             .collect()
     };
-    let pair = |fast: &str, strong: &str| {
+    let pair = |fast: &str, strong: &str, pictures: Option<&str>| {
         Some(ModelPair {
             fast: fast.into(),
             strong: strong.into(),
+            pictures: pictures.map(Into::into),
         })
     };
     let codex = ids(
@@ -100,7 +102,11 @@ fn the_pair_of_a_plan_is_its_quick_model_and_the_step_above() {
     );
     assert_eq!(
         pair_of(&codex),
-        pair("openai-codex/gpt-6-luna", "openai-codex/gpt-6.1-terra")
+        pair(
+            "openai-codex/gpt-6-luna",
+            "openai-codex/gpt-6.1-terra",
+            Some("openai-codex/gpt-6.2-sol")
+        )
     );
     let claude = ids(
         claude_code::PROVIDER,
@@ -110,14 +116,15 @@ fn the_pair_of_a_plan_is_its_quick_model_and_the_step_above() {
         pair_of(&claude),
         pair(
             "claude-code/claude-haiku-5-5",
-            "claude-code/claude-sonnet-5-5"
+            "claude-code/claude-sonnet-5-5",
+            Some("claude-code/claude-opus-5-5")
         )
     );
     // An account with one model does all of it with that one.
     let one = ids(CODEX_PROVIDER, &["gpt-9-new"]);
     assert_eq!(
         pair_of(&one),
-        pair("openai-codex/gpt-9-new", "openai-codex/gpt-9-new")
+        pair("openai-codex/gpt-9-new", "openai-codex/gpt-9-new", None)
     );
     assert_eq!(pair_of(&[]), None);
 }

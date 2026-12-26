@@ -576,10 +576,17 @@ impl Run<'_> {
         self.wb.check_job_source(job)?;
         let chains = self.wb.chains(&job.record.model, &job.record.options)?;
         let mut clients = Clients::new();
-        let mut crew = Vec::with_capacity(4);
-        for role in [Role::Translate, Role::Terms, Role::Review, Role::Merge] {
+        let mut crew = Vec::with_capacity(5);
+        for role in [
+            Role::Translate,
+            Role::Terms,
+            Role::Review,
+            Role::Merge,
+            Role::Pictures,
+        ] {
             let chain = match chains.of(role) {
                 [] => None,
+                _ if role == Role::Pictures && scan.pictures.is_empty() => None,
                 members => match self.connect(role, members, &mut clients)? {
                     None => return Ok(None),
                     chain => chain,
@@ -639,6 +646,8 @@ impl Run<'_> {
         let dir = job.dir.clone();
         let again = AtomicBool::new(Approved::load(&dir).is_some_and(|approved| approved.again));
         let meters = Meters::new(chains.plans(), now_ms());
+        let fonts = self.wb.fonts();
+        let redraw = moru_runtime::pictures::redraws(fonts.data, fonts.offline);
         let outcome = self
             .runtime
             .block_on(moru_translate::run_whole_job(
@@ -649,6 +658,7 @@ impl Run<'_> {
                     pictures: Pictures {
                         drawn: &scan.pictures,
                         store: Some(&readings_dir(&self.wb.0.data)),
+                        redraw: Some(&redraw),
                     },
                     pack: Some(&facts),
                     again: again.load(Ordering::Relaxed),
@@ -686,6 +696,7 @@ impl Run<'_> {
                     terms: model(1),
                     reviewer: model(2),
                     merger: model(3),
+                    pictures: model(4),
                 },
             ))
             .map_err(detail);
@@ -861,7 +872,7 @@ impl Run<'_> {
         let mut chain = chain.into_iter();
         let role = match role {
             Role::Translate => ChainRole::Translate,
-            Role::Terms => ChainRole::Terms,
+            Role::Terms | Role::Pictures => ChainRole::Terms,
             Role::Review => ChainRole::Review,
             Role::Merge => ChainRole::ReviewMerge,
         };

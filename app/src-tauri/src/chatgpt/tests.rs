@@ -1039,6 +1039,7 @@ async fn job_with_pictures(seen: fn() -> Reply) -> (usize, usize, Vec<String>) {
             pictures: Pictures {
                 drawn: &drawn,
                 store: None,
+                redraw: None,
             },
             pack: None,
             again: false,
@@ -1061,6 +1062,7 @@ async fn job_with_pictures(seen: fn() -> Reply) -> (usize, usize, Vec<String>) {
             terms: Some(&client),
             reviewer: Some(&client),
             merger: Some(&client),
+            pictures: None,
         },
     )
     .await

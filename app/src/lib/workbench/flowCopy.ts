@@ -351,6 +351,7 @@ const words = {
   donePictureTitle: ['번역한 그림', 'Translated picture', '翻訳した画像', '译后图片'],
   picturesUnreadTitle: ['그림 {n}장은 원본 그대로', '{n} {n|picture stays|pictures stay} as original', '画像 {n} 枚はそのまま', '{n} 张图片保留原样'],
   picturesUnreadBlind: ['지금 AI는 그림을 못 봐요', 'This AI can’t see pictures', '今の AI は画像を見られません', '当前 AI 无法查看图片'],
+  picturesVisionHint: ['ChatGPT · Claude · Gemini 연결은 그림을 읽어요', 'ChatGPT, Claude & Gemini connections read pictures', 'ChatGPT・Claude・Gemini 接続は画像を読めます', 'ChatGPT、Claude、Gemini 连接可读取图片'],
   ctaReadPictures: ['그림 다시 읽기', 'Read pictures again', '画像を読み直す', '重新读取图片'],
   ctaChangeAi: ['AI 바꾸기', 'Change AI', 'AI を変える', '更换 AI'],
   statLines: ['번역한 줄', 'Translated', '翻訳行', '已译'],

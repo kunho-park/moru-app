@@ -309,7 +309,10 @@
           <div class="plate plate-pad unread-pic-card">
             <h2 class="section-title">{fmt(t.picturesUnreadTitle, { n: num.format(unreadPics.count) })}</h2>
             {#if !unreadPics.sees}
-              <p class="fact-line">{t.picturesUnreadBlind}</p>
+              <div class="unread-blind-copy">
+                <p class="fact-line">{t.picturesUnreadBlind}</p>
+                <p class="fact-line subtle">{t.picturesVisionHint}</p>
+              </div>
               <div class="action-bar">
                 <button type="button" class="btn btn-secondary" onclick={() => onOpenAiSettings?.()}>
                   <Cable size={16} aria-hidden="true" />{t.ctaChangeAi}
@@ -579,6 +582,7 @@
   .utility-links.is-quad :global(.btn-ghost) { justify-content: flex-start; }
   .review-card { display: flex; flex-direction: column; gap: 10px; }
   .unread-pic-card { display: flex; flex-direction: column; gap: 10px; }
+  .unread-blind-copy { display: flex; flex-direction: column; gap: 3px; }
   .unread-pic-card :global(.action-note) { margin: 0; }
   .expand-card { display: flex; flex-direction: column; gap: 8px; }
   .expand-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }

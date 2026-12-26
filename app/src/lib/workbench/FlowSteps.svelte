@@ -40,7 +40,7 @@
 {:else if flow.step === 'check'}
   <StepCheck {flow} {locale} />
 {:else if flow.step === 'start'}
-  <StepStart {flow} {locale} />
+  <StepStart {flow} {locale} {onOpenAiSettings} />
 {:else if flow.step === 'work'}
   <StepWork {flow} {locale} {onInspect} {onRequestCancel} />
 {:else if flow.step === 'done'}

@@ -16,7 +16,7 @@
   import { kindRows, mapWayOf, pickKind, pickPictures, pickUnit, pickWay, picturesLeftOut, unitName, unitRows } from './scope';
   import { settingsCopy } from './settingsCopy';
 
-  let { flow, locale }: { flow: Flow; locale: Locale } = $props();
+  let { flow, locale, onOpenAiSettings }: { flow: Flow; locale: Locale; onOpenAiSettings?: () => void } = $props();
 
   let t = $derived(flowCopy(locale));
   let base = $derived(baseCopy(locale));
@@ -419,6 +419,16 @@
                 <div class="switch-info">
                   <span class="switch-label">{picturesLabel}</span>
                   <span class="switch-meta">{picturesMeta}</span>
+                  {#if picturesBlind}
+                    <span class="blind-hint">
+                      <span>{t.picturesVisionHint}</span>
+                      {#if onOpenAiSettings}
+                        <button type="button" class="quiet-link blind-ai-link" onclick={() => onOpenAiSettings()}>
+                          {t.ctaChangeAi}
+                        </button>
+                      {/if}
+                    </span>
+                  {/if}
                 </div>
                 <button type="button" class="switch-btn" role="switch" aria-label={picturesLabel}
                   aria-checked={picturesBlind ? false : picturesOn}
@@ -834,6 +844,22 @@
   .switch-row.is-blind .switch-label { color: var(--fg-muted); }
   .switch-row.is-blind .switch-meta { color: var(--warn); }
   .switch-row.is-blind .switch-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .blind-hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 6px;
+    margin-top: 2px;
+    font-size: var(--fs-xs);
+    color: var(--fg-muted);
+    line-height: 1.4;
+  }
+  .blind-ai-link {
+    min-height: 22px;
+    padding: 0 3px;
+    margin-inline-start: -3px;
+  }
+  .blind-ai-link:hover:not(:disabled) { background: var(--surface-2); }
   @media (prefers-reduced-motion: reduce) {
     .way-card:active:not(:disabled) { transform: none; }
     .map-pack-popover { animation: none; }

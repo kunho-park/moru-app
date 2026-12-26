@@ -73,12 +73,15 @@ impl Wanted {
 #[derive(Debug)]
 pub struct Font {
     pub name: &'static str,
+    #[cfg(feature = "addresses")]
     pub folders: [&'static str; 2],
+    #[cfg(feature = "addresses")]
     pub file: &'static str,
     pub size: usize,
     pub sha256: &'static str,
 }
 
+#[cfg(feature = "addresses")]
 impl Font {
     /// The same file at each, the better one first.
     pub fn addresses(&self) -> [String; 2] {
@@ -87,6 +90,7 @@ impl Font {
 }
 
 /// Folders of one commit or release, so what is in them stays as it is.
+#[cfg(feature = "addresses")]
 mod at {
     // jsDelivr sends files packed, which makes most fonts half as long and
     // fonts of squares a sixth. GitHub sends them as they are.
@@ -180,7 +184,9 @@ macro_rules! fonts {
     ($($id:ident = $name:literal, $folders:path, $file:literal, $size:literal, $sha256:literal;)+) => {$(
         const $id: Font = Font {
             name: $name,
+            #[cfg(feature = "addresses")]
             folders: $folders,
+            #[cfg(feature = "addresses")]
             file: $file,
             size: $size,
             sha256: $sha256,

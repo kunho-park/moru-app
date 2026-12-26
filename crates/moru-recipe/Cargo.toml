@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["addresses"]
+# Where to download each font. A program that gets them from somewhere else
+# leaves this out, so that it has no addresses in it that it never uses.
+addresses = []
+
 [dependencies]
 moru-core = { path = "../moru-core", default-features = false, features = ["pictures"] }
 moru-picture = { path = "../moru-picture", default-features = false }

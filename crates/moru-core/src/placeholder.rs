@@ -163,7 +163,8 @@ pub(crate) fn visible_text(text: &str) -> Cow<'_, str> {
         }
         Regex::new(&joined).expect("visible text pattern compiles")
     });
-    if is_shown_tag(text) {
+    // Most lines have none of what a pattern begins with.
+    if !text.contains(['$', '%', '§', '&', '{', '<', '\\']) || is_shown_tag(text) {
         return Cow::Borrowed(text);
     }
     NOISE.replace_all(text, "")

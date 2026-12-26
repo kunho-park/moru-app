@@ -81,6 +81,19 @@ impl fmt::Display for Flaw {
     }
 }
 
+/// Whether `translated` has every one of `terms`, those its source only seems
+/// to mention too. Of several readings of a name one is enough.
+pub fn says_all(target_locale: &str, translated: &str, terms: &[&TermRule]) -> bool {
+    let shown = plain(translated);
+    terms.iter().all(|rule| {
+        let name = rule.source.to_lowercase();
+        terms
+            .iter()
+            .filter(|other| other.source.to_lowercase() == name)
+            .any(|reading| names::says(target_locale, &shown, &reading.target))
+    })
+}
+
 /// What is wrong with `translated` as far as rules can tell. Both are as a
 /// file has them, codes and all. `terms` are the agreed ones that `source`
 /// mentions; two rules for one source are two meanings, and either will do.

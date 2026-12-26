@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{Attempt, Budget, Meter, Role};
 use crate::finish::ReviewDepth;
 use crate::finish::pass::{Pass, PassRecord};
-use crate::prompt::{Rendering, SpeechLevel, TermStyle};
+use crate::prompt::{Rendering, SpeechLevel, TermStyle, style_directives};
 use crate::rules::{LabelRule, LabelRules};
 use crate::scope::{LeftOut, Scope};
 use crate::terms::{Ledger, LedgerEntry};
@@ -474,6 +474,12 @@ impl JobRecord {
     /// What reads the job's modpack or map again.
     pub fn scanner(&self) -> Scanner {
         Scanner::new(&self.source, &self.target, &[]).with_map_pack(self.map_source().pack)
+    }
+
+    /// What the person set for every line of it.
+    pub fn style(&self) -> String {
+        let options = &self.options;
+        style_directives(&self.target, options.speech_level, options.term_style)
     }
 
     /// A run of the job is under way.

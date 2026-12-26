@@ -391,9 +391,10 @@ impl Workbench {
     }
 }
 
-/// Lines a run of `job` over `scan` would still send.
+/// Lines of `scan` that `job` has no translation of. The memory may have some,
+/// but the job only gets them in a run.
 fn lines_left(job: &JobDir, scan: &Scan) -> Result<usize, String> {
-    let work = Work::left(job, &scan.files, &scan.scenes, false).map_err(detail)?;
+    let work = Work::left(job, &scan.files, &scan.scenes, None, false).map_err(detail)?;
     Ok(work.rows)
 }
 

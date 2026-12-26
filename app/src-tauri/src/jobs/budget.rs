@@ -224,7 +224,12 @@ impl Chains {
             .usd
             .zip(most.usd)
             .map(|((expected, _), (_, most))| (expected, most));
-        self.ask(work.rows, Estimate { usd, ..own }, limit, before)
+        let quote = self.ask(work.rows, Estimate { usd, ..own }, limit, before);
+        Quote {
+            lines: work.rows + work.remembered,
+            remembered: work.remembered,
+            ..quote
+        }
     }
 
     /// The same for `calls`, lines translated again: once each as expected,
@@ -262,6 +267,7 @@ impl Chains {
         let floor = before.open + self.largest_call().max(before.refused);
         Quote {
             lines,
+            remembered: 0,
             pays,
             expected_usd: (pays == Pays::Money && unpriced.is_none()).then_some(expected),
             cap_usd: priced.then(|| cap(limit, before.spent, most, before.reached, floor)),

@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::budget::{Chains, Member};
 use super::order::{Approved, LIMIT_UNHELD, NEEDS_APPROVAL, Order, PRICE_UNSEEN, Was, by_hand};
 use super::plan_use::Meters;
-use super::quotes::Pays;
+use super::quotes::{Pays, installed};
 use super::*;
 use crate::locations::identity::pack_identity;
 use crate::maps::keep_shared;
@@ -600,10 +600,8 @@ impl Run<'_> {
         }
         // A row an earlier version keeps counts as installed, and what is
         // left out does too: their names bind the new rows.
-        let previous = Previous::load(&job.dir)
-            .map_err(detail)?
-            .unwrap_or_default();
-        let installed = (previous.reused() > 0).then(|| previous.as_installed(&scan.files));
+        let previous = Previous::load(&job.dir).map_err(detail)?;
+        let installed = installed(&scan, previous.as_ref());
         let named = installed.as_deref().unwrap_or(&scan.files);
         let Some(glossary) = moru_runtime::prepare_job_glossary_controlled(
             &self.wb.0.data,

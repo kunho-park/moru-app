@@ -961,7 +961,7 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
         &["item.testmod.*"],
     )
     .unwrap();
-    let memory = TmMemory::new(tm, &[]);
+    let memory = TmMemory::new(tm, StaticTerms::default(), "");
     let model = ScriptedModel::new("anthropic/claude-sonnet-4-5", echo);
     let config = LaneConfig {
         pair: pair.clone(),
@@ -999,10 +999,7 @@ async fn memory_hits_skip_the_model_and_reach_the_lock() {
     assert!(!asked.contains(&"Copper Wand".to_owned()));
     // A finished run remembers what it translated.
     assert_eq!(
-        memory
-            .tm()
-            .exact(&pair, "Arcane Stone", memory.glossary_version())
-            .as_deref(),
+        memory.answer(&pair, "", "Arcane Stone").unwrap().as_deref(),
         Some("ko_kr: Arcane Stone")
     );
 
@@ -1064,13 +1061,21 @@ async fn a_second_run_is_answered_by_the_translation_memory() {
     let path = dir.path().join("tm.sqlite3");
     let rules = vec![TermRule::new("Diamond", "다이아몬드", TermOrigin::Vanilla)];
 
-    let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &rules);
+    let memory = TmMemory::new(
+        moru_core::tm::Tm::open(&path).unwrap(),
+        StaticTerms::new(rules.clone()),
+        "",
+    );
     let (first, _) = run_with(&memory, "ko_kr").await;
     assert!(!first.is_empty());
     drop(memory);
 
     // Reopened from disk: every finished entry comes back without a call.
-    let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &rules);
+    let memory = TmMemory::new(
+        moru_core::tm::Tm::open(&path).unwrap(),
+        StaticTerms::new(rules.clone()),
+        "",
+    );
     let (second, outcome) = run_with(&memory, "ko_kr").await;
     assert!(second.is_empty(), "the model was asked again: {second:?}");
     let fresh: Vec<_> = outcome
@@ -1091,11 +1096,20 @@ async fn a_second_run_is_answered_by_the_translation_memory() {
             .all(|e| e.status != EntryStatus::TmHit)
     );
 
-    // A changed glossary invalidates the machine rows written under the old.
-    let changed = vec![TermRule::new("Diamond", "금강석", TermOrigin::Manual)];
-    let memory = TmMemory::new(moru_core::tm::Tm::open(&path).unwrap(), &changed);
+    // A changed name asks again for the rows that have it, and no other.
+    let changed = vec![TermRule::new("Arcane Stone", "비전석", TermOrigin::Manual)];
+    let memory = TmMemory::new(
+        moru_core::tm::Tm::open(&path).unwrap(),
+        StaticTerms::new(changed),
+        "",
+    );
     let (again, _) = run_with(&memory, "ko_kr").await;
-    assert_eq!(again.len(), first.len());
+    let asked: Vec<String> = again.iter().flat_map(|user| requested(user)).collect();
+    assert!(asked.contains(&"Arcane Stone".to_owned()));
+    assert!(
+        asked.iter().all(|text| text.contains("Arcane Stone")),
+        "{asked:?}"
+    );
 }
 
 fn write_lang(dir: &Path, source: &Value, target: &Value) {
@@ -1313,8 +1327,8 @@ async fn installed_targets_win_and_resume_reuses_only_matching_sources() {
         )
         .unwrap();
     let tm = moru_core::tm::Tm::open_in_memory().unwrap();
-    let memory = TmMemory::new(tm, &[]);
-    let version = memory.glossary_version();
+    let memory = TmMemory::new(tm, StaticTerms::default(), "");
+    let version = &memory.version("", old);
     assert!(
         memory
             .tm()
@@ -1389,7 +1403,11 @@ async fn a_reworded_english_model_answer_is_not_graph_context_or_memory() {
         transport: quick_transport(),
         session: "test".to_owned(),
     };
-    let memory = TmMemory::new(moru_core::tm::Tm::open_in_memory().unwrap(), &[]);
+    let memory = TmMemory::new(
+        moru_core::tm::Tm::open_in_memory().unwrap(),
+        StaticTerms::default(),
+        "",
+    );
     let control = JobControl::new();
     let terms = StaticTerms::default();
     let lane = Lane::new(
@@ -1418,12 +1436,7 @@ async fn a_reworded_english_model_answer_is_not_graph_context_or_memory() {
             .iter()
             .any(|error| error.contains("still appears to be in English"))
     );
-    assert_eq!(
-        memory
-            .tm()
-            .exact(&config.pair, "Wrench", memory.glossary_version()),
-        None,
-    );
+    assert_eq!(memory.answer(&config.pair, "", "Wrench").unwrap(), None,);
 }
 
 const FILTER: &str = "$(li)$(#800)'Emi'/$ (or $(#800)\"Emi\"/$) matches the $(item)Drone/$.";
@@ -1549,7 +1562,11 @@ async fn an_answer_the_writer_still_refuses_is_failed_and_never_remembered() {
         ],
         BROKEN,
     );
-    let memory = TmMemory::new(moru_core::tm::Tm::open_in_memory().unwrap(), &[]);
+    let memory = TmMemory::new(
+        moru_core::tm::Tm::open_in_memory().unwrap(),
+        StaticTerms::default(),
+        "",
+    );
     let outcome = run_guide(&files, &model, Some(&memory)).await;
     let [portal, hatch] = outcome.entries.as_slice() else {
         panic!("two pages: {:?}", outcome.entries);
@@ -1565,7 +1582,7 @@ async fn an_answer_the_writer_still_refuses_is_failed_and_never_remembered() {
     assert_eq!(outcome.stats.failed_entries, 1);
     assert_eq!(hatch.status, EntryStatus::Passed);
     let pair = LangPair::new("en_us", "ko_kr");
-    let remembered = |source| memory.tm().exact(&pair, source, memory.glossary_version());
+    let remembered = |source| memory.answer(&pair, "", source).unwrap();
     assert_eq!(remembered(PORTAL), None);
     assert!(remembered(HATCH).is_some());
 
@@ -1608,7 +1625,7 @@ async fn a_memory_the_writer_refuses_is_translated_again_and_a_mendable_one_is_n
         )
         .unwrap();
     }
-    let memory = TmMemory::new(tm, &[]);
+    let memory = TmMemory::new(tm, StaticTerms::default(), "");
     let model = guide_model(
         &[(
             "Portal",

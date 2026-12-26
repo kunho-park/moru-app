@@ -170,7 +170,7 @@ async fn it_is_asked_for_once_written_line_by_line_and_never_asked_for_again() {
     let pack = dir.path().join("pack");
     let files = mill(&pack);
     let mut first = job(dir.path(), "first");
-    let memory = TmMemory::new(Tm::open_in_memory().unwrap(), &[]);
+    let memory = TmMemory::new(Tm::open_in_memory().unwrap(), StaticTerms::default(), "");
     let translator = model(RIGHT);
     let outcome = run(&mut first, &files, &translator, Some(&memory)).await;
     let texts: Vec<String> = requested(&translator).concat();
@@ -301,7 +301,7 @@ async fn one_that_never_comes_right_keeps_every_line_of_its_source() {
     let dir = tempfile::tempdir().unwrap();
     let files = mill(&dir.path().join("pack"));
     let mut job = job(dir.path(), "job");
-    let memory = TmMemory::new(Tm::open_in_memory().unwrap(), &[]);
+    let memory = TmMemory::new(Tm::open_in_memory().unwrap(), StaticTerms::default(), "");
     let translator = model(&[
         (
             ERRAND,

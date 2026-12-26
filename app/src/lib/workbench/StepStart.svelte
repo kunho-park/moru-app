@@ -201,6 +201,9 @@
           {#if start.kept > 0}
             <li><Check size={15} class="ok-text" aria-hidden="true" /><span>{fmt(t.factKept, { n: num.format(start.kept) })}</span></li>
           {/if}
+          {#if start.remembered > 0}
+            <li><Check size={15} class="ok-text" aria-hidden="true" /><span>{fmt(t.factRemembered, { n: num.format(start.remembered) })}</span></li>
+          {/if}
           {#if start.existing > 0}
             <li><Check size={15} class="ok-text" aria-hidden="true" /><span>{fmt(t.factExisting, { n: num.format(start.existing) })}</span></li>
           {/if}

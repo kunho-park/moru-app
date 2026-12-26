@@ -1,8 +1,10 @@
 //! What a run may cost, how long it takes and who pays, for the button that
 //! starts it. The run holds to the same figures ([`super::budget`]).
 
+use moru_translate::TmMemory;
 use moru_translate::budget::Work;
 use moru_translate::previous::Previous;
+use moru_translate::prompt::style_directives;
 
 use super::budget::{Before, Chains, Member};
 use super::order::RunCrew;
@@ -24,8 +26,10 @@ pub(crate) enum Pays {
 /// What a button that starts a run says about it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Quote {
-    /// Lines a translator still gets.
+    /// Lines that still get a translation, and how many of them the memory
+    /// has: those cost nothing.
     pub(crate) lines: usize,
+    pub(crate) remembered: usize,
     pub(crate) pays: Pays,
     /// What going on from here likely costs.
     pub(crate) expected_usd: Option<f64>,
@@ -85,9 +89,16 @@ impl Workbench {
     ) -> Vec<Offer> {
         let settings = self.settings();
         let limit = settings.translation.budget_usd;
-        let mut work = Work::of(&scan.files, &scan.scenes, pair, |file, key, text| {
-            previous.is_some_and(|previous| previous.get(file, key, text).is_some())
-        });
+        let memory = self.remembered(scan, pair, previous, &settings);
+        let mut work = Work::of(
+            &scan.files,
+            &scan.scenes,
+            pair,
+            memory.as_ref(),
+            |file, key, text| {
+                previous.is_some_and(|previous| previous.get(file, key, text).is_some())
+            },
+        );
         work.pictures = self.unread(None, scan);
         let mut offers: Vec<Offer> = Vec::new();
         for preset in Preset::ALL {
@@ -157,8 +168,7 @@ impl Workbench {
                 return Ok(Vec::new());
             }
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
-            let again = reads_again(&job);
-            let mut work = Work::left(&job, &scan.files, &scan.scenes, again).map_err(detail)?;
+            let mut work = this.work_left(&job, &scan, reads_again(&job))?;
             work.pictures = this.unread(Some(&job), &scan);
             let limit = this.settings().translation.budget_usd;
             let before = Before::of(&job);
@@ -200,10 +210,47 @@ impl Workbench {
     ) -> Result<Quote, String> {
         let options = &job.record.options;
         let chains = self.chains(&job.record.model, options)?;
-        let mut work = Work::left(job, &scan.files, &scan.scenes, again).map_err(detail)?;
+        let mut work = self.work_left(job, scan, again)?;
         work.pictures = self.unread(Some(job), scan);
         let limit = self.settings().translation.budget_usd;
         Ok(chains.quote(&work, options, limit, &Before::of(job)))
+    }
+
+    /// What is left of `job` in `scan`, without its pictures.
+    pub(super) fn work_left(&self, job: &JobDir, scan: &Scan, again: bool) -> Result<Work, String> {
+        let previous = Previous::load(&job.dir).map_err(detail)?;
+        let installed = installed(scan, previous.as_ref());
+        let names = installed.as_deref().unwrap_or(&scan.files);
+        let memory = moru_runtime::job_memory(&self.0.data, job, names.iter().chain(&scan.left))?;
+        Work::left(job, &scan.files, &scan.scenes, memory.as_ref(), again).map_err(detail)
+    }
+
+    /// The memory as a run over `scan` would ask it. Unreadable, it answers
+    /// nothing: the run says why.
+    fn remembered(
+        &self,
+        scan: &Scan,
+        pair: &LangPair,
+        previous: Option<&Previous>,
+        settings: &Settings,
+    ) -> Option<TmMemory> {
+        let options = &settings.translation;
+        if options.no_tm {
+            return None;
+        }
+        let installed = installed(scan, previous);
+        let names = installed.as_deref().unwrap_or(&scan.files);
+        let style = style_directives(&pair.target, options.speech_level, options.term_style);
+        moru_runtime::pack_memory(
+            &self.0.data,
+            pair,
+            scan.version.as_deref(),
+            &style,
+            names.iter().chain(&scan.left),
+        )
+        .map_err(|error| moru_core::warn!("a quote without the memory: {error}"))
+        .ok()
+        .flatten()
     }
 
     /// Pictures of `scan` a run would have to look at.
@@ -211,6 +258,13 @@ impl Workbench {
         let store = moru_runtime::pictures::readings_dir(&self.0.data);
         moru_translate::pictures::unread(job, &scan.pictures, Some(&store))
     }
+}
+
+/// The files of `scan` with what an earlier version keeps installed, as a run
+/// sees them: their names bind the other lines.
+pub(super) fn installed(scan: &Scan, previous: Option<&Previous>) -> Option<Vec<LaneFile>> {
+    let previous = previous.filter(|previous| previous.reused() > 0)?;
+    Some(previous.as_installed(&scan.files))
 }
 
 pub(super) fn pays_for(model: &moru_llm::Model) -> Pays {

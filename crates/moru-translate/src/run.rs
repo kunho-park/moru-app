@@ -194,7 +194,7 @@ pub async fn run_job_with_terms(
 
 /// A job's glossary as a run starts with it.
 pub enum JobGlossary {
-    /// What an earlier run of the job saved, verbatim: its memory key.
+    /// What an earlier run of the job saved, verbatim.
     Saved(RunGlossary),
     /// A fresh job's: the person's, the game's and the pack's own terms,
     /// not saved until its curation adds what it decided.
@@ -205,9 +205,14 @@ pub enum JobGlossary {
 }
 
 impl JobGlossary {
+    pub fn terms(&self) -> &RunGlossary {
+        match self {
+            JobGlossary::Saved(terms) | JobGlossary::Fresh { terms, .. } => terms,
+        }
+    }
+
     /// The glossary the job's lines are held to, saved with it: a fresh one
-    /// takes in what curation decided, and from here on its fingerprint keys
-    /// the job's memory. `None` when stopped.
+    /// takes in what curation decided. `None` when stopped.
     pub fn keep(
         self,
         job: &JobDir,
@@ -350,6 +355,7 @@ pub async fn run_whole_job(
     run: WholeRun<'_>,
     crew: Crew<'_>,
 ) -> Result<LaneOutcome, JobError> {
+    let style = job.record.style();
     let source = Source {
         files: run.files,
         scenes: run.scenes,
@@ -357,9 +363,11 @@ pub async fn run_whole_job(
         pack: run.pack,
         again: run.again,
         words: Words::Job {
+            memory: run
+                .memory
+                .map(|tm| TmMemory::new(tm, run.glossary.terms().index().clone(), &style)),
             glossary: run.glossary,
             store: run.store,
-            memory: run.memory,
         },
     };
     pipeline(job, source, crew, run.control, run.events, run.transport).await
@@ -394,12 +402,11 @@ enum Words<'a> {
         terms: &'a dyn TermSource,
         memory: Option<&'a TmMemory>,
     },
-    /// Settled on the way: curation adds to the glossary, and the glossary
-    /// keys the memory.
+    /// Settled on the way: curation adds to the glossary.
     Job {
         glossary: JobGlossary,
         store: Option<&'a GlossaryStore>,
-        memory: Option<Tm>,
+        memory: Option<TmMemory>,
     },
 }
 
@@ -715,10 +722,10 @@ impl Stages<'_> {
         // Nor about one the memory answers.
         let remembered = match &words {
             Words::Job {
-                glossary: JobGlossary::Fresh { terms, .. },
+                glossary: JobGlossary::Fresh { .. },
                 memory: Some(memory),
                 ..
-            } if wanted => self.remembered(open, terms, memory),
+            } if wanted => self.remembered(open, memory),
             _ => None,
         };
         let open = remembered.as_deref().unwrap_or(open);
@@ -757,17 +764,10 @@ impl Stages<'_> {
                     return Ok(stopped(self.asked_to_stop()));
                 };
                 glossary = kept;
-                keyed = match memory {
-                    None => None,
-                    Some(memory) => {
-                        (self.events)(&preparing("memory"));
-                        let Some(memory) = TmMemory::new_controlled(memory, glossary.rules(), stop)
-                        else {
-                            return Ok(stopped(self.asked_to_stop()));
-                        };
-                        Some(memory)
-                    }
-                };
+                keyed = memory.map(|memory| {
+                    (self.events)(&preparing("memory"));
+                    memory.with_terms(glossary.index().clone())
+                });
                 (&glossary, keyed.as_ref())
             }
         };
@@ -851,22 +851,17 @@ impl Stages<'_> {
         pictures::read(&self.job, run).await
     }
 
-    /// `files` with the lines the memory answers under `terms` as installed;
-    /// `None` when it answers none.
-    fn remembered(
-        &self,
-        files: &[LaneFile],
-        terms: &RunGlossary,
-        memory: &Tm,
-    ) -> Option<Vec<LaneFile>> {
-        let version = glossary_version(terms.rules());
+    /// `files` with the lines the memory answers as installed; `None` when it
+    /// answers none.
+    fn remembered(&self, files: &[LaneFile], memory: &TmMemory) -> Option<Vec<LaneFile>> {
+        let pair = LangPair::new(&self.job.record.source, &self.job.record.target);
         let answers: Vec<Entries> = files
             .iter()
             .map(|file| {
                 let open = file.source.iter();
                 let open = open.filter(|(key, _)| !file.existing.contains_key(*key));
                 let open = open.map(|(key, text)| (key.as_str(), text.as_str()));
-                memory.lookup_many(&terms.pair, open, &version)
+                memory.hits(&pair, open)
             })
             .collect::<Result<_, _>>()
             .ok()?;

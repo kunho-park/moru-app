@@ -226,6 +226,17 @@ impl IndexedTerms {
         compiled.select(&self.rules, texts, &stop)
     }
 
+    /// The rules that `text`, the row of `key`, mentions.
+    pub fn rules_in(&self, key: &str, text: &str) -> Vec<&TermRule> {
+        let go_on = || false;
+        self.compiled(&go_on)
+            .and_then(|compiled| compiled.picked(&self.rules, [(key, text)], &go_on))
+            .expect("not stopped")
+            .into_iter()
+            .map(|id| &self.rules[id])
+            .collect()
+    }
+
     /// A graph binding is a fallback for an installed name. A surface with
     /// an unscoped reading can veto it directly. For scoped homographs only
     /// reserve the aliases of rules that actually win for a key in this pack.
@@ -417,8 +428,18 @@ impl Compiled {
         texts: impl IntoIterator<Item = (K, V)>,
         stop: &impl Fn() -> bool,
     ) -> Option<Vec<TermRule>> {
+        let picked = self.picked(rules, texts, stop)?;
+        Some(picked.into_iter().map(|id| rules[id].clone()).collect())
+    }
+
+    fn picked<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        rules: &[TermRule],
+        texts: impl IntoIterator<Item = (K, V)>,
+        stop: &impl Fn() -> bool,
+    ) -> Option<BTreeSet<usize>> {
         if self.groups.is_empty() {
-            return Some(Vec::new());
+            return Some(BTreeSet::new());
         }
         // One text of a line per row: no name has a line break, so none is
         // found across two rows.
@@ -473,7 +494,7 @@ impl Compiled {
                 }
             }
         }
-        Some(selected.into_iter().map(|id| rules[id].clone()).collect())
+        Some(selected)
     }
 }
 

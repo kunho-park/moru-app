@@ -174,8 +174,15 @@ pub struct Inputs<'a> {
 /// What the run is expected to take, for the person who waits for it and
 /// pays.
 pub fn expect(job: &JobDir, inputs: &Inputs<'_>) -> Result<Estimate, String> {
-    let mut work =
-        Work::left(job, inputs.files, inputs.scenes, inputs.again).map_err(|e| e.to_string())?;
+    let memory = moru_runtime::job_memory(inputs.data, job, inputs.files)?;
+    let mut work = Work::left(
+        job,
+        inputs.files,
+        inputs.scenes,
+        memory.as_ref(),
+        inputs.again,
+    )
+    .map_err(|e| e.to_string())?;
     let Pictures { drawn, store } = inputs.pictures;
     work.pictures = moru_translate::pictures::unread(Some(job), drawn, store);
     let options = &job.record.options;

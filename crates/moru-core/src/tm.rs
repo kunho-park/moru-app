@@ -1,11 +1,11 @@
 //! Translation memory: an exact-match cache in one SQLite file. A hit skips
 //! the model call entirely.
 //!
-//! Rows are keyed by language pair, glossary version and source text, so an
-//! en_us → ko_kr memory never answers a de_de → ko_kr lookup, and a glossary
-//! change (a new fingerprint) invalidates machine rows written under the old
-//! one. Community and hand-made rows sit under [`SHARED_VERSION`] and are
-//! consulted on every lookup.
+//! Rows are keyed by language pair, source text and a version, so an en_us →
+//! ko_kr memory never answers a de_de → ko_kr lookup. A machine row's version
+//! says how the text was asked for and which agreed names it mentions; who
+//! writes and reads them decides what it is made of. Community and hand-made
+//! rows sit under [`SHARED_VERSION`] and are consulted on every lookup.
 //!
 //! Precedence per entry: a human's row beats a machine row valid under this
 //! run's glossary, which beats a community row approved against no local
@@ -180,6 +180,21 @@ fn decode_scope(stored: &str) -> Vec<&str> {
     }
 }
 
+/// A row selected as translation, scope, origin and version.
+fn read_row(row: &rusqlite::Row<'_>, source: String) -> rusqlite::Result<TmRow> {
+    let scope: String = row.get(1)?;
+    Ok(TmRow {
+        source,
+        target: row.get(0)?,
+        key_scope: decode_scope(&scope)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        origin: row.get(2)?,
+        glossary_version: row.get(3)?,
+    })
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -211,6 +226,17 @@ pub struct TmRow {
     pub origin: String,
     #[serde(default = "default_import_version")]
     pub glossary_version: String,
+}
+
+impl TmRow {
+    /// Which of several rows is served: the highest.
+    pub fn rank(&self) -> u8 {
+        origin_rank(&self.origin)
+    }
+
+    pub fn covers(&self, key: &str) -> bool {
+        key_scope_covers(&self.key_scope, key)
+    }
 }
 
 fn default_import_origin() -> String {
@@ -370,35 +396,48 @@ impl Tm {
             .shift_remove(key))
     }
 
-    /// Where the row that says `translated` for `source` came from, one under
-    /// `glossary_version` before a shared one; `None` without such a row.
-    pub fn origin_of(
+    /// What there is for `source`, the oldest first: the shared rows, and
+    /// those whose version begins with `made`.
+    pub fn rows_of(
         &self,
         pair: &LangPair,
         source: &str,
-        translated: &str,
-        glossary_version: &str,
-    ) -> Result<Option<String>, TmError> {
+        made: &str,
+    ) -> Result<Vec<TmRow>, TmError> {
         let conn = self.conn();
         let mut select = conn.prepare_cached(
-            "SELECT origin FROM tm_entries
+            "SELECT translated_text, key_scope, origin, glossary_version FROM tm_entries
              WHERE source_lang = ?1 AND target_lang = ?2 AND source_text = ?3
-               AND glossary_version IN (?4, ?5) AND translated_text = ?6
-             ORDER BY glossary_version = ?5 LIMIT 1",
+               AND (glossary_version = ?4 OR substr(glossary_version, 1, length(?5)) = ?5)
+             ORDER BY updated_at",
         )?;
-        Ok(select
-            .query_row(
-                params![
-                    pair.source,
-                    pair.target,
-                    source,
-                    glossary_version,
-                    SHARED_VERSION,
-                    translated
-                ],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let mut rows = select
+            .query_map(
+                params![pair.source, pair.target, source, SHARED_VERSION, made],
+                |row| read_row(row, source.to_owned()),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.retain(|row| is_cacheable_pair(&pair.target, source, &row.target));
+        Ok(rows)
+    }
+
+    /// Whether there is a row of `pair` at all.
+    pub fn knows(&self, pair: &LangPair) -> Result<bool, TmError> {
+        let conn = self.conn();
+        let mut select = conn.prepare_cached(
+            "SELECT 1 FROM tm_entries WHERE source_lang = ?1 AND target_lang = ?2 LIMIT 1",
+        )?;
+        Ok(select.exists([&pair.source, &pair.target])?)
+    }
+
+    /// Rows of the version `from` are of the version `to` from now on, those
+    /// aside that have one there. Returns how many.
+    pub fn move_version(&self, pair: &LangPair, from: &str, to: &str) -> Result<usize, TmError> {
+        Ok(self.conn().execute(
+            "UPDATE OR IGNORE tm_entries SET glossary_version = ?4
+             WHERE source_lang = ?1 AND target_lang = ?2 AND glossary_version = ?3",
+            [&pair.source, &pair.target, from, to],
+        )?)
     }
 
     /// Exact match for `source` with no lang key, failures read as a miss —
@@ -463,11 +502,33 @@ impl Tm {
         T: AsRef<str>,
         P: AsRef<str>,
     {
-        let mut rows: IndexMap<String, String> = IndexMap::new();
-        for (source, translated) in items {
+        let items = items
+            .into_iter()
+            .map(|(source, translated)| (source, translated, glossary_version));
+        self.store_each(pair, items, origin, key_scope)
+    }
+
+    /// [`Tm::store_many`] with a version for each of `items` (`source,
+    /// translated, version`).
+    pub fn store_each<S, T, G, P>(
+        &self,
+        pair: &LangPair,
+        items: impl IntoIterator<Item = (S, T, G)>,
+        origin: &str,
+        key_scope: &[P],
+    ) -> Result<usize, TmError>
+    where
+        S: AsRef<str>,
+        T: AsRef<str>,
+        G: AsRef<str>,
+        P: AsRef<str>,
+    {
+        let mut rows: IndexMap<(String, String), String> = IndexMap::new();
+        for (source, translated, version) in items {
             let (source, translated) = (source.as_ref(), translated.as_ref());
             if is_cacheable_pair(&pair.target, source, translated) {
-                rows.insert(source.to_owned(), translated.to_owned());
+                let row = (source.to_owned(), version.as_ref().to_owned());
+                rows.insert(row, translated.to_owned());
             }
         }
         if rows.is_empty() {
@@ -479,11 +540,11 @@ impl Tm {
         let tx = conn.transaction()?;
         {
             let mut upsert = tx.prepare_cached(UPSERT)?;
-            for (source, translated) in &rows {
+            for ((source, version), translated) in &rows {
                 upsert.execute(params![
                     pair.source,
                     pair.target,
-                    glossary_version,
+                    version,
                     source,
                     translated,
                     origin,
@@ -580,22 +641,12 @@ impl Tm {
     pub fn export(&self, pair: &LangPair) -> Result<Vec<TmRow>, TmError> {
         let conn = self.conn();
         let mut select = conn.prepare(
-            "SELECT source_text, translated_text, key_scope, origin, glossary_version FROM tm_entries
+            "SELECT translated_text, key_scope, origin, glossary_version, source_text FROM tm_entries
              WHERE source_lang = ?1 AND target_lang = ?2 ORDER BY source_text, glossary_version",
         )?;
         let rows = select
             .query_map(params![pair.source, pair.target], |row| {
-                let scope: String = row.get(2)?;
-                Ok(TmRow {
-                    source: row.get(0)?,
-                    target: row.get(1)?,
-                    key_scope: decode_scope(&scope)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                    origin: row.get(3)?,
-                    glossary_version: row.get(4)?,
-                })
+                read_row(row, row.get(4)?)
             })?
             .collect::<Result<_, _>>()?;
         Ok(rows)

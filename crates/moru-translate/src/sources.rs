@@ -4,8 +4,11 @@ use moru_core::batching::Entries;
 pub use moru_core::glossary::filter::IndexedTerms as StaticTerms;
 use moru_core::glossary::harvest::{Harvest, translated_term};
 use moru_core::glossary::store::RunGlossary;
-use moru_core::glossary::{LangPair, TermRule};
-use moru_core::tm::{LOCAL_ORIGIN, MANUAL_ORIGIN, REVIEWED_ORIGIN, Tm};
+use moru_core::glossary::{LangPair, TermOrigin, TermRule};
+use moru_core::quality::says_all;
+use moru_core::tm::{
+    LOCAL_ORIGIN, MANUAL_ORIGIN, REVIEWED_ORIGIN, SHARED_VERSION, Tm, TmError, TmRow,
+};
 use sha2::{Digest, Sha256};
 
 /// Only unanimous name translations in the installed pack become bindings.
@@ -88,18 +91,10 @@ impl TermSource for RunGlossary {
 /// text back that today's prompts and checks would not have made.
 const TRANSLATED_BY: &str = "scenes 1";
 
-/// The run glossary's fingerprint, the memory's `glossary_version`: a
-/// glossary change invalidates the machine rows written under the old one.
+/// The fingerprint of a whole glossary, as `moru.lock` has it.
 pub fn glossary_version(rules: &[TermRule]) -> String {
-    glossary_version_controlled(rules, || false).expect("not stopped")
-}
-
-fn glossary_version_controlled(rules: &[TermRule], stop: impl Fn() -> bool) -> Option<String> {
     let mut lines = Vec::with_capacity(rules.len());
     for rule in rules {
-        if stop() {
-            return None;
-        }
         let mut aliases: Vec<&str> = std::iter::once(rule.source.as_str())
             .chain(rule.aliases.iter().map(String::as_str))
             .collect();
@@ -117,97 +112,176 @@ fn glossary_version_controlled(rules: &[TermRule], stop: impl Fn() -> bool) -> O
         lines.push(line);
     }
     lines.sort_unstable();
+    fingerprint(TRANSLATED_BY, &lines)
+}
+
+fn fingerprint(first: &str, lines: &[String]) -> String {
     let mut digest = Sha256::new();
-    digest.update(TRANSLATED_BY);
+    digest.update(first);
     for (i, line) in lines.iter().enumerate() {
-        if stop() {
-            return None;
-        }
         if i != 0 {
             digest.update(b"\x1e");
         }
         digest.update(line);
     }
     let hash = digest.finalize();
-    Some(format!(
+    format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         hash[0], hash[1], hash[2], hash[3], hash[4], hash[5]
-    ))
+    )
 }
 
-/// The SQLite translation memory under one run's glossary version.
+/// The translation memory as one run uses it.
+///
+/// A line is remembered under how it was asked for, which is one for the
+/// whole job, and under the names of the glossary that it mentions. Another
+/// job with the same names in it finds it whatever else its glossary has.
+/// With other names the line still answers when it says all of them.
 #[derive(Debug)]
 pub struct TmMemory {
     tm: Tm,
-    glossary_version: String,
+    terms: StaticTerms,
+    /// How every version of this job begins.
+    asked: String,
 }
 
+/// Ends the version of a line that has a name the person decided: once it is
+/// taken back, the line is no good.
+pub const PERSONS: char = '!';
+
 impl TmMemory {
-    /// `rules`: the run's base glossary, before this run's own bindings.
-    pub fn new(tm: Tm, rules: &[TermRule]) -> Self {
-        Self::new_controlled(tm, rules, || false).expect("not stopped")
-    }
-
-    pub fn new_controlled(tm: Tm, rules: &[TermRule], stop: impl Fn() -> bool) -> Option<Self> {
-        Some(TmMemory {
+    /// `terms`: the run's glossary, without this run's own bindings.
+    /// `style`: what the person set for the whole job
+    /// ([`crate::prompt::style_directives`]).
+    pub fn new(tm: Tm, terms: StaticTerms, style: &str) -> Self {
+        TmMemory {
             tm,
-            glossary_version: glossary_version_controlled(rules, stop)?,
-        })
+            terms,
+            asked: asked(style),
+        }
     }
 
-    pub fn glossary_version(&self) -> &str {
-        &self.glossary_version
+    /// The same for a glossary that has grown.
+    pub(crate) fn with_terms(self, terms: StaticTerms) -> Self {
+        TmMemory { terms, ..self }
     }
 
     pub fn tm(&self) -> &Tm {
         &self.tm
     }
+
+    /// What the row `source` of `key` is remembered under.
+    pub fn version(&self, key: &str, source: &str) -> String {
+        self.version_of(&self.terms.rules_in(key, source))
+    }
+
+    fn version_of(&self, rules: &[&TermRule]) -> String {
+        let mut names: Vec<String> = rules
+            .iter()
+            .map(|rule| format!("{}={}", rule.source.to_lowercase(), rule.target))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut version = format!("{}{}", self.asked, fingerprint("", &names));
+        if rules.iter().any(|rule| rule.origin == TermOrigin::Manual) {
+            version.push(PERSONS);
+        }
+        version
+    }
+
+    /// The translation of `source` as the row of `key`.
+    pub fn answer(
+        &self,
+        pair: &LangPair,
+        key: &str,
+        source: &str,
+    ) -> Result<Option<String>, TmError> {
+        let mut rows = self.tm.rows_of(pair, source, &self.asked)?;
+        rows.retain(|row| row.covers(key));
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let rules = self.terms.rules_in(key, source);
+        let version = self.version_of(&rules);
+        // An equal rank is the job's own row's, and then the newest one's.
+        let of_job = |row: &TmRow| {
+            if row.glossary_version == SHARED_VERSION {
+                Some(0)
+            } else if row.glossary_version == version {
+                Some(2)
+            } else {
+                let holds = !row.glossary_version.ends_with(PERSONS)
+                    && says_all(&pair.target, &row.target, &rules);
+                holds.then_some(1)
+            }
+        };
+        let best = rows
+            .into_iter()
+            .filter_map(|row| Some(((row.rank(), of_job(&row)?), row)))
+            .max_by_key(|(rank, _)| *rank);
+        Ok(best.map(|(_, row)| row.target))
+    }
+
+    /// The rows among `entries` (`key, source`) it has a translation of.
     pub(crate) fn hits<'a>(
         &self,
         pair: &LangPair,
         entries: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<Entries, moru_core::tm::TmError> {
-        self.tm.lookup_many(pair, entries, &self.glossary_version)
+    ) -> Result<Entries, TmError> {
+        entries
+            .filter_map(|(key, source)| {
+                let found = self.answer(pair, key, source).transpose()?;
+                Some(found.map(|text| (key.to_owned(), text)))
+            })
+            .collect()
     }
 
+    /// Keep `translations` (`key, source, translated`) for the next job.
     pub(crate) fn remember<'a>(
         &self,
         pair: &LangPair,
-        translations: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<usize, moru_core::tm::TmError> {
-        self.tm.store_many(
-            pair,
-            translations,
-            &self.glossary_version,
-            LOCAL_ORIGIN,
-            &[] as &[&str],
-        )
+        translations: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Result<usize, TmError> {
+        self.keep(pair, translations, LOCAL_ORIGIN)
     }
 
     /// [`TmMemory::remember`] for translations a reviewer read.
     pub(crate) fn remember_reviewed<'a>(
         &self,
         pair: &LangPair,
-        translations: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<usize, moru_core::tm::TmError> {
-        self.tm.store_many(
-            pair,
-            translations,
-            &self.glossary_version,
-            REVIEWED_ORIGIN,
-            &[] as &[&str],
-        )
+        translations: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Result<usize, TmError> {
+        self.keep(pair, translations, REVIEWED_ORIGIN)
+    }
+
+    fn keep<'a>(
+        &self,
+        pair: &LangPair,
+        translations: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+        origin: &str,
+    ) -> Result<usize, TmError> {
+        let rows =
+            translations.map(|(key, source, text)| (source, text, self.version(key, source)));
+        self.tm.store_each(pair, rows, origin, &[] as &[&str])
     }
 
     /// Whether `translated` was read by a reviewer when it was stored, or
     /// written by a person. An unreadable memory remembers nothing.
     pub(crate) fn is_reviewed(&self, pair: &LangPair, source: &str, translated: &str) -> bool {
-        self.tm
-            .origin_of(pair, source, translated, &self.glossary_version)
-            .is_ok_and(|origin| {
-                origin.is_some_and(|origin| origin == REVIEWED_ORIGIN || origin == MANUAL_ORIGIN)
-            })
+        let read = |row: &TmRow| {
+            row.target == translated
+                && (row.origin == REVIEWED_ORIGIN || row.origin == MANUAL_ORIGIN)
+        };
+        let rows = self.tm.rows_of(pair, source, &self.asked);
+        rows.is_ok_and(|rows| rows.iter().any(read))
     }
+}
+
+/// How every version of a job with `style` begins.
+pub fn asked(style: &str) -> String {
+    let mut begins = fingerprint(TRANSLATED_BY, &[style.to_owned()]);
+    begins.push('.');
+    begins
 }
 
 /// The rule `index` gives `term` as a whole at `key`: the per-key selection

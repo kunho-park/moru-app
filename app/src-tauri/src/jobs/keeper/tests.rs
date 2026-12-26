@@ -500,6 +500,7 @@ async fn a_reached_cap_waits_for_a_new_one() {
 fn a_run_holds_to_the_cap_that_was_shown_whatever_it_costs_now() {
     let quote = |cap_usd: Option<f64>, unknown: bool| Quote {
         lines: 10,
+        remembered: 0,
         pays: if cap_usd.is_some() {
             Pays::Money
         } else {

@@ -193,6 +193,9 @@ const words = {
   switchPackPicturesMeta: ['최대 {n}장 확인', 'Check up to {n}', '最大 {n} 枚を確認', '最多检查 {n} 张'],
   switchPackPicturesOffMeta: ['최대 {n}장 · 제외', 'Up to {n} · Left out', '最大 {n} 枚 · 除外', '最多 {n} 张 · 已排除'],
   switchPackPicturesBlindMeta: ['지금 AI는 그림을 못 봐요 · 최대 {n}장 원문 유지', 'This AI can’t see pictures · Up to {n} stay original', '今の AI は画像を見られません · 最大 {n} 枚は原文のまま', '当前 AI 无法查看图片 · 最多 {n} 张保留原文'],
+  picturesReaderLine: ['{reader} 읽어요', 'Read by {reader}', '{reader} が読み取り', '由 {reader} 读取'],
+  picturesReaderSuggest: ['{reader} 읽어요 · {better} 권장', 'Read by {reader} · {better} recommended', '{reader} が読み取り · {better} 推奨', '由 {reader} 读取 · 推荐 {better}'],
+  picturesReaderSwitch: ['바꾸기', 'Switch', '変更', '切换'],
   detailsBtn: ['자세히', 'Details', 'くわしく', '详细设置'],
   detailSheetTitle: ['번역 자세히 설정', 'Translation details', '翻訳のくわしい設定', '详细翻译设置'],
   detailCostSection: ['예상 비용 · 상한', 'Estimated cost & cap', '予想費用・上限', '预估费用与上限'],
@@ -508,23 +511,32 @@ export function fmt(template: string, vars: Record<string, string | number>): st
   });
 }
 
-/** Whether `name`, the way Koreans read it, ends in a consonant other than ㄹ. */
-function closes(name: string): boolean {
+/** Whether `name`, the way Koreans read it, ends in a consonant (including ㄹ when `includeRieul` is true). */
+function hasBatchim(name: string, includeRieul: boolean): boolean {
   const word = /[\p{L}\p{N}]+(?=[^\p{L}\p{N}]*$)/u.exec(name)?.[0] ?? '';
   const end = word.at(-1) ?? '';
   const syllable = end.charCodeAt(0) - 0xac00;
-  if (syllable >= 0 && syllable <= 0xd7a3 - 0xac00) return ![0, 8].includes(syllable % 28);
-  // 영, 삼, 육.
-  if (/\d/.test(end)) return '036'.includes(end);
-  // Spelled out, only M and N do: 엠, 엔.
-  if (/[A-Z]{2}$/.test(word)) return 'MN'.includes(end);
-  // 그록, 소넷 and 클로드 팀 do; 딥시크, 스파크 and 스카우트 end in a vowel of their own.
+  if (syllable >= 0 && syllable <= 0xd7a3 - 0xac00) {
+    const jong = syllable % 28;
+    return includeRieul ? jong !== 0 : jong !== 0 && jong !== 8;
+  }
+  // 영, 일, 삼, 육, 칠, 팔 (일·칠·팔 end in ㄹ).
+  if (/\d/.test(end)) return (includeRieul ? '013678' : '036').includes(end);
+  // Spelled out: 엘, 엠, 엔, 알 (엘·알 end in ㄹ).
+  if (/[A-Z]{2}$/.test(word)) return (includeRieul ? 'LMNR' : 'MN').includes(end);
+  // Sol, Mistral, Google end in ㄹ; 그록, 소넷, 팀 end in other consonants.
+  if (includeRieul && /(?:l|[bcdfghjklmnpqrstvwxyz]le)$/i.test(word)) return true;
   return /(?:[mn]|ng|(?:^|[^aeiou])[aeiouy](?:[kptb]|ck))$/i.test(word);
 }
 
 /** `name` with 로 or 으로 after it in Korean; the other languages need nothing. */
 export function withInstrument(name: string, locale: Locale): string {
-  return locale === 'ko' && name ? `${name}${closes(name) ? '으로' : '로'}` : name;
+  return locale === 'ko' && name ? `${name}${hasBatchim(name, false) ? '으로' : '로'}` : name;
+}
+
+/** `name` with 이 or 가 after it in Korean; the other languages need nothing. */
+export function withSubject(name: string, locale: Locale): string {
+  return locale === 'ko' && name ? `${name}${hasBatchim(name, true) ? '이' : '가'}` : name;
 }
 
 export function stageLabel(id: StageId, t: FlowCopy): string {

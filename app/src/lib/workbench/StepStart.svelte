@@ -2,7 +2,7 @@
   import { Check, ChevronRight, CircleAlert, Clock, LoaderCircle, Map as MapIcon, Package, Search, SlidersHorizontal, TriangleAlert, X } from '@lucide/svelte';
   import { copy as baseCopy, gameLocales } from './copy';
   import type { Flow } from './flow';
-  import { flowCopy, fmt, kindLabel, problemText } from './flowCopy';
+  import { flowCopy, fmt, kindLabel, problemText, withSubject } from './flowCopy';
   import { price, usd } from './flowFigures';
   import { activeOfferCost, chosenOffer, formatOfferPrice, formatOfferTime, startActionInfo } from './flowView';
   import type { Locale, MapWay, SpeechLevel, TermStyle } from './ipc';
@@ -11,6 +11,7 @@
   import { mapSources, mapStayItems, mapStayTail, unreadableChunks } from './mapCopy';
   import { modal } from './focus';
   import PackAvatar from './PackAvatar.svelte';
+  import { readableModelName } from './providers';
   import RawError from './RawError.svelte';
   import ZipNote from './ZipNote.svelte';
   import { kindRows, mapWayOf, pickKind, pickPictures, pickUnit, pickWay, picturesLeftOut, unitName, unitRows } from './scope';
@@ -70,6 +71,10 @@
         ? fmt(picturesOn ? t.switchPicturesMeta : t.switchPicturesOffMeta, { n: num.format(pictureCount) })
         : fmt(picturesOn ? t.switchPackPicturesMeta : t.switchPackPicturesOffMeta, { n: num.format(pictureCount) }),
   );
+  let pictureReader = $derived(!picturesBlind && picturesOn ? (offer?.models.pictures || '') : '');
+  let betterReader = $derived(pictureReader && offer?.betterReader ? offer.betterReader : null);
+  let readerName = $derived(pictureReader ? readableModelName(pictureReader) : '');
+  let betterName = $derived(betterReader ? readableModelName(betterReader) : '');
 
   function langLabel(code: string): string {
     return Object.hasOwn(gameLocales, code) ? langNames.of(gameLocales[code]!) ?? code : code;
@@ -428,6 +433,24 @@
                       {#if onOpenAiSettings}
                         <button type="button" class="quiet-link blind-ai-link" onclick={() => onOpenAiSettings()}>
                           {t.ctaChangeAi}
+                        </button>
+                      {/if}
+                    </span>
+                  {:else if readerName}
+                    <span class="reader-hint">
+                      <span>
+                        {betterName
+                          ? fmt(t.picturesReaderSuggest, { reader: withSubject(readerName, locale), better: betterName })
+                          : fmt(t.picturesReaderLine, { reader: withSubject(readerName, locale) })}
+                      </span>
+                      {#if betterReader && flow.setPicturesModel}
+                        <button
+                          type="button"
+                          class="quiet-link blind-ai-link"
+                          disabled={start.blocked === 'counting' || start.blocked === 'starting'}
+                          onclick={() => void flow.setPicturesModel?.(betterReader)}
+                        >
+                          {t.picturesReaderSwitch}
                         </button>
                       {/if}
                     </span>
@@ -847,7 +870,8 @@
   .switch-row.is-blind .switch-label { color: var(--fg-muted); }
   .switch-row.is-blind .switch-meta { color: var(--warn); }
   .switch-row.is-blind .switch-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .blind-hint {
+  .blind-hint,
+  .reader-hint {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;

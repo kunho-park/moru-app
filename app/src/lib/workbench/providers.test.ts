@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Model } from './ipc';
-import { billingPage, canAssignModel, recommendedFirst, recommendedFor, roleUse } from './providers';
+import { billingPage, canAssignModel, readableModelName, recommendedFirst, recommendedFor, roleUse } from './providers';
 
 test('an account’s role assignments require the exact ID in its own list', () => {
   for (const plan of ['chatgpt', 'openai-codex', 'claude-code']) {
@@ -39,4 +39,12 @@ test('the suggested model comes first and the rest keep their order', () => {
   // No suggestion for the role, or from the provider: nothing moves.
   expect(recommendedFirst(models, roleUse('terms_model'))).toBe(models);
   expect(recommendedFirst(models, roleUse('review_model'))).toBe(models);
+});
+
+test('readableModelName formats model slugs into concise names', () => {
+  expect(readableModelName('openai-codex/gpt-6-luna')).toBe('GPT-6 Luna');
+  expect(readableModelName('openai-codex/gpt-6-sol')).toBe('GPT-6 Sol');
+  expect(readableModelName('openrouter/google/gemini-2.5-flash')).toBe('Gemini 2.5 Flash');
+  expect(readableModelName('anthropic/claude-sonnet-4-5')).toBe('Claude Sonnet 4.5');
+  expect(readableModelName('openai/gpt-6-sol', { name: 'GPT-6 Sol' })).toBe('GPT-6 Sol');
 });

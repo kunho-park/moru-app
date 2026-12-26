@@ -1388,7 +1388,7 @@ export function jobName(job: Job): string { return job.display_name ?? job.insta
 /** What a check's prices count besides the pack and pair: who does the work, at which level, and how much is reviewed. */
 function estimateModels(settings: Settings | null): string {
   if (!settings) return '';
-  const { ai, review, translate_model, terms_model, review_model, review_merge_model, model_efforts: levels, fallbacks, translation } = settings;
+  const { ai, review, translate_model, terms_model, pictures_model = '', review_model, review_merge_model, model_efforts: levels, fallbacks, translation } = settings;
   return JSON.stringify([ai, review, fallbacks, translation.curate_terms, translation.term_questions, translation.budget_usd,
-    ...[translate_model, terms_model, review_model, review_merge_model].flatMap(model => [model, levels[model]])]);
+    ...[translate_model, terms_model, pictures_model, review_model, review_merge_model].flatMap(model => [model, levels[model]])]);
 }

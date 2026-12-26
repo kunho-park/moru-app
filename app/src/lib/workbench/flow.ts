@@ -151,11 +151,13 @@ export type Offer = {
   minutes: Range | null;
   cost: Cost;
   /** `provider/model` by what it does. */
-  models: { translate: string; terms: string; review: string; merge: string };
+  models: { translate: string; terms: string; review: string; merge: string; pictures?: string };
   /** In the provider's batches: about half the price, hours instead of minutes. Null where there are none. */
   slow: { minutes: Range | null; cost: Cost } | null;
   /** None of its models sees: pictures stay as they are. */
   blind?: boolean;
+  /** A stronger picture reader on the same account; null when already using the strongest. */
+  betterReader?: string | null;
 };
 export type StartView = {
   pack: PackFacts;
@@ -440,6 +442,8 @@ export interface Flow {
   chooseMapPack?(zip: boolean): Promise<void>;
   /** Take off the separately chosen resource pack for the open map and re-scan it. */
   clearMapPack?(): Promise<void>;
+  /** Set the model that reads pictures (`''` follows the chosen preset). */
+  setPicturesModel?(model: string): Promise<void>;
   /** For this and later translations. */
   setTone(speech: SpeechLevel, terms: TermStyle): Promise<void>;
   /** The one click: translate, review, put into the game and share, up to the cap that shows. */

@@ -27,14 +27,15 @@
     mode: 'models' | 'ai' | 'settings' | 'translation';
   } = $props();
 
-  const shownRoles: ModelRole[] = ['lead_model', 'translate_model', 'terms_model', 'review_model', 'review_merge_model', 'summarize_model'];
+  type RoleRowKey = ModelRole | 'pictures_model';
+  const shownRoles: RoleRowKey[] = ['lead_model', 'translate_model', 'terms_model', 'pictures_model', 'review_model', 'review_merge_model', 'summarize_model'];
   const builtIns = ['cheap', 'balanced', 'quality', 'local_only'] as const;
   const themeChoices: ThemeMode[] = ['dark', 'light', 'system'];
   const speechLevels: SpeechLevel[] = ['auto', 'polite', 'banmal', 'hage'];
   const termStyles: TermStyle[] = ['auto', 'translate', 'transliterate'];
 
   let provider = $state(untrack(() => settings.translate_model.split('/')[0] || 'ollama'));
-  let role = $state<ModelRole>('translate_model');
+  let role = $state<RoleRowKey>('translate_model');
   let slot = $state<'model' | 0 | 1>('model');
   let picking = $state(false);
   let pending = $state(0);
@@ -67,7 +68,7 @@
   let columns = $derived(headings[wb.locale]);
   let usd = $derived(new Intl.NumberFormat(wb.locale, { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }));
   let busy = $derived(pending > 0);
-  let roleIds = $derived(shownRoles.flatMap((key) => [settings[key], ...chain(key)]));
+  let roleIds = $derived(shownRoles.flatMap((key) => [roleValue(key), ...chain(key)]));
   const facts = selectedModelFacts(untrack(() => wb.client),
     () => (mode === 'models' || mode === 'ai') ? [...new Set([...roleIds, ...settings.approved_chat_models])].slice(0, 12) : []);
   const factFor = (model: string) => isAccount(model) ? plans.find(model) : facts.find(model);
@@ -87,11 +88,30 @@
     finally { pending--; }
   }
 
-  function chain(key: ModelRole): string[] {
-    return settings.fallbacks?.[key] ?? [];
+  function roleValue(key: RoleRowKey): string {
+    return key === 'pictures_model' ? (settings.pictures_model ?? '') : settings[key];
+  }
+
+  function roleTitle(key: RoleRowKey): string {
+    return key === 'pictures_model' ? wb.text.pictures_model : wb.text[roles[key]];
+  }
+
+  function emptyRoleLabel(key: RoleRowKey): string {
+    if (key === 'pictures_model') return copy.followPreset;
+    if (key === 'terms_model') return copy.sameAsTranslate;
+    if (key === 'review_merge_model') return copy.sameAsReview;
+    if (key === 'summarize_model') return copy.sameAsLead;
+    return wb.text.noModel;
+  }
+
+  function chain(key: RoleRowKey): string[] {
+    return key === 'pictures_model' ? [] : (settings.fallbacks?.[key] ?? []);
   }
 
   function refusal(model: Model): string | null {
+    if (role === 'pictures_model') {
+      return model.sees === true ? null : copy.cannotSeePictures;
+    }
     if (slot !== 'model') {
       const primary = settings[role];
       if (model.id === primary || chain(role).some((mid, at) => mid === model.id && at !== slot)) return copy.chosen;
@@ -101,9 +121,10 @@
     return null;
   }
 
-  function routeState(model: string, key: ModelRole): string {
+  function routeState(model: string, key: RoleRowKey): string {
     if (!model) return '—';
     const fact = factFor(model);
+    if (key === 'pictures_model' && fact && fact.sees !== true) return copy.cannotSeePictures;
     if (key === 'lead_model' && (fact?.tool_calls === false || (fact?.context_tokens != null && fact.context_tokens < 65_536))) return copy.chatNeeds;
     if (isAccount(model)) return plans.canAssign(model) ? copy.connected : plans.loading(model) ? '—' : copy.needsLogin;
     if (!connections) return '—';
@@ -120,6 +141,11 @@
   function chooseModel(value: string) {
     if (!plans.canAssign(value)) return;
     void closePicker();
+    if (role === 'pictures_model') {
+      if (value === (settings.pictures_model ?? '')) return;
+      void save({ pictures_model: value });
+      return;
+    }
     if (slot === 'model') {
       if (value === settings[role]) return;
       void save({ [role]: value, fallbacks: fallbacksFor(settings.fallbacks, { [role]: value }) });
@@ -130,7 +156,8 @@
     }
   }
 
-  function removeFallback(key: ModelRole, index: number) {
+  function removeFallback(key: RoleRowKey, index: number) {
+    if (key === 'pictures_model') return;
     void save({ fallbacks: { ...settings.fallbacks, [key]: chain(key).filter((_, at) => at !== index) } });
   }
 
@@ -166,10 +193,11 @@
     void save({ model_efforts: next });
   }
 
-  async function openPicker(next: ModelRole, target: 'model' | 0 | 1 = 'model') {
+  async function openPicker(next: RoleRowKey, target: 'model' | 0 | 1 = 'model') {
     role = next;
-    slot = target;
-    const current = target === 'model' ? settings[next] : chain(next)[target] ?? settings[next];
+    slot = next === 'pictures_model' ? 'model' : target;
+    const primary = roleValue(next);
+    const current = slot === 'model' ? primary : chain(next)[slot] ?? primary;
     provider = (current.includes('/') && current.split('/')[0]) || provider;
     compactionDraft = settings.compaction?.lead_model ? String(settings.compaction.lead_model / 1000) : '';
     picking = true;
@@ -372,17 +400,17 @@
             </thead>
             <tbody>
               {#each shownRoles as key (key)}
-                {@const value = settings[key]}
+                {@const value = roleValue(key)}
                 {@const fact = value ? factFor(value) : undefined}
                 {@const onDevice = isLocalModel(value)}
                 {@const stand = chain(key)}
                 <tr class={{ active: picking && role === key }}>
-                  <th scope="row">{wb.text[roles[key]]}</th>
+                  <th scope="row">{roleTitle(key)}</th>
                   <td>{value ? providerName(value) : '—'}</td>
                   <td>
                     <button class="model-trigger" type="button" id={`${id}-${key}`} aria-expanded={picking && role === key}
                       disabled={busy} onclick={() => picking && role === key ? closePicker() : openPicker(key)}>
-                      <span>{value ? named(value) : key === 'terms_model' ? copy.sameAsTranslate : key === 'review_merge_model' ? copy.sameAsReview : key === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}</span>
+                      <span>{value ? named(value) : emptyRoleLabel(key)}</span>
                       <ChevronRight size={14} />
                     </button>
                   </td>
@@ -405,10 +433,10 @@
         {#if picking}
           <section class="picker" id={`${id}-inspector`} aria-labelledby={pickerHeading}>
             <header>
-              <h4 id={pickerHeading} tabindex="-1">{wb.text[roles[role]]} · {slot === 'model' ? copy.model : copy.fallbackSlot.replace('{n}', wb.number(slot + 1))}</h4>
+              <h4 id={pickerHeading} tabindex="-1">{roleTitle(role)} · {slot === 'model' ? copy.model : copy.fallbackSlot.replace('{n}', wb.number(slot + 1))}</h4>
               <button type="button" class="icon-control quiet" aria-label={wb.text.close} onclick={closePicker}><X size={16} /></button>
             </header>
-            {#if settings[role]}
+            {#if role !== 'pictures_model' && roleValue(role)}
               <div class="slots" role="group" aria-label={copy.fallback}>
                 <button class="chip-btn" type="button" aria-pressed={slot === 'model'} onclick={() => openPicker(role)}>{copy.model}</button>
                 {#each chain(role) as fallback, index (fallback)}
@@ -443,11 +471,11 @@
                 </span>
               </div>
             {/if}
-            <Provider {wb} {plans} bind:provider {columns} disabled={busy} selected={slot === 'model' ? settings[role] : chain(role)[slot]}
-              use={slot === 'model' ? roleUse(role) : null} onChoose={chooseModel} unavailable={refusal} />
-            {#if slot === 'model' && settings[role]}
+            <Provider {wb} {plans} bind:provider {columns} disabled={busy} selected={slot === 'model' ? roleValue(role) : chain(role)[slot]}
+              use={slot === 'model' && role !== 'pictures_model' ? roleUse(role) : null} onChoose={chooseModel} unavailable={refusal} />
+            {#if slot === 'model' && roleValue(role)}
               <button class="btn btn-sm btn-ghost" type="button" disabled={busy} onclick={() => chooseModel('')}>
-                {role === 'terms_model' ? copy.sameAsTranslate : role === 'review_merge_model' ? copy.sameAsReview : role === 'summarize_model' ? copy.sameAsLead : wb.text.noModel}
+                {emptyRoleLabel(role)}
               </button>
             {/if}
           </section>
@@ -568,7 +596,7 @@
   {#if problem !== null}
     <div role="alert" class="notice-box is-danger">
       <div class="notice-box-body">
-        <strong class="notice-box-title">{accountCause(wb.text, problem) ?? copy.saveError}</strong>
+        <strong class="notice-box-title">{problem.startsWith('pictures-blind:') ? copy.cannotSeePictures : (accountCause(wb.text, problem) ?? copy.saveError)}</strong>
         <details class="detail-text"><summary>{wb.text.raw}</summary><pre class="raw-error mono">{errorDetail(problem)}</pre></details>
       </div>
     </div>

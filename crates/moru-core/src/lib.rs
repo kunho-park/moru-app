@@ -5,7 +5,8 @@
 //!
 //! What needs files, threads, SQLite or C is in the default feature
 //! `native`. The rest is what a browser can do: put a shared translation
-//! into a map ([`world::patch`]).
+//! into a map ([`world::patch`]). `pictures` adds the PNG files of
+//! [`textures`].
 
 // A map takes a part of most modules.
 #![cfg_attr(not(feature = "native"), allow(dead_code))]
@@ -44,7 +45,7 @@ pub mod scene;
 mod script;
 mod structured;
 pub mod text;
-#[cfg(feature = "native")]
+#[cfg(feature = "pictures")]
 pub mod textures;
 #[cfg(feature = "native")]
 pub mod tm;

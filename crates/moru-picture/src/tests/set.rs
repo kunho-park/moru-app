@@ -6,7 +6,7 @@ use super::{fonts, plain, set, taken_out};
 use crate::find::find;
 use crate::frame::Frame;
 use crate::set::with_signs;
-use crate::{Align, Canvas, Colour, Face, Fonts, Image, Outcome, redraw};
+use crate::{Align, Canvas, Colour, Face, Fonts, Image, Outcome, redacted, redraw};
 
 const SIZE: (u32, u32) = (170, 70);
 
@@ -119,6 +119,28 @@ fn characters_without_a_shape_change_nothing() {
             let (out, its) = set(text);
             assert_eq!(its, outcome, "{text:?}");
             assert!(out == truth, "{text:?}");
+        }
+    }
+}
+
+/// Whoever draws may not know what was written there.
+#[test]
+fn letters_nobody_tells_of_are_set_all_the_same() {
+    for (ground, plate) in grounds() {
+        for (look, one) in looks("HOTEL\nMOON", (20.0, 12.0)) {
+            let image = plate.clone().with(&[&one]);
+            let read = reading(&image, &[&one]);
+            let mut hidden = read.clone();
+            hidden.pieces[0].text = redacted(&read.pieces[0].text);
+            assert_eq!(hidden.pieces[0].text, "xxxxx\nxxxx");
+            for coarse in [false, true] {
+                let canvas = Canvas {
+                    coarse,
+                    ..plain(&image)
+                };
+                let set = |read| redraw(&canvas, read, &[Some("나무 다리")], &mut fonts());
+                assert!(set(&read) == set(&hidden), "{look} on {ground}");
+            }
         }
     }
 }

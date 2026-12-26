@@ -10,7 +10,9 @@ use crate::frame::Frame;
 use crate::label::{self, Base};
 use crate::mask::Mask;
 use crate::near::Ground;
-use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, block, fill};
+use crate::{
+    Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, block, fill, is_same,
+};
 
 /// Below this many pixels a letter is hard to read where pixels show.
 const SMALL: f32 = 9.0;
@@ -57,7 +59,7 @@ pub(crate) fn redraw(
     };
     // What is the same in both languages is not set anew.
     for (text, piece) in texts.iter_mut().zip(pieces) {
-        text.take_if(|text| *text == seen(&piece.text));
+        text.take_if(|text| is_same(text, &piece.text));
     }
     if texts.iter().all(Option::is_none) {
         return (image.clone(), outcomes);

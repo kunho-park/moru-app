@@ -10,6 +10,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
+use moru_picture::Weight;
+
 use super::*;
 use crate::fetch::server::{Response, Routes, Server};
 
@@ -174,7 +176,7 @@ fn every_look() -> impl Iterator<Item = Look> {
 fn every_font() -> BTreeMap<&'static str, &'static Font> {
     locales()
         .chain(["tlh_aa"])
-        .flat_map(|locale| wanted(Catalogue::of(locale), every_look()))
+        .flat_map(|locale| Wanted::all(Catalogue::of(locale), every_look()))
         .map(|Wanted { font, .. }| (font.sha256, font))
         .collect()
 }
@@ -208,105 +210,6 @@ fn two_fonts() -> (Server, [Wanted; 2]) {
         published(&web, "two", b"another"),
     ];
     (web, wanted)
-}
-
-fn names(locale: &str, look: Look) -> Vec<(&'static str, Face, Option<f32>)> {
-    Catalogue::of(locale)
-        .fonts(look)
-        .map(|(font, face, size)| (font.name, face, size))
-        .collect()
-}
-
-#[test]
-fn a_look_takes_its_own_font_and_the_sans_of_its_language() {
-    let smooth = |locale: &str, face: Face| {
-        let look = Look {
-            coarse: false,
-            ..look(face, Weight::Black)
-        };
-        names(locale, look)
-    };
-    assert_eq!(
-        smooth("ko_kr", Face::Block),
-        [
-            ("Do Hyeon", Face::Block, None),
-            ("Pretendard", Face::Sans, None)
-        ]
-    );
-    // Korean has no blackletter and Tamil no squares.
-    let [closest, _] = smooth("ko_kr", Face::Blackletter)[..] else {
-        panic!("a font and the sans behind it");
-    };
-    assert_eq!(closest, ("Nanum Myeongjo", Face::Serif, None));
-    for face in FACES {
-        let sans = [("Noto Sans Tamil", Face::Sans, None); 2];
-        assert_eq!(smooth("ta_in", face), sans);
-        assert_eq!(names("ta_in", look(face, Weight::Bold)), sans);
-        // A language nobody chose fonts for.
-        let sans = ("Noto Sans", Face::Sans, None);
-        assert_eq!(smooth("tlh_aa", face).last(), Some(&sans));
-    }
-}
-
-#[test]
-fn only_letters_of_squares_need_the_largest_squares() {
-    let small = [
-        ("Galmuri7", Face::Pixel, Some(8.0)),
-        ("Galmuri9", Face::Pixel, Some(10.0)),
-        ("Galmuri11", Face::Pixel, Some(12.0)),
-    ];
-    let brush = names("ko_kr", look(Face::Brush, Weight::Regular));
-    assert_eq!(brush[0], ("East Sea Dokdo", Face::Brush, None));
-    assert_eq!(brush[2..], small);
-    let pixel = names("ko_kr", look(Face::Pixel, Weight::Regular));
-    // As it is for tilted lettering, which is drawn like any other.
-    assert_eq!(pixel[0], ("Galmuri14", Face::Pixel, None));
-    assert_eq!(pixel[2..5], small);
-    assert_eq!(pixel[5..], [("Galmuri14", Face::Pixel, Some(15.0))]);
-    // Where it is the only one it has to do for small letters too.
-    let thai = names("th_th", look(Face::Brush, Weight::Regular));
-    assert_eq!(thai[2..], [("Unifont", Face::Pixel, Some(16.0))]);
-}
-
-#[test]
-fn a_file_is_wanted_once_for_all_it_is_for() {
-    let looks = [Face::Block, Face::Condensed, Face::Block].map(|face| Look {
-        coarse: false,
-        ..look(face, Weight::Bold)
-    });
-    let wanted = wanted(Catalogue::of("ko_kr"), looks);
-    let uses: Vec<_> = wanted
-        .iter()
-        .map(|file| (file.font.name, &file.uses[..]))
-        .collect();
-    assert_eq!(
-        uses,
-        [
-            (
-                "Do Hyeon",
-                &[(Face::Block, None), (Face::Condensed, None)][..]
-            ),
-            ("Pretendard", &[(Face::Sans, None)])
-        ]
-    );
-}
-
-#[test]
-fn a_bold_look_takes_the_bold_file() {
-    let file = |weight| Catalogue::of("ja_jp").smooth(Face::Serif, weight).1.file;
-    assert_ne!(file(Weight::Regular), file(Weight::Bold));
-    assert_eq!(file(Weight::Bold), file(Weight::Black));
-}
-
-#[test]
-fn the_ways_to_write_chinese_and_serbian_have_their_own_fonts() {
-    let name = |locale, face| Catalogue::of(locale).smooth(face, Weight::Black).1.name;
-    assert_eq!(name("zh_cn", Face::Sans), "Noto Sans SC");
-    for locale in ["zh_tw", "zh_HK", "lzh"] {
-        assert_eq!(name(locale, Face::Sans), "Noto Sans TC");
-    }
-    assert_eq!(name("sr_sp", Face::Block), "Russo One");
-    assert_eq!(name("sr_cs", Face::Block), "Bungee");
 }
 
 #[test]
@@ -415,8 +318,8 @@ fn a_look_does_without_what_another_font_makes_up_for() {
         let fonts = every_look().flat_map(|look| catalogue.fonts(look));
         let missing = fonts.filter(|(font, ..)| names.contains(&font.name));
         let short = Lettering {
-            fonts: Fonts::new(false),
             catalogue,
+            files: HashMap::new(),
             missing: missing.map(|(font, ..)| (font, "gone".into())).collect(),
         };
         short.lacks(look(face, Weight::Bold))
@@ -461,7 +364,7 @@ fn every_font_is_as_the_catalogue_says() {
             join_all(published.map(async |(font, address)| {
                 let file = Remote {
                     addresses: vec![address.clone()],
-                    ..font.remote()
+                    ..remote(font)
                 };
                 match file.get(client).await {
                     Ok(bytes) => (font.sha256, bytes),
@@ -482,7 +385,7 @@ fn every_font_is_as_the_catalogue_says() {
     for locale in locales() {
         let catalogue = Catalogue::of(locale);
         let letters: Vec<char> = ('!'..='~').chain(letters(locale)).collect();
-        for Wanted { font, uses } in wanted(catalogue, every_look()) {
+        for Wanted { font, uses } in Wanted::all(catalogue, every_look()) {
             let file = FontRef::new(&files[font.sha256]).unwrap();
             let map = file.charmap();
             let lacking: String = letters

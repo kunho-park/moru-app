@@ -2,23 +2,86 @@
 //! designer would pick for a sign in the game. All are under the SIL Open Font
 //! License, so anyone may use them and share what is set in them;
 //! `THIRD_PARTY_NOTICES` names their authors.
+//!
+//! moru.gg hands the same files to those who draw a [`Recipe`](crate::Recipe).
+//! A font that is new here has to get into its `src/lib/server/modFonts.ts` as
+//! well.
 
-use moru_picture::{Face, Weight};
+use std::sync::Arc;
 
-use super::Look;
+use moru_picture::{Face, Fonts, Piece, Weight};
+
 use Set::{Like, One, Two};
 
-pub(super) struct Font {
-    pub(super) name: &'static str,
-    pub(super) folders: [&'static str; 2],
-    pub(super) file: &'static str,
-    pub(super) size: usize,
-    pub(super) sha256: &'static str,
+/// What decides the font of a piece of lettering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub face: Face,
+    pub weight: Weight,
+    /// Whether single pixels show in its picture, where small letters of any
+    /// face are set in squares.
+    pub coarse: bool,
+}
+
+impl Look {
+    pub fn of(piece: &Piece, coarse: bool) -> Self {
+        Look {
+            face: piece.face,
+            weight: piece.weight,
+            coarse,
+        }
+    }
+}
+
+/// A font and what it is for: a face each, and the size to set it in when its
+/// squares are to be pixels.
+pub struct Wanted {
+    pub font: &'static Font,
+    pub uses: Vec<(Face, Option<f32>)>,
+}
+
+impl Wanted {
+    /// All the fonts for lettering of these looks, each once.
+    pub fn all(catalogue: &'static Catalogue, looks: impl IntoIterator<Item = Look>) -> Vec<Self> {
+        let mut wanted: Vec<Wanted> = Vec::new();
+        for (font, face, pixel) in looks.into_iter().flat_map(|look| catalogue.fonts(look)) {
+            let known = wanted
+                .iter_mut()
+                .find(|other| other.font.sha256 == font.sha256);
+            match known {
+                Some(Wanted { uses, .. }) if uses.contains(&(face, pixel)) => {}
+                Some(Wanted { uses, .. }) => uses.push((face, pixel)),
+                None => wanted.push(Wanted {
+                    font,
+                    uses: vec![(face, pixel)],
+                }),
+            }
+        }
+        wanted
+    }
+
+    /// Put its `file` among `fonts` for all it is for.
+    pub fn add_to(&self, fonts: &mut Fonts, file: &Arc<Vec<u8>>) {
+        for (face, pixel) in &self.uses {
+            fonts
+                .add(file.clone(), *face, *pixel)
+                .expect("what has the hash of a font is that font");
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Font {
+    pub name: &'static str,
+    pub folders: [&'static str; 2],
+    pub file: &'static str,
+    pub size: usize,
+    pub sha256: &'static str,
 }
 
 impl Font {
     /// The same file at each, the better one first.
-    pub(super) fn addresses(&self) -> [String; 2] {
+    pub fn addresses(&self) -> [String; 2] {
         self.folders.map(|folder| format!("{folder}{}", self.file))
     }
 }
@@ -328,7 +391,7 @@ enum Set {
 }
 
 /// The fonts of a language.
-pub(super) struct Catalogue {
+pub struct Catalogue {
     /// Fonts of squares from small to large, each with the size at which its
     /// squares are pixels.
     pixel: &'static [(f32, Font)],
@@ -551,7 +614,7 @@ const GEORGIAN: Catalogue = Catalogue {
 
 impl Catalogue {
     /// The fonts for the language of a Minecraft locale.
-    pub(super) fn of(locale: &str) -> &'static Self {
+    pub fn of(locale: &str) -> &'static Self {
         let locale = locale.to_ascii_lowercase();
         match locale.split('_').next().unwrap_or_default() {
             "ko" => &KOREAN,
@@ -583,7 +646,7 @@ impl Catalogue {
     /// Every font lettering of a look can need, its own first: each with the
     /// face it is for, and the size to set it in when its squares are to be
     /// pixels.
-    pub(super) fn fonts(
+    pub fn fonts(
         &'static self,
         look: Look,
     ) -> impl Iterator<Item = (&'static Font, Face, Option<f32>)> {
@@ -613,7 +676,7 @@ impl Catalogue {
     }
 
     /// The font for smooth lettering, and the face it is made for.
-    pub(super) fn smooth(&'static self, face: Face, weight: Weight) -> (Face, &'static Font) {
+    pub fn smooth(&'static self, face: Face, weight: Weight) -> (Face, &'static Font) {
         let set = match face {
             Face::Pixel => match self.pixel.last() {
                 Some((_, font)) => return (face, font),

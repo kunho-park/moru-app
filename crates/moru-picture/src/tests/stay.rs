@@ -272,8 +272,8 @@ fn a_list_is_set_whole_or_not_at_all() {
     let mut lost = read.clone();
     lost.pieces[1].color = Colour([250, 40, 60]);
     assert_eq!(after(&lost, [one; 4]), beside(Outcome::NotFound));
-    // A name is the same in both.
-    let same = after(&read, [one, Some("THE MILL"), one, one]);
+    // A name is the same in both, with or without its signs.
+    let same = after(&read, [one, Some("The Mill."), one, one]);
     assert!(
         is_set(same[0]) && same[1] == Outcome::Kept && is_set(same[2]),
         "{same:?}"

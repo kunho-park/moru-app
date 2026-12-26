@@ -12,6 +12,7 @@ publish.workspace = true
 moru-core.workspace = true
 moru-llm.workspace = true
 moru-picture.workspace = true
+moru-recipe.workspace = true
 moru-translate.workspace = true
 moru-web-client.workspace = true
 futures-util.workspace = true

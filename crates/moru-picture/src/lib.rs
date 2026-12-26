@@ -79,6 +79,7 @@ pub struct Reading {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Piece {
     /// As written, with the picture's own line breaks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     /// Left, top, right and bottom in thousandths of the picture. A tilted
     /// piece is measured upright, turned about its middle.
@@ -203,6 +204,24 @@ pub fn redraw(
     fonts: &mut Fonts,
 ) -> (Image, Vec<Outcome>) {
     set::redraw(canvas, reading, texts, fonts)
+}
+
+/// All that [`redraw`] needs to know of an old text, how many lines and letters
+/// it has: every letter is an `x`.
+pub fn redacted(text: &str) -> String {
+    let hidden = |c: char| if c.is_alphanumeric() { 'x' } else { c };
+    text.chars().map(hidden).collect()
+}
+
+/// Whether two texts have the same letters, whatever signs, spaces and capitals
+/// they have. A new text that is the same as the old one is not set: the old
+/// letters look best.
+pub fn is_same(one: &str, other: &str) -> bool {
+    fn letters(text: &str) -> impl Iterator<Item = char> {
+        let letters = text.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase)
+    }
+    letters(one).eq(letters(other))
 }
 
 /// A number for each of `pieces` in a picture of that size, the same for those

@@ -13,7 +13,7 @@ default = ["native"]
 # Files, threads, SQLite and the script parser written in C. Without it a map
 # can still be read and written in memory, as moru-wasm does in a browser.
 native = [
-    "dep:png",
+    "pictures",
     "dep:rayon",
     "dep:rusqlite",
     "dep:tempfile",
@@ -23,6 +23,8 @@ native = [
     "dep:tree-sitter-typescript",
     "regex/perf",
 ]
+# PNG files, for whoever draws a picture with a recipe.
+pictures = ["dep:png"]
 
 [dependencies]
 base64.workspace = true

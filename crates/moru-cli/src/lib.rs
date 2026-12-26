@@ -11,6 +11,7 @@ mod llm;
 mod lock;
 mod look;
 mod map;
+mod pictures;
 mod publish;
 mod review;
 mod scan;
@@ -119,6 +120,11 @@ enum Command {
     Map {
         #[command(subcommand)]
         command: map::MapCommand,
+    },
+    /// The words in a modpack's pictures.
+    Pictures {
+        #[command(subcommand)]
+        command: pictures::PicturesCommand,
     },
     /// Inspect, plan against and merge `moru.lock` files.
     Lock {
@@ -238,6 +244,7 @@ fn dispatch(
         }),
         Command::Export { entries, out, zip } => export::run(&entries, &out, zip.as_deref()),
         Command::Map { command } => map::run(command),
+        Command::Pictures { command } => pictures::run(command),
         Command::Lock { command } => lock::run(command),
         Command::Bench { command } => bench::run(command),
         Command::Llm { command } => llm::run(command),

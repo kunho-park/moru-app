@@ -180,6 +180,21 @@ pub(super) fn always_mounted(pack: &str) -> bool {
     parent.is_some_and(|parent| LOADER_PACK_ROOTS.contains(&parent))
 }
 
+/// The path below `assets/` by which the game knows a picture that a scan
+/// found; `None` for one that only a menu knows by its file.
+pub fn asset(path: &str) -> Option<&str> {
+    if let Some((_, member)) = archive::split_member(path) {
+        return member.strip_prefix("assets/");
+    }
+    let folder = path.strip_prefix("resources/");
+    if let Some(asset) = folder.or_else(|| path.strip_prefix("kubejs/assets/")) {
+        return Some(asset);
+    }
+    let (pack, asset) = path.split_once("/assets/")?;
+    let (parent, _) = pack.rsplit_once('/')?;
+    (is_pack_root(parent) || parent.ends_with("/resourcepacks")).then_some(asset)
+}
+
 /// [`mounted`], also for the packs a loader puts on without asking.
 pub(super) fn shown<'a>(path: &'a str, enabled: &EnabledPacks) -> Option<(usize, &'a str)> {
     mounted(path, enabled).or_else(|| {

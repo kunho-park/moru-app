@@ -873,6 +873,17 @@ pub(crate) fn has_same_values(source: &str, candidate: &str) -> bool {
     values(source) == values(candidate)
 }
 
+/// A value that `target` has beyond those of `source`: the game has nothing to
+/// put there and shows the `%s`.
+pub fn added_value<'t>(source: &str, target: &'t str) -> Option<&'t str> {
+    let given = values_of(source, &wide_spans(source), false);
+    let given = given.iter().flatten().count();
+    let spans = wide_spans(target);
+    let values = values_of(target, &spans, false);
+    let mut values = values.iter().zip(&spans).filter(|(value, _)| value.is_some());
+    values.nth(given).map(|(_, (_, literal, _))| *literal)
+}
+
 /// Whether `candidate` has the codes of `source`, and each value as often and
 /// written the same, in whatever order they stand. `by_line`: the game fills
 /// in each line for itself.

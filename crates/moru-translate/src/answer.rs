@@ -126,6 +126,11 @@ pub(crate) fn judge(
             "`{sign}` breaks the line in the game: write it in words"
         ));
     }
+    if let Some(value) = placeholder::added_value(row.source, &translated) {
+        errors.push(format!(
+            "`{value}` is not in the source, and the game would show it as it is written: leave it out"
+        ));
+    }
     if !errors.is_empty() {
         return refused(errors);
     }

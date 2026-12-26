@@ -61,6 +61,24 @@ fn a_word_is_listed_as_a_name_only_where_it_may_be_one() {
     assert!(maybe.contains("Source → 소스"));
 }
 
+#[test]
+fn another_mods_word_for_something_is_told_but_never_for_a_button() {
+    let poppet = TermRule {
+        hint: true,
+        ..TermRule::new("Poppet", "부적", TermOrigin::Extracted)
+    };
+    let told = |key: &str, text: &str| {
+        let rules = std::slice::from_ref(&poppet);
+        names_in("en_us", rules, &[(key, text)])
+    };
+    let title = told("quests[0].title", "Poppet");
+    let heading = "## Names, where a row means that thing\nPoppet → 부적";
+    assert!(title.starts_with(heading), "{title}");
+    assert!(told("gui.dolls.help", "Name the Poppet first").starts_with(heading));
+    assert_eq!(told("gui.dolls.poppet", "Poppet"), "");
+    assert_eq!(told("moru.dolls.0123456789abcdef", "[Poppet]"), "");
+}
+
 fn sign(id: &str, text: &str, note: &str) -> Line {
     Line::Row(Row {
         id: id.into(),

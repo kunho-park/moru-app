@@ -7,8 +7,9 @@
 //!
 //! [`filter`] picks the rules one batch is prompted with, [`store`] keeps
 //! the per-pair user glossary on disk, [`harvest`] and [`miner`] mine terms
-//! from a pack's own translations, [`vanilla`] derives rules from the game's
-//! lang files and [`community`] pulls moru.gg's published snapshots.
+//! from a pack's own translations, [`one_word`] keeps the short ones to the
+//! mod they are from, [`vanilla`] derives rules from the game's lang files
+//! and [`community`] pulls moru.gg's published snapshots.
 
 #[cfg(feature = "native")]
 pub mod community;
@@ -16,6 +17,7 @@ pub mod csv;
 pub mod filter;
 pub mod harvest;
 pub mod miner;
+pub mod one_word;
 #[cfg(feature = "native")]
 pub mod store;
 #[cfg(feature = "native")]
@@ -133,6 +135,10 @@ pub struct TermRule {
     /// From the paired language files in this run's modpack, not a saved rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_mod: bool,
+    /// Told where a row may mean the thing, and no line is held to it: the
+    /// name of one word that another mod of the pack has for something.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hint: bool,
     #[serde(default)]
     pub key_scope: Vec<String>,
     /// Which meaning of the word this is, where it has more than one: `an
@@ -154,6 +160,7 @@ impl TermRule {
             aliases: Vec::new(),
             origin,
             from_mod: false,
+            hint: false,
             key_scope: Vec::new(),
             note: None,
         }

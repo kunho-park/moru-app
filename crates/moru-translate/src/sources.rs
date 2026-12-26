@@ -1,8 +1,11 @@
 //! The glossary and persistent translation memory used by one run.
 
+use std::collections::{BTreeSet, HashSet};
+
 use moru_core::batching::Entries;
 pub use moru_core::glossary::filter::IndexedTerms as StaticTerms;
 use moru_core::glossary::harvest::{Harvest, translated_term};
+use moru_core::glossary::one_word::confined;
 use moru_core::glossary::store::RunGlossary;
 use moru_core::glossary::{LangPair, TermOrigin, TermRule};
 use moru_core::quality::says_all;
@@ -14,18 +17,25 @@ use sha2::{Digest, Sha256};
 /// Only unanimous name translations in the installed pack become bindings.
 /// The user's and the community's glossary aliases have first refusal.
 pub fn harvest_into(rules: &mut Vec<TermRule>, files: &[crate::LaneFile], target_locale: &str) {
-    rules.extend(harvested_rules(rules, files, target_locale, || false).expect("not stopped"));
+    let harvested = harvested_rules(rules, Vec::new(), files, target_locale, || false);
+    rules.extend(harvested.expect("not stopped"));
 }
 
+/// The rules the pack's own translations give, and what `learned`, words the
+/// person's other packs have a name for, may say in this one. The pack's own
+/// word for something comes first.
+///
 /// No partial harvest is published on stop. Missing target keys can never
 /// be reusable names, so only iterate installed translations.
 pub fn harvested_rules<'a>(
     rules: &[TermRule],
+    learned: Vec<TermRule>,
     files: impl IntoIterator<Item = &'a crate::LaneFile>,
     target_locale: &str,
     stop: impl Fn() -> bool,
 ) -> Option<Vec<TermRule>> {
-    let mut known = std::collections::HashSet::with_capacity(rules.len());
+    let files: Vec<&crate::LaneFile> = files.into_iter().collect();
+    let mut known = HashSet::with_capacity(rules.len());
     for rule in rules {
         if stop() {
             return None;
@@ -36,8 +46,12 @@ pub fn harvested_rules<'a>(
                 .map(|s| s.to_lowercase()),
         );
     }
+    let learned: Vec<TermRule> = learned
+        .into_iter()
+        .filter(|rule| !known.contains(&rule.source.to_lowercase()))
+        .collect();
     let mut harvest = Harvest::new(known);
-    for file in files {
+    for file in &files {
         if stop() {
             return None;
         }
@@ -48,15 +62,28 @@ pub fn harvested_rules<'a>(
             if let Some(source) = file.source.get(key)
                 && let Some(term) = translated_term(target_locale, key, source, target)
             {
-                harvest.observe(term);
+                harvest.observe(term, &file.namespace);
             }
         }
     }
-    let mut harvested = harvest.finish(&stop)?;
-    for term in &mut harvested {
-        term.from_mod = true;
+    let mut names = harvest.finish(&stop)?;
+    for (rule, _) in &mut names {
+        rule.from_mod = true;
     }
-    Some(harvested)
+    if !learned.is_empty() {
+        let own: HashSet<String> = names.iter().map(|(r, _)| r.source.to_lowercase()).collect();
+        let theirs = learned.into_iter();
+        let theirs = theirs.filter(|rule| !own.contains(&rule.source.to_lowercase()));
+        names.extend(theirs.map(|rule| (rule, BTreeSet::new())));
+    }
+    let texts = files.iter().flat_map(|file| {
+        let user = match file.namespace.as_str() {
+            "" => file.path.as_str(),
+            namespace => namespace,
+        };
+        file.source.values().map(move |text| (user, text.as_str()))
+    });
+    confined(names, texts, stop)
 }
 
 /// The rules a batch is prompted with and validated against.
@@ -172,7 +199,14 @@ impl TmMemory {
 
     /// What the row `source` of `key` is remembered under.
     pub fn version(&self, key: &str, source: &str) -> String {
-        self.version_of(&self.terms.rules_in(key, source))
+        self.version_of(&self.held_to(key, source))
+    }
+
+    /// The names the row `source` of `key` has to have.
+    fn held_to(&self, key: &str, source: &str) -> Vec<&TermRule> {
+        let mut rules = self.terms.rules_in(key, source);
+        rules.retain(|rule| !rule.hint);
+        rules
     }
 
     fn version_of(&self, rules: &[&TermRule]) -> String {
@@ -201,7 +235,7 @@ impl TmMemory {
         if rows.is_empty() {
             return Ok(None);
         }
-        let rules = self.terms.rules_in(key, source);
+        let rules = self.held_to(key, source);
         let version = self.version_of(&rules);
         // An equal rank is the job's own row's, and then the newest one's.
         let of_job = |row: &TmRow| {
@@ -292,9 +326,8 @@ pub(crate) fn covering_rule(index: &StaticTerms, key: &str, term: &str) -> Optio
         .select([(key, term.as_str())])
         .into_iter()
         .find(|rule| {
-            rule.surfaces()
-                .iter()
-                .any(|surface| surface.to_lowercase() == term)
+            let mut surfaces = rule.surfaces().into_iter();
+            !rule.hint && surfaces.any(|surface| surface.to_lowercase() == term)
         })
 }
 
@@ -302,4 +335,105 @@ pub(crate) fn covering_rule(index: &StaticTerms, key: &str, term: &str) -> Optio
 /// `target` lacks: such a row keeps the rule's rendering.
 pub(crate) fn ruled_otherwise(index: &StaticTerms, key: &str, term: &str, target: &str) -> bool {
     covering_rule(index, key, term).is_some_and(|rule| !target.contains(rule.target.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use indexmap::IndexMap;
+
+    use super::*;
+    use crate::LaneFile;
+
+    /// `rows`: key, source, and what the mod's own file says, if anything.
+    fn file(namespace: &str, rows: &[(&str, &str, &str)]) -> LaneFile {
+        let entries = |text: fn(&(&str, &str, &str)) -> String| {
+            let rows = rows.iter().map(|row| (row.0.to_owned(), text(row)));
+            rows.filter(|(_, text)| !text.is_empty())
+                .collect::<IndexMap<_, _>>()
+        };
+        LaneFile {
+            path: format!("mods/{namespace}.jar!/assets/{namespace}/lang/en_us.json"),
+            handler: "language".into(),
+            namespace: namespace.into(),
+            source: entries(|row| row.1.to_owned()),
+            existing: entries(|row| row.2.to_owned()),
+        }
+    }
+
+    fn pack() -> Vec<LaneFile> {
+        vec![
+            file("brewery", &[("item.brewery.stock", "Stock", "육수")]),
+            file("xtones", &[("block.xtones.reds", "Reds", "레즈")]),
+            file(
+                "waystones",
+                &[("block.waystones.waystone", "Waystone", "차원석")],
+            ),
+            file(
+                "ae2",
+                &[("gui.ae2.a", "Keep this item in stock always", "")],
+            ),
+            file(
+                "rails",
+                &[("gui.rails.a", "No rails are left in stock", "")],
+            ),
+            file("shops", &[("gui.shops.a", "How many are in stock now", "")]),
+        ]
+    }
+
+    /// What the row is told, a hint with a question mark.
+    fn told(rules: &StaticTerms, key: &str, text: &str) -> Vec<String> {
+        let rules = rules.rules_in(key, text).into_iter();
+        rules
+            .map(|rule| format!("{}{}", rule.target, if rule.hint { "?" } else { "" }))
+            .collect()
+    }
+
+    #[test]
+    fn a_word_of_one_mod_is_no_rule_for_the_others() {
+        let rules = harvested_rules(&[], Vec::new(), &pack(), "ko_kr", || false).unwrap();
+        assert!(rules.iter().all(|rule| rule.from_mod));
+        let rules = StaticTerms::new(rules);
+        assert_eq!(
+            told(&rules, "item.brewery.stock_pot", "Stock Pot"),
+            ["육수"]
+        );
+        assert!(told(&rules, "gui.ae2.stock", "Stock").is_empty());
+        assert!(told(&rules, "gui.ae2.wire", "Red wire").is_empty());
+        assert_eq!(told(&rules, "quests[0].title", "Waystones"), ["차원석?"]);
+    }
+
+    #[test]
+    fn words_from_other_packs_are_hints_and_the_packs_own_come_first() {
+        let rule =
+            |source: &str, target: &str| TermRule::new(source, target, TermOrigin::Extracted);
+        let learned = vec![
+            rule("A", "알파"),
+            rule("Stocks", "주식"),
+            rule("Hastur", "하스터"),
+            rule("Waystone", "웨이스톤"),
+        ];
+        let rules = harvested_rules(&[], learned, &pack(), "ko_kr", || false).unwrap();
+        let rules = StaticTerms::new(rules);
+        assert!(told(&rules, "quests[0].text", "A deal with stocks").is_empty());
+        assert_eq!(told(&rules, "quests[0].text", "Hastur waits"), ["하스터?"]);
+        assert_eq!(told(&rules, "quests[0].text", "One waystone"), ["차원석?"]);
+    }
+
+    #[test]
+    fn a_line_is_remembered_by_the_names_it_has_to_have() {
+        let hint = TermRule {
+            hint: true,
+            ..TermRule::new("Hastur", "하스터", TermOrigin::Extracted)
+        };
+        let memory = |terms: Vec<TermRule>| {
+            let tm = Tm::open_in_memory().unwrap();
+            TmMemory::new(tm, StaticTerms::new(terms), "").version("a", "Hastur waits")
+        };
+        assert_eq!(memory(vec![hint.clone()]), memory(Vec::new()));
+        let rule = TermRule {
+            hint: false,
+            ..hint
+        };
+        assert_ne!(memory(vec![rule]), memory(Vec::new()));
+    }
 }

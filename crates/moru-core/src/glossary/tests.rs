@@ -277,8 +277,133 @@ fn plurals_find_their_name_but_never_another_rules() {
     assert_eq!(targets(&rules, "a", "sky berries"), ["하늘딸기"]);
     assert_eq!(targets(&rules, "a", "Boxes of wolves"), ["상자", "늑대"]);
     assert_eq!(targets(&rules, "a", "A pair of glasses"), ["안경"]);
-    let rules = [term("구슬들", "Marbles", &[])];
-    assert_eq!(targets(&rules, "a", "one marble"), ["구슬들"]);
+    let rules = [term("구리 톱니들", "Copper Cogs", &[])];
+    assert_eq!(targets(&rules, "a", "one copper cog"), ["구리 톱니들"]);
+}
+
+#[test]
+fn a_plural_of_one_word_says_nothing_about_the_word() {
+    let rules = [
+        term("레즈", "Reds", &[]),
+        term("들어 있습니다", "Holds", &[]),
+        term("탐색자", "Seeker", &[]),
+    ];
+    assert!(targets(&rules, "a", "Hold the red lever").is_empty());
+    assert_eq!(targets(&rules, "a", "All reds"), ["레즈"]);
+    assert_eq!(targets(&rules, "a", "The Seekers know"), ["탐색자"]);
+}
+
+#[test]
+fn a_mined_name_never_takes_the_place_of_a_word_of_the_game() {
+    let run = store::RunGlossary::new(
+        en_ko(),
+        vec![
+            TermRule::new("Orange", "주황색", TermOrigin::Vanilla),
+            TermRule::new("Orange", "오렌지", TermOrigin::Extracted),
+            TermRule::new("Orange Grove", "오렌지 숲", TermOrigin::Extracted),
+        ],
+    );
+    assert!(run.terms_for(&run.pair, [("a", "An orange")]).is_empty());
+    let grove = run.terms_for(&run.pair, [("a", "The Orange Grove")]);
+    assert_eq!(grove[0].target, "오렌지 숲");
+}
+
+// --- names of one word --------------------------------------------------------
+
+/// What `names` (`source`, its mods) come to in a pack of `texts`: the keys a
+/// rule holds on, or `hint`.
+fn confined(names: &[(&str, &[&str])], texts: &[(&str, &str)]) -> Vec<(String, String)> {
+    let names = names.iter().map(|(source, homes)| {
+        let rule = TermRule::new(*source, "이름", TermOrigin::Extracted);
+        (rule, homes.iter().map(|home| home.to_string()).collect())
+    });
+    let rules = one_word::confined(names.collect(), texts.iter().copied(), || false).unwrap();
+    let held = |rule: &TermRule| match (rule.hint, rule.key_scope.is_empty()) {
+        (true, _) => "hint".to_owned(),
+        (_, true) => "everywhere".to_owned(),
+        _ => rule.key_scope.join(" "),
+    };
+    rules.iter().map(|r| (r.source.clone(), held(r))).collect()
+}
+
+#[test]
+fn a_word_other_mods_use_is_a_name_in_its_own_mod_alone() {
+    let texts = [
+        ("naturalist", "Drops the hide of a deer"),
+        ("jade", "Click here to hide the overlay"),
+        ("xaero", "Whether to hide all waypoints"),
+        ("emi", "Press it again to hide everything"),
+        ("ftbquests", "Every poppet needs a soul"),
+    ];
+    let found = confined(
+        &[
+            ("Hide", &["naturalist"]),
+            ("Poppet", &["enchanted"]),
+            ("Stag Hide", &["naturalist"]),
+        ],
+        &texts,
+    );
+    let own = |source: &str, held: &str| (source.to_owned(), held.to_owned());
+    assert_eq!(
+        found,
+        [
+            own("Hide", "*.naturalist.* naturalist.*"),
+            own("Poppet", "*.enchanted.* enchanted.*"),
+            own("Poppet", "hint"),
+            own("Stag Hide", "everywhere"),
+        ]
+    );
+}
+
+#[test]
+fn a_word_counts_as_used_in_either_number_but_not_as_a_name_or_a_label() {
+    let mut texts = vec![
+        ("a", "Two gears turn each other"),
+        ("b", "Take the gear off first"),
+        ("c", "Gears"),
+        ("c", "The Gears of Rust attack"),
+    ];
+    assert_eq!(confined(&[("Gears", &[])], &texts).len(), 1);
+    texts.push(("c", "It has a gear for that"));
+    assert!(confined(&[("Gears", &[])], &texts).is_empty());
+}
+
+#[test]
+fn mods_abbreviations_and_initials_are_no_names_of_things() {
+    let texts = [("sodium", "Sodium"), ("techreborn", "Sodium")];
+    let found = confined(
+        &[
+            ("Sodium", &["techreborn"]),
+            ("NBT", &["integrateddynamics"]),
+            ("A", &[]),
+        ],
+        &texts,
+    );
+    let techreborn = "*.techreborn.* techreborn.*".to_owned();
+    assert_eq!(found, [("Sodium".to_owned(), techreborn)]);
+}
+
+#[test]
+fn a_name_from_no_mod_or_in_a_script_without_capitals_holds_everywhere() {
+    let found = confined(&[("Mira", &[""]), ("구리", &["lamps"])], &[]);
+    let everywhere = |source: &str| (source.to_owned(), "everywhere".to_owned());
+    assert_eq!(found, [everywhere("Mira"), everywhere("구리")]);
+}
+
+#[test]
+fn a_mods_word_holds_on_its_own_keys_and_is_only_told_elsewhere() {
+    let names = vec![(
+        TermRule::new("Altar", "마법 부여기", TermOrigin::Extracted),
+        ["aether".to_owned()].into(),
+    )];
+    let rules = one_word::confined(names, [], || false).unwrap();
+    let on = |key: &str| {
+        let found = select_terms(&rules, [(key, "Altar")]);
+        assert_eq!(found.len(), 1);
+        found[0].hint
+    };
+    assert!(!on("block.aether.altar") && !on("aether.jei.altar"));
+    assert!(on("quests[0].title") && on("block.neovitae.altar"));
 }
 
 #[test]

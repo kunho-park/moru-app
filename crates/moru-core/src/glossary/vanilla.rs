@@ -398,6 +398,7 @@ pub fn build_rules_controlled(
                 aliases: Vec::new(),
                 origin: TermOrigin::Vanilla,
                 from_mod: false,
+                hint: false,
                 key_scope: term.key_scope,
                 note: None,
             })

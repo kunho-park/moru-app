@@ -379,7 +379,8 @@ fn a_kept_name_binds_new_rows_and_is_not_settled_again() {
     let previous = decide(&[source(Kind::Job, earlier)], std::slice::from_ref(&file));
     let installed = previous.as_installed(std::slice::from_ref(&file));
     // The job's base glossary binds the kept rendering, before any curation.
-    let rules = crate::sources::harvested_rules(&[], &installed, "ko_kr", || false).unwrap();
+    let rules =
+        crate::sources::harvested_rules(&[], Vec::new(), &installed, "ko_kr", || false).unwrap();
     let bound: Vec<_> = rules
         .iter()
         .map(|rule| (rule.source.as_str(), rule.target.as_str()))
@@ -434,7 +435,8 @@ fn kept_names_that_disagree_bind_nothing() {
     let previous = decide(&[source(Kind::Job, earlier)], &files);
     assert_eq!(previous.reused(), 2);
     let installed = previous.as_installed(&files);
-    let rules = crate::sources::harvested_rules(&[], &installed, "ko_kr", || false).unwrap();
+    let rules =
+        crate::sources::harvested_rules(&[], Vec::new(), &installed, "ko_kr", || false).unwrap();
     assert!(rules.is_empty(), "{rules:?}");
 }
 

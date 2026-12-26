@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::{Flaw, FlawKind};
-use crate::glossary::filter::inflected;
+use crate::glossary::filter::forms_of;
 use crate::glossary::{LangPair, TermOrigin, TermRule, vanilla};
 use crate::literal::{Class, class};
 
@@ -34,15 +34,15 @@ pub fn mention(source_locale: &str, text: &str, rule: &TermRule) -> Option<Menti
     surest
 }
 
-/// Where `text` has `surface` as a word of its own, in any case, or its
-/// plural.
+/// Where `text` has `surface` as a word of its own, in any case, or another
+/// form of it.
 fn places(text: &str, surface: &str) -> Vec<Range<usize>> {
     let folded = |c: char| c.to_lowercase().next().unwrap_or(c);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let lowered: Vec<char> = chars.iter().map(|&(_, c)| folded(c)).collect();
     let surface = surface.to_lowercase();
     let mut found = Vec::new();
-    for form in std::iter::once(surface.clone()).chain(inflected(&surface)) {
+    for form in std::iter::once(surface.clone()).chain(forms_of(&surface)) {
         let form: Vec<char> = form.chars().map(folded).collect();
         let (Some(&first), Some(&last)) = (form.first(), form.last()) else {
             continue;
@@ -73,6 +73,9 @@ fn places(text: &str, surface: &str) -> Vec<Range<usize>> {
 }
 
 fn sureness(source_locale: &str, text: &str, range: &Range<usize>, rule: &TermRule) -> Mention {
+    if rule.hint {
+        return Mention::Loose;
+    }
     let found = &text[range.clone()];
     let whole = text.trim_matches(|c: char| !c.is_alphanumeric()).len() <= found.len();
     let game = rule.origin == TermOrigin::Vanilla;

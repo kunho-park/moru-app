@@ -8,6 +8,7 @@
 //! row's identity is its source plus its key scope: one source term may
 //! carry several readings, one per key space.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -17,7 +18,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::{
-    LangPair, TermOrigin, TermRule, csv, filter, is_key_scope_pattern, normalize_key_scope, vanilla,
+    LangPair, TermOrigin, TermRule, csv, filter, is_key_scope_pattern, normalize_key_scope,
+    one_word, vanilla,
 };
 pub use crate::handlers::is_locale;
 
@@ -289,7 +291,7 @@ impl GlossaryStore {
         T: AsRef<str>,
     {
         let mut terms = self.load(pair);
-        let mut seen: std::collections::HashSet<String> = terms
+        let mut seen: HashSet<String> = terms
             .iter()
             .map(|term| term.source.trim().to_lowercase())
             .collect();
@@ -510,6 +512,20 @@ impl RunGlossary {
         &self.all
     }
 
+    /// Takes out what the person's earlier jobs called by one word. It was
+    /// settled for another pack, and [`one_word::confined`] tells what of it
+    /// may hold in this one.
+    pub fn take_one_word(&mut self) -> Vec<TermRule> {
+        let theirs =
+            |rule: &TermRule| rule.origin == TermOrigin::Extracted && one_word::is_one_word(rule);
+        if !self.rules().iter().any(theirs) {
+            return Vec::new();
+        }
+        let (taken, rest) = self.rules().iter().cloned().partition(theirs);
+        *self = RunGlossary::new(self.pair.clone(), rest);
+        taken
+    }
+
     /// Name harvesting changes the vocabulary. A clone retained by another
     /// consumer still refers to its original rules and matching index.
     pub fn append_harvested(&mut self, rules: Vec<TermRule>) {
@@ -538,11 +554,20 @@ impl RunGlossary {
 /// The rules a run prompts with: a vanilla row only when it is the game's
 /// name for content. Its interface strings (`Hold` → `홀드`, `Right` →
 /// `오른손`) are words mod text uses in other senses, so binding them
-/// misled the model and flagged good lines. `None` when nothing is left
-/// out, or when no bundled lang file of the source locale can tell.
+/// misled the model and flagged good lines. They still keep a mined name off
+/// the game's own word. `None` when nothing is left out, or when no bundled
+/// lang file of the source locale can tell.
 fn prompt_rules(pair: &LangPair, rules: &[TermRule]) -> Option<Vec<TermRule>> {
     let game = vanilla::game(&pair.source)?;
-    let keep = |rule: &TermRule| rule.origin != TermOrigin::Vanilla || game.names(&rule.source);
+    let games = rules.iter().filter(|r| r.origin == TermOrigin::Vanilla);
+    let words: HashSet<String> = games.map(|rule| rule.source.to_lowercase()).collect();
+    let keep = |rule: &TermRule| match rule.origin {
+        TermOrigin::Vanilla => game.names(&rule.source),
+        TermOrigin::Extracted if rule.key_scope.is_empty() => {
+            !words.contains(&rule.source.to_lowercase())
+        }
+        _ => true,
+    };
     if rules.iter().all(keep) {
         return None;
     }

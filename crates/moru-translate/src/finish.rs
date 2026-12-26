@@ -278,7 +278,7 @@ impl Finishing<'_> {
         let glossary = self.terms.index(&pair);
         let mut agreed = Agreed::new(&record.source, glossary, ledger, labels);
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
-        agreed.name(book.rules(&agreed.covered()));
+        agreed.name(book.rules(&sheet, &agreed.covered()));
         let options = &record.options;
         let style = style_directives(&record.target, options.speech_level, options.term_style);
         let frame = Frame::new(
@@ -503,7 +503,7 @@ impl Finishing<'_> {
         let redone = redone.into_iter().map(|row| sheet.rows[row].at.count());
         quality.redone = redone.sum();
         let book = Book::read(&sheet, |row| sheet.rows[row].delivered());
-        agreed.name(book.rules(&agreed.covered()));
+        agreed.name(book.rules(&sheet, &agreed.covered()));
         let delivered = |row: usize| sheet.rows[row].delivered();
         let voices = Voices::of(&sheet, self.scenes, &placed(self.scenes, &sheet));
         let apart = [
@@ -1179,7 +1179,7 @@ impl Work<'_, '_> {
             }
         }
         agreed.refresh();
-        agreed.name(book.rules(&agreed.covered()));
+        agreed.name(book.rules(self.sheet, &agreed.covered()));
         Ok(())
     }
 

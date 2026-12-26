@@ -255,7 +255,9 @@ fn fresh_terms<'a>(
         return Ok(None);
     }
     let (mut terms, version) = result?;
-    let Some(harvested) = sources::harvested_rules(terms.rules(), files, &pair.target, stop) else {
+    let learned = terms.take_one_word();
+    let harvested = sources::harvested_rules(terms.rules(), learned, files, &pair.target, stop);
+    let Some(harvested) = harvested else {
         return Ok(None);
     };
     terms.append_harvested(harvested);

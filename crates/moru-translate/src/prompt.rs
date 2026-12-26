@@ -16,8 +16,9 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use indexmap::IndexMap;
-use moru_core::glossary::miner::clean_text;
+use moru_core::glossary::miner::{clean_text, is_interface_key};
 use moru_core::glossary::{TermOrigin, TermRule, vanilla};
+use moru_core::jar::code_text;
 use moru_core::quality::{Mention, mention};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -436,8 +437,13 @@ pub(crate) fn names_in(source: &str, rules: &[TermRule], texts: &[(&str, &str)])
     let mut listed = Vec::with_capacity(rules.len());
     let mut loose = 0;
     for rule in rules {
-        let surest = seen.iter().filter_map(|text| mention(source, text, rule));
-        let surest = surest.max().unwrap_or(Mention::Loose);
+        let rows = texts.iter().zip(&seen);
+        let rows = rows.filter(|((key, _), text)| !(rule.hint && is_label(key, text, rule)));
+        let surest = rows.filter_map(|(_, text)| mention(source, text, rule));
+        let surest = match surest.max() {
+            None if rule.hint => continue,
+            surest => surest.unwrap_or(Mention::Loose),
+        };
         let sure = surest == Mention::Firm;
         let vanilla = rule.origin == TermOrigin::Vanilla;
         let game = game.as_ref().filter(|_| vanilla);
@@ -456,6 +462,13 @@ pub(crate) fn names_in(source: &str, rules: &[TermRule], texts: &[(&str, &str)])
         });
     }
     names(&listed)
+}
+
+/// Whether the row is a button, an option or a text of a mod's code that says
+/// the word `rule` is about and nothing else: `Hide` there hides something.
+fn is_label(key: &str, text: &str, rule: &TermRule) -> bool {
+    let word = text.trim_matches(|c: char| !c.is_alphanumeric());
+    (is_interface_key(key) || code_text::is_key(key)) && word.eq_ignore_ascii_case(&rule.source)
 }
 
 /// Where a rule holds, in words: `effect.*` is `effect`.

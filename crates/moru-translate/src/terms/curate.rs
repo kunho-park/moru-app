@@ -830,7 +830,7 @@ impl Curator<'_> {
                 kind: (rule.origin == TermOrigin::Vanilla)
                     .then(|| game?.kind(&rule.source))
                     .flatten(),
-                sure: true,
+                sure: !rule.hint,
             })
             .collect();
         prompt::names(&names)

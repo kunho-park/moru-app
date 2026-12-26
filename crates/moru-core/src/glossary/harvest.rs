@@ -8,7 +8,7 @@
 //! Only the source side is checked for noun-phrase shape; the target
 //! must pass the same localization test as other installed entries.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
@@ -100,9 +100,10 @@ pub fn build_term_rules<'a>(
 ) -> Vec<TermRule> {
     let mut harvest = Harvest::new(known.into_iter().map(str::to_lowercase).collect());
     for term in terms {
-        harvest.observe(term);
+        harvest.observe(term, "");
     }
-    harvest.finish(|| false).expect("not stopped")
+    let names = harvest.finish(|| false).expect("not stopped");
+    names.into_iter().map(|(rule, _)| rule).collect()
 }
 
 struct Reading {
@@ -110,6 +111,7 @@ struct Reading {
     spelling: String,
     count: usize,
     variants: BTreeMap<String, usize>,
+    homes: BTreeSet<String>,
 }
 
 /// Count distinct spellings, not every occurrence in every mod. `None` marks
@@ -127,7 +129,8 @@ impl Harvest {
         }
     }
 
-    pub fn observe(&mut self, term: TranslatedTerm) {
+    /// `home`: the mod whose file has it, empty for a file of no mod.
+    pub fn observe(&mut self, term: TranslatedTerm, home: &str) {
         let folded = term.source.to_lowercase();
         if self.known.contains(&folded) {
             return;
@@ -139,23 +142,30 @@ impl Harvest {
                     target: term.target,
                     count: 1,
                     variants: BTreeMap::new(),
+                    homes: BTreeSet::from([home.to_owned()]),
                 }));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 if let Some(reading) = slot.get_mut() {
                     if reading.target != term.target {
                         slot.insert(None);
-                    } else if reading.spelling == term.source {
-                        reading.count += 1;
                     } else {
-                        *reading.variants.entry(term.source).or_default() += 1;
+                        if !reading.homes.contains(home) {
+                            reading.homes.insert(home.to_owned());
+                        }
+                        if reading.spelling == term.source {
+                            reading.count += 1;
+                        } else {
+                            *reading.variants.entry(term.source).or_default() += 1;
+                        }
                     }
                 }
             }
         }
     }
 
-    pub fn finish(self, stop: impl Fn() -> bool) -> Option<Vec<TermRule>> {
+    /// The names, each with the mods that have it.
+    pub fn finish(self, stop: impl Fn() -> bool) -> Option<Vec<(TermRule, BTreeSet<String>)>> {
         let mut rules = Vec::new();
         for reading in self.sources.into_values() {
             if stop() {
@@ -170,11 +180,8 @@ impl Harvest {
                         reading.count = count;
                     }
                 }
-                rules.push(TermRule::new(
-                    reading.spelling,
-                    reading.target,
-                    TermOrigin::Extracted,
-                ));
+                let rule = TermRule::new(reading.spelling, reading.target, TermOrigin::Extracted);
+                rules.push((rule, reading.homes));
             }
         }
         Some(rules)

@@ -335,7 +335,7 @@ impl<'a> Seen<'a> {
 /// The namespace a pack file belongs to: the folder after its last
 /// `assets/` or `data/`, as `mods/create.jar!/assets/create/lang/en_us.json`
 /// belongs to `create`.
-fn namespace(file: &str) -> Option<&str> {
+pub(crate) fn namespace(file: &str) -> Option<&str> {
     let parts: Vec<&str> = file.split(['/', '\\']).collect();
     let at = parts
         .iter()

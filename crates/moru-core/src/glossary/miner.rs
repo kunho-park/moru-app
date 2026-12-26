@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use super::filter::inflected;
+use super::filter::{forms_of, inflected};
 use crate::literal::LiteralMatcher;
 use crate::placeholder::plain;
 
@@ -100,13 +100,18 @@ pub const PART_OF_NAMES: &str = "part of names";
 /// The name-key prefix word in `key` (`item`, `block`, … as written), or
 /// `None` when the key does not name game content.
 pub fn name_key_prefix(key: &str) -> Option<&str> {
-    if OTHER_KEY_RE.is_match(key) {
+    if is_interface_key(key) {
         return None;
     }
     NAME_KEY_RE
         .captures(key)
         .and_then(|found| found.get(1))
         .map(|m| m.as_str())
+}
+
+/// Whether `key` is one of a screen, an option or a message.
+pub fn is_interface_key(key: &str) -> bool {
+    OTHER_KEY_RE.is_match(key)
 }
 
 /// Whether `key` holds what a thing is called, not what is said about it.
@@ -443,7 +448,7 @@ impl Found {
             forms.insert(term.clone(), id);
         }
         for (id, term) in self.terms.keys().enumerate() {
-            for form in inflected(term) {
+            for form in forms_of(term) {
                 forms.entry(form).or_insert(id);
             }
         }

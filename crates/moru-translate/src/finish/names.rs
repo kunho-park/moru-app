@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 use moru_core::glossary::miner::clean_text;
+use moru_core::glossary::one_word::confined;
 use moru_core::glossary::{TermOrigin, TermRule};
 use moru_core::quality::{self, Mention, says};
 
@@ -16,6 +17,7 @@ use crate::review::together::Names;
 use crate::sources::StaticTerms;
 use crate::terms::curate::rendering;
 use crate::terms::desk::kind_scope;
+use crate::terms::propose::namespace;
 
 /// Lines a question quotes, and how much of each.
 const EXAMPLES: usize = 3;
@@ -115,17 +117,30 @@ impl Book {
         }
     }
 
-    /// The names as rules, where nothing else covers them yet.
-    pub fn rules(&self, covered: &HashSet<String>) -> Vec<TermRule> {
-        self.things
+    /// The names as rules for the rows of `sheet`, where nothing else covers
+    /// them yet.
+    pub fn rules(&self, sheet: &Sheet<'_>, covered: &HashSet<String>) -> Vec<TermRule> {
+        let home = |row: &usize| match namespace(sheet.rows[*row].at.file) {
+            Some(namespace) if !sheet.map => namespace.to_owned(),
+            _ => String::new(),
+        };
+        let names = self
+            .things
             .iter()
             .filter(|((name, _), _)| !covered.contains(name))
             .filter_map(|(_, naming)| {
-                let target = rendering(naming.most()?)?;
-                let rule = TermRule::new(&naming.thing.name, target, TermOrigin::Extracted);
-                Some(rule.with_scope(self.scope(&naming.thing)))
+                let most = naming.most()?;
+                let rule =
+                    TermRule::new(&naming.thing.name, rendering(most)?, TermOrigin::Extracted);
+                let homes = naming.renderings[most].iter().map(home).collect();
+                Some((rule.with_scope(self.scope(&naming.thing)), homes))
             })
-            .collect()
+            .collect();
+        let texts = sheet.rows.iter().map(|row| {
+            let user = namespace(row.at.file).unwrap_or(row.at.file);
+            (user, row.at.source)
+        });
+        confined(names, texts, || false).expect("not stopped")
     }
 
     /// Things the rows themselves do not agree on.

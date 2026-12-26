@@ -174,15 +174,17 @@ impl TranslationGraph {
     /// base glossary does not cover it (`known` holds its lowercased
     /// surfaces; explicit rules win).
     pub fn bindings(&self, known: &HashSet<String>) -> Vec<TermRule> {
-        self.bindings_controlled(known, || false)
-            .expect("uninterrupted graph bindings")
+        let names = self.bindings_controlled(known, || false);
+        let names = names.expect("uninterrupted graph bindings");
+        names.into_iter().map(|(rule, _)| rule).collect()
     }
 
+    /// [`TranslationGraph::bindings`], each with the files that call it so.
     pub fn bindings_controlled(
         &self,
         known: &HashSet<String>,
         mut should_stop: impl FnMut() -> bool,
-    ) -> Option<Vec<TermRule>> {
+    ) -> Option<Vec<(TermRule, Vec<&str>)>> {
         let mut rules = Vec::new();
         for (id, (surface, definers)) in self.defines.iter().enumerate() {
             if id.is_multiple_of(128) && should_stop() {
@@ -217,7 +219,12 @@ impl TranslationGraph {
             });
             if let Some((target, _)) = winner {
                 let display = clean_text(&self.files[first.0][first.1].source);
-                rules.push(TermRule::new(display, target, TermOrigin::Extracted));
+                let agree = definers
+                    .iter()
+                    .filter(|&&node| self.binding_target(node).as_ref() == Some(&target))
+                    .map(|&node| self.node_name(node).0)
+                    .collect();
+                rules.push((TermRule::new(display, target, TermOrigin::Extracted), agree));
             }
         }
         (!should_stop()).then_some(rules)

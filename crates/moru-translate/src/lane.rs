@@ -28,6 +28,7 @@ use moru_core::batching::Entries;
 use moru_core::entry::{EntryAction, TranslationFiller, classify_entry, translation_filler};
 use moru_core::glossary::LangPair;
 use moru_core::glossary::filter::IndexedTerms;
+use moru_core::glossary::one_word::confined;
 use moru_core::output::RowRule;
 use moru_core::placeholder::{self, ProtectedText};
 use moru_core::quality;
@@ -56,6 +57,7 @@ use crate::slow::{Drive, Slow, SlowTask};
 use crate::sources::{TermSource, TmMemory, covering_rule};
 use crate::terms::desk::Desk;
 use crate::terms::ledger::LedgerView;
+use crate::terms::propose::namespace;
 use crate::terms::{TermLog, TermMessage};
 use crate::texts::{self, Lines, Texts};
 use crate::throttle::{self, Dropped};
@@ -2005,10 +2007,26 @@ impl<'a> Lane<'a> {
                 };
                 // A term the ledger decided binds as decided, not as named.
                 known.extend(self.desk.view().surfaces().cloned());
-                let rules = graph
+                // A map is one work, and a name in it holds in all of it.
+                let map = self.config.options.map;
+                let home = |file: &str| match namespace(file) {
+                    Some(namespace) if !map => namespace.to_owned(),
+                    _ => String::new(),
+                };
+                let names: Option<Vec<_>> = graph
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .bindings_controlled(&known, self.probe("graph"));
+                    .bindings_controlled(&known, self.probe("graph"))
+                    .map(|names| {
+                        let homes = |files: Vec<&str>| files.into_iter().map(home).collect();
+                        let names = names.into_iter();
+                        names.map(|(rule, files)| (rule, homes(files))).collect()
+                    });
+                let texts = prepared.iter().flat_map(|p| {
+                    let user = namespace(p.rel).unwrap_or(p.rel);
+                    p.source.values().map(move |text| (user, text.as_str()))
+                });
+                let rules = names.and_then(|names| confined(names, texts, self.probe("graph")));
                 let Some(rules) = rules else {
                     return interrupted();
                 };

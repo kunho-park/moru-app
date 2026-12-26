@@ -834,6 +834,7 @@ impl<'a> Lane<'a> {
                 let mut rules = index.select([(key.as_str(), name.as_str())]);
                 rules.retain(|rule| {
                     rule.origin != TermOrigin::Vanilla
+                        && !rule.hint
                         && !ledger.supersedes(rule)
                         && rule
                             .surfaces()

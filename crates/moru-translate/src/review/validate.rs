@@ -59,6 +59,7 @@ fn candidate(glossary: &RunGlossary, row: Row<'_>, after: &str) -> Vec<ReviewIss
     // Selecting independently for each key is important: e.g. the entity
     // Wither and the effect Wither must not require each other's target.
     let mut terms = glossary.terms_for(pair, [(row.key, row.source)]);
+    terms.retain(|term| !term.hint);
     // As in the lane, the game's names hold only on the game's own keys: mod
     // text may say `Stone` its own way without a warning on the row.
     if !vanilla::game(&pair.source).is_some_and(|game| game.defines(row.key)) {

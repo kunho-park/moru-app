@@ -317,6 +317,70 @@ async fn worker_replies_follow_the_actual_request_not_the_last_active_file() {
     );
 }
 
+/// A run binds what it called a thing. By one word that is the thing's name in
+/// its own mod only: other mods have buttons.
+#[tokio::test]
+async fn a_word_the_run_translated_for_one_mod_stays_with_that_mod() {
+    let file = |namespace: &str, rows: &[(&str, &str)]| LaneFile {
+        path: format!("mods/{namespace}.jar!/assets/{namespace}/lang/en_us.json"),
+        handler: "language".into(),
+        namespace: namespace.into(),
+        source: rows
+            .iter()
+            .map(|(key, text)| (key.to_string(), text.to_string()))
+            .collect(),
+        existing: IndexMap::new(),
+    };
+    let files = [
+        file(
+            "deer",
+            &[
+                ("item.deer.hide", "Hide"),
+                ("item.deer.hide.tooltip", "The Hide of a deer keeps warm"),
+            ],
+        ),
+        file("map", &[("gui.map.a", "Click to hide all of the map")]),
+        file("jade", &[("gui.jade.a", "Whether to hide the overlay")]),
+        file("emi", &[("gui.emi.a", "Search or hide the item list")]),
+        file("menu", &[("gui.menu.hide", "Hide")]),
+    ];
+    let model = ScriptedModel::new("test/one-word", |messages: &Messages| {
+        answer(messages, |text| {
+            let said = if text.contains("Hide") {
+                "가죽"
+            } else {
+                "번역"
+            };
+            Some(said.to_owned())
+        })
+    });
+    let config = LaneConfig {
+        pair: LangPair::new("en_us", "ko_kr"),
+        options: JobOptions {
+            use_graph: true,
+            batch_size: 1,
+            ..plain_options()
+        },
+        transport: quick_transport(),
+        session: "one-word".into(),
+    };
+    let control = JobControl::new();
+    let terms = StaticTerms::default();
+    let lane = Lane::new(&config, &model, &terms, None, &control, &|_| {}, None, None);
+    lane.run(&files).await;
+    let named = |row: &str| {
+        let users = user_messages(&model);
+        let about = users.iter().filter(|user| requested(user) == [row]);
+        about
+            .map(|user| user.contains("Hide → 가죽"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named("The Hide of a deer keeps warm"), [true]);
+    assert_eq!(named("Click to hide all of the map"), [false]);
+    // Its own name, and the button of the menu.
+    assert!(named("Hide").iter().all(|told| !told));
+}
+
 #[tokio::test]
 async fn pause_finishes_in_flight_batches_and_resume_sends_nothing_twice() {
     let dir = tempfile::tempdir().unwrap();

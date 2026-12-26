@@ -1039,7 +1039,6 @@ async fn job_with_pictures(seen: fn() -> Reply) -> (usize, usize, Vec<String>) {
             pictures: Pictures {
                 drawn: &drawn,
                 store: None,
-                redraw: None,
             },
             pack: None,
             again: false,

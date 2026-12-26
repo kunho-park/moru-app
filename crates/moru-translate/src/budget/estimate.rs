@@ -457,10 +457,8 @@ const DRAWN_TOKENS: f64 = 9.0;
 /// back about it.
 const PICTURE_PROMPT: f64 = 2_300.0;
 const PICTURE_ANSWER: f64 = 500.0;
-/// The same for its words cut out, and for the look at it with their
-/// translation in it.
+/// What comes back about its words cut out.
 const CUTOUTS_ANSWER: f64 = 120.0;
-const PROOF_ANSWER: f64 = 150.0;
 
 /// Pictures that are looked at one by one.
 fn looked_at(pictures: usize) -> f64 {
@@ -552,9 +550,9 @@ pub fn estimate(
         add(
             Stage::Pictures,
             Role::Pictures,
-            sheets + looked * 3.0,
-            (sheets + looked * 3.0) * PICTURE_PROMPT,
-            looked * (PICTURE_ANSWER + CUTOUTS_ANSWER + PROOF_ANSWER) + sheets * ROW,
+            sheets + looked * 2.0,
+            (sheets + looked * 2.0) * PICTURE_PROMPT,
+            looked * (PICTURE_ANSWER + CUTOUTS_ANSWER) + sheets * ROW,
         );
     }
     let work = &work.with_drawn();

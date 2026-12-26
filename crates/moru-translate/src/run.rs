@@ -38,7 +38,7 @@ use crate::lane::{
 };
 use crate::model::TranslationModel;
 use crate::model::probe::Probe;
-use crate::pictures::{self, Drawn, OpenRedraw, PicturesRun, ProofRun, Readings};
+use crate::pictures::{self, Drawn, PicturesRun, Readings};
 use crate::previous::Previous;
 use crate::result;
 use crate::review::{Held, Review, ReviewError};
@@ -271,9 +271,6 @@ pub struct Pictures<'a> {
     pub drawn: &'a [Drawn],
     /// Where what was read in them is kept for the person's next jobs.
     pub store: Option<&'a Path>,
-    /// Draws them with their translation, to be looked at once more before
-    /// the job is done; `None` takes them as they come.
-    pub redraw: Option<OpenRedraw<'a>>,
 }
 
 /// What a whole run works on.
@@ -312,8 +309,8 @@ pub struct Crew<'a> {
     pub reviewer: Option<&'a dyn TranslationModel>,
     /// Settles what reviewers disagree on; `None` asks the reviewer.
     pub merger: Option<&'a dyn TranslationModel>,
-    /// Reads what is drawn into pictures, and looks at the new ones; `None`
-    /// asks whoever of the others sees.
+    /// Reads what is drawn into pictures; `None` asks whoever of the others
+    /// sees.
     pub pictures: Option<&'a dyn TranslationModel>,
 }
 
@@ -836,11 +833,7 @@ impl Stages<'_> {
             requests: &self.told.requests,
             before: self.before,
         };
-        let outcome = finishing.run(outcome, review).await?;
-        if outcome.stop == Stop::Completed && !drawn.is_empty() {
-            self.look_over(pictures, read, &drawn, &outcome).await;
-        }
-        Ok(ended(outcome))
+        Ok(ended(finishing.run(outcome, review).await?))
     }
 
     /// Those who may read a picture, the one for it first.
@@ -851,31 +844,6 @@ impl Stages<'_> {
             .flatten()
             .chain([crew.translator])
             .collect()
-    }
-
-    /// Have the pictures looked at once more with what the job delivers for
-    /// them.
-    async fn look_over(
-        &self,
-        pictures: Pictures<'_>,
-        read: Readings,
-        files: &[LaneFile],
-        outcome: &LaneOutcome,
-    ) {
-        let Some(open) = pictures.redraw else { return };
-        let rows = file_outputs(&outcome.entries, files, &self.job.record.model);
-        let texts = rows.iter().flat_map(|file| &file.fresh);
-        let texts = texts.map(|(key, text)| (key.as_str(), text.as_str()));
-        let run = ProofRun {
-            drawn: pictures.drawn,
-            store: pictures.store,
-            open,
-            models: &self.seers(),
-            control: self.control,
-            events: self.events,
-            transport: &self.transport,
-        };
-        pictures::prove(&self.job, run, read, &texts.collect()).await;
     }
 
     /// What is drawn into the job's pictures, read by an earlier run or now.

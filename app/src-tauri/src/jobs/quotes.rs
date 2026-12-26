@@ -101,7 +101,6 @@ impl Workbench {
                 previous.is_some_and(|previous| previous.get(file, key, text).is_some())
             },
         );
-        work.pictures = self.unread(None, scan);
         let mut offers: Vec<Offer> = Vec::new();
         for preset in Preset::ALL {
             let Some(crew) = self.run_crew(&settings, preset) else {
@@ -110,6 +109,7 @@ impl Workbench {
             if offers.iter().any(|offer| offer.crew == crew) {
                 continue;
             }
+            work.pictures = self.unread(None, &crew.pictures, scan);
             let quote = |slow| {
                 let options = crew.options(&settings, Some(slow));
                 let chains = self.chains(&crew.translate, &options).ok()?;
@@ -172,13 +172,13 @@ impl Workbench {
             }
             let scan = this.scan_job(&job, job.record.options.scope.as_ref())?;
             let mut work = this.work_left(&job, &scan, reads_again(&job))?;
-            work.pictures = this.unread(Some(&job), &scan);
             let limit = this.settings().translation.budget_usd;
             let before = Before::of(&job);
             let quoted = ready.into_iter().filter_map(|ai| {
                 let mut record = job.record.clone();
                 this.hand_over(&mut record, &ai.provider).ok()?;
                 let chains = this.chains(&record.model, &record.options).ok()?;
+                work.pictures = this.unread(Some(&job), record.pictures_reader(), &scan);
                 Some(JobAi {
                     crew: RunCrew::of_job(&record),
                     quote: chains.quote(&work, &record.options, limit, &before),
@@ -214,7 +214,7 @@ impl Workbench {
         let options = &job.record.options;
         let chains = self.chains(&job.record.model, options)?;
         let mut work = self.work_left(job, scan, again)?;
-        work.pictures = self.unread(Some(job), scan);
+        work.pictures = self.unread(Some(job), job.record.pictures_reader(), scan);
         let limit = self.settings().translation.budget_usd;
         Ok(chains.quote(&work, options, limit, &Before::of(job)))
     }
@@ -256,9 +256,9 @@ impl Workbench {
         .flatten()
     }
 
-    /// Pictures of `scan` a run would have to look at.
-    fn unread(&self, job: Option<&JobDir>, scan: &Scan) -> usize {
-        let store = moru_runtime::pictures::readings_dir(&self.0.data);
+    /// Pictures of `scan` that `reader`, a model, would have to look at.
+    fn unread(&self, job: Option<&JobDir>, reader: &str, scan: &Scan) -> usize {
+        let store = moru_runtime::pictures::readings_dir(&self.0.data, reader);
         moru_translate::pictures::unread(job, &scan.pictures, Some(&store))
     }
 }

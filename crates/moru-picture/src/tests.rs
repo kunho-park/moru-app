@@ -1,6 +1,7 @@
 //! Pictures drawn here, lettered here and read as well as can be, so that it
 //! is known to the pixel what has to come out.
 
+mod block;
 mod font;
 mod gone;
 mod odd;

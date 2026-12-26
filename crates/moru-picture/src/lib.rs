@@ -5,6 +5,7 @@
 //! Nothing here knows what the picture is for, reads a file or asks a model.
 
 mod art;
+mod block;
 mod colour;
 mod doubt;
 mod draw;
@@ -125,6 +126,8 @@ pub enum Role {
     /// Something to type or to look up as it is.
     Code,
     Number,
+    /// Nobody is sure what it says, so it stays.
+    Unsure,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,6 +201,13 @@ pub fn redraw(
     fonts: &mut Fonts,
 ) -> (Image, Vec<Outcome>) {
     set::redraw(canvas, reading, texts, fonts)
+}
+
+/// A number for each of `pieces` in a picture of that size, the same for those
+/// of one block: the lines of a list, a heading and what is right below it.
+/// Half of it in another language would look broken.
+pub fn blocks(width: u32, height: u32, pieces: &[Piece]) -> Vec<usize> {
+    block::blocks((width, height), pieces)
 }
 
 /// Put right where `reading` says its pieces are, by the letters that are

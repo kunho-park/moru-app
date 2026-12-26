@@ -187,7 +187,7 @@ pub fn expect(job: &JobDir, inputs: &Inputs<'_>) -> Result<Estimate, String> {
         inputs.again,
     )
     .map_err(|e| e.to_string())?;
-    let Pictures { drawn, store, .. } = inputs.pictures;
+    let Pictures { drawn, store } = inputs.pictures;
     work.pictures = moru_translate::pictures::unread(Some(job), drawn, store);
     let options = &job.record.options;
     let of = |own: &Option<String>| own.clone().unwrap_or_else(|| job.record.model.clone());

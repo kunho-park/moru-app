@@ -287,8 +287,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         scenes: &scan.scenes,
         pictures: Pictures {
             drawn: &drawn,
-            store: Some(&pictures::readings_dir(&data)),
-            redraw: Some(&pictures::redraws(&data, args.run.fetches_nothing())),
+            store: Some(&pictures::readings_dir(&data, job.record.pictures_reader())),
         },
         pack: Some(&PackFacts::of(&scan)),
         again: false,

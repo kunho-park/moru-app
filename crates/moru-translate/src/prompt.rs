@@ -74,7 +74,6 @@ const BRIEF: &str = include_str!("../prompts/brief.md");
 const REVIEW: &str = include_str!("../prompts/review.md");
 const PICTURES: &str = include_str!("../prompts/pictures.md");
 const PICKING: &str = include_str!("../prompts/picking.md");
-const PROOF: &str = include_str!("../prompts/proof.md");
 const CUTOUTS: &str = include_str!("../prompts/cutouts.md");
 
 fn filled(template: &str, source: &str, target: &str) -> String {
@@ -644,18 +643,6 @@ pub fn cutouts(count: usize) -> Messages {
     Messages {
         system: CUTOUTS.trim_end().to_owned(),
         user: format!("{count} cut-outs."),
-    }
-}
-
-/// Look at a picture again whose lettering `replaced` was set anew.
-pub fn proof(source: &str, target: &str, place: &str, replaced: &[&str]) -> Messages {
-    let replaced: Vec<String> = replaced
-        .iter()
-        .map(|text| serde_json::to_string(text).expect("a text serializes"))
-        .collect();
-    Messages {
-        system: filled(PROOF, source, target),
-        user: format!("A picture {place}. Replaced: {}.", replaced.join(", ")),
     }
 }
 

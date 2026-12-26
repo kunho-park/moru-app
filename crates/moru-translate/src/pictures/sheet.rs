@@ -27,7 +27,7 @@ impl Scale {
         let side = image.width.max(image.height).max(1);
         match side > LARGE {
             true => Scale::Down(side.div_ceil(LARGE)),
-            false => Scale::Up((SMALL / side).clamp(1, 8)),
+            false => Scale::Up(SMALL.div_ceil(side).min(8)),
         }
     }
 
@@ -84,37 +84,26 @@ pub(super) fn alone(image: &Image) -> Vec<u8> {
     sheet.png()
 }
 
-/// A picture and what became of it, numbered, the longer sides together.
-pub(super) fn both(old: &Image, new: &Image) -> Vec<u8> {
-    let wide = old.width > old.height;
-    let scale = Scale::into(old, if wide { LARGE } else { SMALL });
-    let (width, height) = scale.size(old);
-    let (across, down) = (width + GAP, height + LABEL + GAP);
-    let (columns, rows) = if wide { (1, 2) } else { (2, 1) };
-    let mut sheet = Sheet::new(columns * across, rows * down);
-    for (at, image) in (0u32..).zip([old, new]) {
-        let (left, top) = (at % columns * across, at / columns * down);
-        sheet.number(at + 1, (left, top));
-        sheet.put(image, scale, (left, top + LABEL));
-    }
-    sheet.png()
-}
-
-/// The widest a cut-out gets, and how high a line of it should be.
+/// How high a line of a cut-out is in one look and the next. Larger letters
+/// are not read better: Luna got every letter of 30 pieces right at 48, one in
+/// twenty wrong at 40 and one in ten at 96.
+pub(super) const LINES: [f32; 2] = [48.0, 40.0];
+/// The widest a cut-out gets.
 const CUTOUT: f32 = 1000.0;
-const LINE: f32 = 48.0;
-/// How high a sheet of cut-outs gets: a model sees a longer one smaller.
+/// How high a sheet of them gets: a model sees a longer one smaller.
 const SHEET: u32 = 1200;
 
-/// The lettering of `pieces` upright and enlarged, on as few sheets as hold
-/// them, and how many are on each. A later `look` shows more around them, at
-/// another size.
-pub(super) fn cutouts(image: &Image, pieces: &[&Piece], look: usize) -> Vec<(usize, Vec<u8>)> {
-    let cuts = pieces.iter().map(|piece| cut_out(image, piece, look));
-    let mut sheets: Vec<Vec<Image>> = Vec::new();
+/// The lettering of `pieces` upright, enlarged until a line is `line` pixels
+/// high, on as few sheets as hold them, and how many are on each.
+pub(super) fn cutouts(image: &Image, pieces: &[&Piece], line: f32) -> Vec<(usize, Vec<u8>)> {
+    let cuts: Vec<Sheet> = pieces
+        .iter()
+        .map(|piece| cut_out(image, piece, line))
+        .collect();
+    let mut sheets: Vec<Vec<Sheet>> = Vec::new();
     let mut left = 0;
     for cut in cuts {
-        let height = cut.height + LABEL + GAP;
+        let height = cut.height() + LABEL + GAP;
         if height > left {
             sheets.push(Vec::new());
             left = SHEET;
@@ -122,30 +111,30 @@ pub(super) fn cutouts(image: &Image, pieces: &[&Piece], look: usize) -> Vec<(usi
         left = left.saturating_sub(height);
         sheets.last_mut().expect("there is one").push(cut);
     }
-    let sheet = |cuts: &Vec<Image>| {
+    let sheet = |cuts: &Vec<Sheet>| {
         let width = cuts.iter().map(|cut| cut.width).max().unwrap_or(1);
-        let height = cuts.iter().map(|cut| cut.height + LABEL + GAP).sum();
+        let height = cuts.iter().map(|cut| cut.height() + LABEL + GAP).sum();
         let mut sheet = Sheet::new(width + GAP, height);
         let mut top = 0;
         for (number, cut) in (1u32..).zip(cuts) {
             sheet.number(number, (0, top));
-            sheet.put(cut, Scale::Up(1), (0, top + LABEL));
-            top += cut.height + LABEL + GAP;
+            sheet.paste(cut, top + LABEL);
+            top += cut.height() + LABEL + GAP;
         }
         (cuts.len(), sheet.png())
     };
     sheets.iter().map(sheet).collect()
 }
 
-fn cut_out(image: &Image, piece: &Piece, look: usize) -> Image {
+fn cut_out(image: &Image, piece: &Piece, wanted: f32) -> Sheet {
     let [left, top, right, bottom] = piece.bounds;
     let (across, down) = (image.width as f32 / 1000.0, image.height as f32 / 1000.0);
     let line = (bottom - top) * down / piece.text.lines().count().max(1) as f32;
-    let around = 2.0 + line * 0.15 * (1 + look) as f32;
+    let around = 2.0 + line * 0.15;
     let width = ((right - left) * across + 2.0 * around).max(1.0);
     let height = ((bottom - top) * down + 2.0 * around).max(1.0);
-    let wanted = LINE * (1.0 + 0.5 * look as f32) / line.max(1.0);
-    let scale = wanted.clamp(1.0, 8.0).min(CUTOUT / width);
+    let scale = (wanted / line.max(1.0)).clamp(1.0, 12.0);
+    let scale = scale.min(CUTOUT / width);
     let (sin, cos) = piece.angle.to_radians().sin_cos();
     let middle = ((left + right) / 2.0 * across, (top + bottom) / 2.0 * down);
     let size = |length: f32| (length * scale).round().max(1.0) as u32;
@@ -170,12 +159,10 @@ fn cut_out(image: &Image, piece: &Piece, look: usize) -> Image {
             let colour = pixel(part(x, dx), part(y, dy));
             (0..3).for_each(|c| sum[c] += u32::from(colour[c]));
         }
-        let [r, g, b] = sum.map(|c| (c / (each * each)) as u8);
-        pixels.push([r, g, b, 255]);
+        pixels.push(sum.map(|c| (c / (each * each)) as u8));
     }
-    Image {
+    Sheet {
         width: columns,
-        height: rows,
         pixels,
     }
 }
@@ -221,6 +208,10 @@ impl Sheet {
         }
     }
 
+    fn height(&self) -> u32 {
+        (self.pixels.len() / self.width.max(1) as usize) as u32
+    }
+
     fn set(&mut self, x: u32, y: u32, colour: [u8; 3]) {
         self.pixels[y as usize * self.width as usize + x as usize] = colour;
     }
@@ -229,6 +220,15 @@ impl Sheet {
         let (width, height) = scale.size(image);
         for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
             self.set(left + x, top + y, scale.at(image, x, y));
+        }
+    }
+
+    /// `other` at the left, `top` down.
+    fn paste(&mut self, other: &Sheet, top: u32) {
+        let rows = other.pixels.chunks(other.width.max(1) as usize);
+        for (y, row) in (top..).zip(rows) {
+            let start = y as usize * self.width as usize;
+            self.pixels[start..start + row.len()].copy_from_slice(row);
         }
     }
 
@@ -246,7 +246,7 @@ impl Sheet {
 
     fn png(self) -> Vec<u8> {
         let mut out = Vec::new();
-        let height = (self.pixels.len() / self.width.max(1) as usize) as u32;
+        let height = self.height();
         let mut encoder = png::Encoder::new(&mut out, self.width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_compression(png::Compression::Fast);

@@ -484,6 +484,17 @@ impl JobRecord {
         Scanner::new(&self.source, &self.target, &[]).with_map_pack(self.map_source().pack)
     }
 
+    /// Who is to read its pictures, `provider/model`.
+    pub fn pictures_reader(&self) -> &str {
+        let JobOptions {
+            pictures_model,
+            terms_model,
+            ..
+        } = &self.options;
+        let reader = pictures_model.as_ref().or(terms_model.as_ref());
+        reader.unwrap_or(&self.model)
+    }
+
     /// What the person set for every line of it.
     pub fn style(&self) -> String {
         let options = &self.options;

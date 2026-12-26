@@ -3,7 +3,6 @@
 //! translation into the picture ([`moru_picture::redraw`]).
 
 mod cutouts;
-mod proof;
 mod sheet;
 #[cfg(test)]
 mod tests;
@@ -40,9 +39,6 @@ use crate::lane::{
 };
 use crate::model::TranslationModel;
 use crate::prompt::{self, Messages};
-
-use proof::Proof;
-pub(crate) use proof::{ProofRun, prove};
 
 const FILE: &str = "pictures.json";
 /// Changes when pictures are read in another way, so that a job reads them
@@ -96,19 +92,7 @@ pub struct Read {
     pub shown: Vec<Shown>,
     #[serde(flatten)]
     pub reading: Reading,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    proof: Option<Proof>,
 }
-
-/// Draws a job's pictures with their translation.
-pub trait Redraw: Send {
-    /// The picture `id` with what `texts` has for the keys of its rows, and
-    /// the keys of those that are not in it; `None` when it stays as it is.
-    fn redrawn(&mut self, id: &str, texts: &HashMap<&str, &str>) -> Option<(Image, Vec<String>)>;
-}
-
-/// Opens the pictures of a job with what was read in them.
-pub type OpenRedraw<'a> = &'a (dyn Fn(&JobDir, Readings) -> Result<Box<dyn Redraw>, String> + Sync);
 
 /// What was read in a job's pictures, by their ids. One without words is in
 /// here too, so nobody looks at it again.
@@ -140,20 +124,13 @@ impl Read {
             place: drawn.place.clone(),
             shown: drawn.shown.clone(),
             reading,
-            proof: None,
         }
     }
 
-    /// Whether these `texts` came out wrong when they were drawn into it, so
-    /// that it stays as it is.
-    pub fn spoiled_by(&self, texts: &[Option<&str>]) -> bool {
-        self.proof
-            .as_ref()
-            .is_some_and(|proof| proof.refuses(texts))
-    }
-
-    fn is_spoiled(&self) -> bool {
-        self.proof.as_ref().is_some_and(Proof::is_bad)
+    /// Whether it has lettering, and nobody could read any of it for sure.
+    pub fn is_unsure(&self) -> bool {
+        let mut pieces = self.reading.pieces.iter();
+        pieces.any(|piece| piece.role == Kind::Unsure) && self.words().next().is_none()
     }
 
     /// The key of the row that has the piece at `at`. It ends in no number:
@@ -237,12 +214,6 @@ impl Read {
 }
 
 impl Readings {
-    /// Those whose translation came out wrong when it was drawn into them.
-    pub fn spoiled(&self) -> impl Iterator<Item = (&str, &Read)> {
-        let read = self.read.iter().map(|(id, read)| (id.as_str(), read));
-        read.filter(|(_, read)| read.is_spoiled())
-    }
-
     /// The job's own; none before its pictures were read.
     pub fn load(job: &JobDir) -> Result<Readings, JobError> {
         let path = job.dir.join(FILE);
@@ -293,15 +264,15 @@ impl Readings {
 }
 
 /// How many pictures a run would have to read: neither the job nor an
-/// earlier one did, or what it drew came out wrong.
+/// earlier one did.
 pub fn unread(job: Option<&JobDir>, drawn: &[Drawn], store: Option<&Path>) -> usize {
     let known = job.and_then(|job| Readings::load(job).ok());
     let known = known.unwrap_or_default();
-    let open = |drawn: &&Drawn| match known.read.get(&drawn.id) {
-        Some(read) => read.is_spoiled(),
-        None => kept(store, &drawn.id).is_none(),
-    };
-    drawn.iter().filter(open).count()
+    drawn
+        .iter()
+        .filter(|drawn| !known.read.contains_key(&drawn.id))
+        .filter(|drawn| kept(store, &drawn.id).is_none())
+        .count()
 }
 
 /// Pictures that are one but for clear margins: a map hangs the same poster
@@ -406,14 +377,13 @@ pub(crate) struct PicturesRun<'a> {
     pub transport: &'a TransportPolicy,
 }
 
-/// Read the pictures nobody read yet, and those whose translation came out
-/// wrong, and keep with the job what is in all of them. One that can't be
-/// read stays as it is: a picture never fails a job. `Err` when the provider
-/// or the budget ended the run; what was read until then is kept.
+/// Read the pictures nobody read yet and keep with the job what is in all of
+/// them. One that can't be read stays as it is: a picture never fails a job.
+/// `Err` when the provider or the budget ended the run; what was read until
+/// then is kept.
 pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings, Pause> {
     let mut readings = Readings::load(job).unwrap_or_default();
     let before = readings.clone();
-    readings.read.retain(|_, read| !read.is_spoiled());
     let open: Vec<&Drawn> = run
         .drawn
         .iter()
@@ -451,12 +421,6 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
         }
         _ => None,
     };
-    // One nobody could read again keeps what was read before.
-    for (id, read) in &before.read {
-        if !readings.read.contains_key(id) {
-            readings.read.insert(id.clone(), read.clone());
-        }
-    }
     let order: HashMap<&str, usize> = run
         .drawn
         .iter()

@@ -375,129 +375,6 @@ async fn the_same_picture_in_two_frames_is_read_and_translated_once() {
     assert_eq!(again, read);
 }
 
-/// Draws a grey bar for the letters of the pictures in `job`, and says which.
-struct Bars(Vec<Drawn>, Arc<Mutex<Vec<String>>>);
-
-impl Redraw for Bars {
-    fn redrawn(&mut self, id: &str, texts: &HashMap<&str, &str>) -> Option<(Image, Vec<String>)> {
-        let text = texts.get(format!("{id}.0_text").as_str())?;
-        self.1.lock().unwrap().push(format!("{id}: {text}"));
-        let mut image = (self.0.iter().find(|drawn| drawn.id == id)?.image)();
-        image.pixels[..100].fill([99, 99, 99, 255]);
-        Some((image, vec![format!("{id}.1_text")]))
-    }
-}
-
-/// The readings of `job` after its new pictures were looked at, and which
-/// were drawn for that.
-async fn proven(
-    job: &JobDir,
-    drawn: &[Drawn],
-    store: Option<&Path>,
-    texts: &[(&str, &str)],
-    model: &ScriptedModel,
-) -> (Readings, Vec<String>) {
-    let (control, transport) = (JobControl::new(), TransportPolicy::default());
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let open = |_: &JobDir, _: Readings| -> Result<Box<dyn Redraw>, String> {
-        Ok(Box::new(Bars(drawn.to_vec(), log.clone())))
-    };
-    let run = ProofRun {
-        drawn,
-        store,
-        open: &open,
-        models: &[model],
-        control: &control,
-        events: &|_| {},
-        transport: &transport,
-    };
-    let texts = texts.iter().copied().collect();
-    prove(job, run, Readings::load(job).unwrap(), &texts).await;
-    let log = log.lock().unwrap().clone();
-    (Readings::load(job).unwrap(), log)
-}
-
-#[tokio::test]
-async fn a_picture_that_came_out_wrong_stays_and_is_read_anew_next_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join("pictures");
-    let drawn = ["aa", "bb", "cc"].map(|id| picture(id, true));
-    let job = job(dir.path(), "proof");
-    // The second piece is one the drawing leaves out.
-    let [left, top, right, bottom] = thousandths();
-    let middle = left + (right - left) * 0.513;
-    let two = [
-        piece("Grain", [left, top, middle, bottom]),
-        piece("Grain", [middle, top, right, bottom]),
-    ];
-    let reader = eye(move |_| answer(&two));
-    look(&job, &drawn, Some(&store), &reader).await.unwrap();
-
-    let texts = [
-        ("aa.0_text", "곡식"),
-        ("aa.1_text", "안 그려진 말"),
-        ("bb.0_text", "낟알"),
-    ];
-    let asked = Arc::new(Mutex::new(0));
-    let count = asked.clone();
-    let looks = eye(move |messages| {
-        assert_eq!(
-            messages.user,
-            "A picture on the walls of the map \"Mill\". Replaced: \"Grain\"."
-        );
-        *count.lock().unwrap() += 1;
-        Reply::text(r#"{"reads": ["곡식"], "left": [], "lost": []}"#)
-    });
-    let (read, log) = proven(&job, &drawn, Some(&store), &texts, &looks).await;
-    assert_eq!(log, ["aa: 곡식", "bb: 낟알"]);
-    let spoiled =
-        |read: &Readings| -> Vec<String> { read.spoiled().map(|(id, _)| id.to_owned()).collect() };
-    assert_eq!(spoiled(&read), ["bb"]);
-    // Only with the text it was looked at with.
-    let bb = &read.read["bb"];
-    assert_eq!(bb.reading.pieces.len(), 2);
-    assert!(bb.spoiled_by(&[Some("낟알"), None]) && !bb.spoiled_by(&[Some("곡식"), None]));
-    // What is known is not looked at again.
-    let (again, log) = proven(&job, &drawn, Some(&store), &texts, &looks).await;
-    assert_eq!((again, log.len()), (read, 0));
-    assert_eq!(*asked.lock().unwrap(), 2);
-
-    // The next run reads that one again, and nothing else.
-    assert_eq!(unread(Some(&job), &drawn, Some(&store)), 1);
-    let reader = eye(|_| answer(&[piece("Grains", thousandths())]));
-    let read = look(&job, &drawn, Some(&store), &reader).await.unwrap();
-    assert_eq!(looks_at(&reader), 1);
-    assert_eq!(read.read["bb"].reading.pieces[0].text, "Grains");
-    assert_eq!(read.read.keys().collect::<Vec<_>>(), ["aa", "bb", "cc"]);
-    assert!(spoiled(&read).is_empty());
-}
-
-#[tokio::test]
-async fn a_look_that_tells_nothing_spoils_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let drawn = [picture("aa", true)];
-    let texts = [("aa.0_text", "곡식")];
-    let answers = [
-        Reply::text("It looks fine."),
-        Reply::error(Some(400), "image input is not supported"),
-        Reply::error(
-            Some(429),
-            "insufficient_quota: You exceeded your current quota",
-        ),
-    ];
-    for (n, reply) in answers.into_iter().enumerate() {
-        let job = job(dir.path(), &format!("mute-{n}"));
-        let reader = eye(|_| answer(&[piece("Grain", thousandths())]));
-        let read = look(&job, &drawn, None, &reader).await.unwrap();
-        let mute = eye(move |_| reply.clone());
-        assert_eq!(proven(&job, &drawn, None, &texts, &mute).await.0, read);
-    }
-    // A model that reads only words isn't asked.
-    let job = job(dir.path(), "mute-0");
-    let blind = ScriptedModel::new("test/blind", |_| panic!("it can't see"));
-    proven(&job, &drawn, None, &texts, &blind).await;
-}
-
 #[tokio::test]
 async fn sheets_tell_which_of_many_pictures_have_words() {
     let dir = tempfile::tempdir().unwrap();
@@ -616,8 +493,8 @@ async fn agreed(drawn: &str, looks: &[&str]) -> Vec<String> {
     let read = look(&job, &[picture("aa", true)], None, &model)
         .await
         .unwrap();
-    let pieces = &read.read["aa"].reading.pieces;
-    pieces.iter().map(|piece| piece.text.clone()).collect()
+    let words = read.read["aa"].words();
+    words.map(|(_, piece)| piece.text.clone()).collect()
 }
 
 #[tokio::test]
@@ -643,4 +520,63 @@ async fn only_what_two_looks_agree_on_is_translated() {
             .await
             .is_empty()
     );
+    // The whole picture has the say in figures, the cut-outs in letters.
+    assert_eq!(
+        agreed("Open 2037", &["Open 2057", "OPEN 2037"]).await,
+        ["OPEN 2037"]
+    );
+    assert!(
+        agreed("Open 2037", &["Open 2057", "Open 2057"])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        agreed("Leuel 2", &["Level 2", "LEVEL 2"]).await,
+        ["LEVEL 2"]
+    );
+}
+
+#[tokio::test]
+async fn a_block_is_translated_as_a_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, top, right, bottom] = LETTERS;
+    let mut drawn = picture("aa", true);
+    // The same line again, right above the first and far below it.
+    let mut image = (drawn.image)();
+    let line = |y: u32| (y * image.width) as usize..((y + 1) * image.width) as usize;
+    for start in [14, 90] {
+        for y in top..bottom {
+            image
+                .pixels
+                .copy_within(line(y), line(y - top + start).start);
+        }
+    }
+    drawn.image = Arc::new(move || image.clone());
+    let lettered = |text: &str, start: u32| {
+        let ends = [left, start, right, start + bottom - top].map(|end| end as f32 * 1000.0);
+        let [left, top, right, bottom] = ends;
+        piece(
+            text,
+            [left / 240.0, top / 120.0, right / 240.0, bottom / 120.0],
+        )
+    };
+    let first = answer(&[
+        lettered("Trusted", 14),
+        lettered("One happy customer", top),
+        lettered("Closed", 90),
+    ]);
+    let model = ScriptedModel::new("test/eye", move |messages: &Messages| {
+        Reply::text(match messages.user.as_str() {
+            "3 cut-outs." => r#"{"1": "Trusted", "2": "One nappy", "3": "Closed"}"#,
+            "1 cut-outs." => r#"{"1": "One happen customer"}"#,
+            _ => return first.clone(),
+        })
+    })
+    .seeing();
+    let job = job(dir.path(), "block");
+    let read = look(&job, &[drawn], None, &model).await.unwrap();
+    let read = &read.read["aa"];
+    let words: Vec<&str> = read.words().map(|(_, piece)| &*piece.text).collect();
+    assert_eq!((words, read.reading.pieces.len()), (vec!["Closed"], 3));
+    assert!(!read.is_unsure());
 }

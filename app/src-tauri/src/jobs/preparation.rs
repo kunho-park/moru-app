@@ -646,8 +646,7 @@ impl Run<'_> {
         let dir = job.dir.clone();
         let again = AtomicBool::new(Approved::load(&dir).is_some_and(|approved| approved.again));
         let meters = Meters::new(chains.plans(), now_ms());
-        let fonts = self.wb.fonts();
-        let redraw = moru_runtime::pictures::redraws(fonts.data, fonts.offline);
+        let readings = readings_dir(&self.wb.0.data, job.record.pictures_reader());
         let outcome = self
             .runtime
             .block_on(moru_translate::run_whole_job(
@@ -657,8 +656,7 @@ impl Run<'_> {
                     scenes: &scan.scenes,
                     pictures: Pictures {
                         drawn: &scan.pictures,
-                        store: Some(&readings_dir(&self.wb.0.data)),
-                        redraw: Some(&redraw),
+                        store: Some(&readings),
                     },
                     pack: Some(&facts),
                     again: again.load(Ordering::Relaxed),

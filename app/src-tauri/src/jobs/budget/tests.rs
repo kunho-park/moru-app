@@ -22,7 +22,7 @@ fn chains(translate: &[Model], terms: &[Model]) -> Chains {
         terms: members(terms),
         review: Vec::new(),
         merge: Vec::new(),
-        pictures: Vec::new(),
+        pictures: members(terms),
         slow: false,
     }
 }

@@ -22,7 +22,7 @@ use moru_core::world::pictures::{
 };
 use moru_picture::{Canvas, Fonts, Image, Outcome, Piece, redraw};
 use moru_translate::JobDir;
-use moru_translate::pictures::{Drawn, Read, Readings, Redraw};
+use moru_translate::pictures::{Drawn, Read, Readings};
 use moru_translate::review::Review;
 use moru_translate::run::PackFacts;
 
@@ -64,9 +64,12 @@ fn maps_of(picture: &MapPicture) -> impl Iterator<Item = i32> + '_ {
     tiles.filter_map(|tile| tile.map(|(map, _)| map))
 }
 
-/// Where what was read in pictures is kept for the person's next jobs.
-pub fn readings_dir(data: &Path) -> PathBuf {
+/// Where what `reader`, a model, read in pictures is kept for the person's
+/// next jobs. Another one reads them anew, and maybe better.
+pub fn readings_dir(data: &Path, reader: &str) -> PathBuf {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-.".contains(c);
     data.join("pictures")
+        .join(reader.replace(|c| !plain(c), "_"))
 }
 
 /// The pictures a scan found, for a run to read. `overlay` is what the scan
@@ -301,8 +304,8 @@ impl Gallery {
         Some(Picture { width, height, png })
     }
 
-    /// The picture `id` with what `text` has for the keys of its rows, or as
-    /// it was when that came out wrong; `None` when it is nothing.
+    /// The picture `id` with what `text` has for the keys of its rows; `None`
+    /// when it is nothing.
     pub fn draw<'t>(
         &mut self,
         id: &str,
@@ -319,11 +322,6 @@ impl Gallery {
             reasons: vec![why],
         };
         let mut left = Vec::new();
-        if read.spoiled_by(&texts) {
-            for (at, text) in texts.iter_mut().enumerate() {
-                left.extend(text.take().map(|_| row(at, SPOILED.to_owned())));
-            }
-        }
         for (at, piece) in read.words() {
             if texts[at].is_some()
                 && let Some(why) = self.lettering.lacks(look(read, piece))
@@ -374,51 +372,14 @@ const NO_FONT: &str = "no font has the letters of this translation";
 const COLOURS: &str = "its letters have more colours than new ones could";
 const UNCLEAR: &str = "its letters can't be told from what they stand on";
 const FAINT: &str = "a translation would hardly be seen in its place";
-const SPOILED: &str = "the translation came out wrong in its picture";
 
-impl Redraw for Gallery {
-    fn redrawn(&mut self, id: &str, texts: &HashMap<&str, &str>) -> Option<(Image, Vec<String>)> {
-        let Redrawn { now, left } = self.draw(id, |key| texts.get(key).copied())?;
-        let new = match now {
-            Now::OnMaps(pixels, _) => image(&pixels),
-            Now::InFiles(png, _) => open(&png)?,
-        };
-        Some((new, left.into_iter().map(|row| row.key).collect()))
-    }
-}
-
-/// What a run draws a job's pictures with, to have them looked at once more.
-/// `data` is moru's folder, where the fonts are.
-pub fn redraws(
-    data: &Path,
-    offline: bool,
-) -> impl Fn(&JobDir, Readings) -> Result<Box<dyn Redraw>, String> + Sync {
-    move |job, readings| {
-        let gallery = Gallery::open(job, readings, FontShelf { data, offline })?;
-        Ok(Box::new(gallery))
-    }
-}
-
-/// How many of the job's pictures stay as they were: nobody could read them,
-/// or their translation came out wrong and nobody changed it since.
+/// How many of the job's pictures stay as they were because nobody could read
+/// them for sure.
 pub fn left_alone(job: &JobDir) -> usize {
-    let Ok(readings) = Readings::load(job) else {
-        return 0;
-    };
-    let unread = readings.unread.len();
-    if readings.spoiled().next().is_none() {
-        return unread;
-    }
-    let files = readings.files(&job.record.source, &job.record.target);
-    let Ok((rows, _)) = Review::new(job).file_outputs(&files) else {
-        return unread;
-    };
-    let text = |key: &str| rows.iter().find_map(|file| file.fresh.get(key));
-    let spoiled = readings.spoiled().filter(|(_, read)| {
-        let texts = read.texts(|key| text(key).map(String::as_str));
-        read.spoiled_by(&texts)
-    });
-    unread + spoiled.count()
+    Readings::load(job).map_or(0, |readings| {
+        let unsure = readings.read.values().filter(|read| read.is_unsure());
+        readings.unread.len() + unsure.count()
+    })
 }
 
 /// The file of the picture `id`, unless it is another one by now.

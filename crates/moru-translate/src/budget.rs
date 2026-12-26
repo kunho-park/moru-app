@@ -314,7 +314,7 @@ pub enum Role {
     Translate,
     /// The brief, the vocabulary and the questions about it.
     Terms,
-    /// Reading what is drawn into pictures, and looking at the new ones.
+    /// Reading what is drawn into pictures.
     Pictures,
     /// Reading the translation over, and redoing what was refused.
     Review,

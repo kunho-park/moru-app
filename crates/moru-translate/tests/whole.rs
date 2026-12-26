@@ -16,7 +16,7 @@ use moru_picture::Image;
 use moru_translate::budget::{Work, estimate};
 use moru_translate::job::{ModelUsage, now_ms};
 use moru_translate::lane::WorkerStage;
-use moru_translate::pictures::{Drawn, Readings, Redraw};
+use moru_translate::pictures::Drawn;
 use moru_translate::prompt::{Asked, Messages, SpeechLevel, answer, asked};
 use moru_translate::review::{
     FindingCategory, ManualEdit, Review, ReviewFilter, ReviewRow, ReviewedBy,
@@ -61,11 +61,9 @@ struct Script {
     again: Answers<(&'static str, &'static str), &'static str>,
     /// What all of them have to know, as the lead model writes it.
     brief: &'static str,
-    /// What the lead model reads in a picture, in its words cut out, and in
-    /// the picture with their translation.
+    /// What the lead model reads in a picture, and in its words cut out.
     drawn: &'static str,
     cut_out: &'static str,
-    redrawn: &'static str,
     /// How long a call takes.
     takes: Duration,
 }
@@ -172,18 +170,6 @@ impl Script {
     }
 }
 
-/// Draws a translation as a black bar.
-struct Blackened(Vec<Drawn>);
-
-impl Redraw for Blackened {
-    fn redrawn(&mut self, id: &str, texts: &HashMap<&str, &str>) -> Option<(Image, Vec<String>)> {
-        texts.keys().find(|key| key.starts_with(id))?;
-        let mut image = (self.0.iter().find(|drawn| drawn.id == id)?.image)();
-        image.pixels[..200].fill([0, 0, 0, 255]);
-        Some((image, Vec::new()))
-    }
-}
-
 /// The models of a run, and everything they were asked.
 struct Cast {
     translator: ScriptedModel,
@@ -228,7 +214,6 @@ impl Cast {
             terms: model(
                 "test/terms",
                 Box::new(move |script, messages| match *asks.lock().unwrap() {
-                    _ if messages.user.contains("Replaced: ") => Reply::text(script.redrawn),
                     _ if messages.user.ends_with(" cut-outs.") => Reply::text(script.cut_out),
                     WorkerStage::Brief => Reply::text(script.brief),
                     WorkerStage::Pictures => Reply::text(script.drawn),
@@ -286,7 +271,6 @@ impl Cast {
                 pictures: Pictures {
                     drawn: &self.pictures,
                     store: None,
-                    redraw: Some(&|_, _| Ok(Box::new(Blackened(self.pictures.clone())))),
                 },
                 pack: None,
                 again: false,
@@ -1698,7 +1682,6 @@ async fn what_is_drawn_into_a_picture_is_translated_with_the_rest() {
         {"text": "THE SUNKEN FORGE", "box": [100, 200, 900, 400], "role": "title", "color": "#000000"},
         {"text": "Open all night", "box": [100, 600, 900, 800], "role": "words", "color": "#000000"}]}"##;
     script.cut_out = r#"{"1": "Open all night"}"#;
-    script.redrawn = r#"{"reads": ["밤새 영업"], "left": [], "lost": []}"#;
     script.translated.insert("Open all night", "밤새 열어요");
     script.corrected.insert(
         ("Open all night", "밤새 열어요"),
@@ -1748,11 +1731,6 @@ async fn what_is_drawn_into_a_picture_is_translated_with_the_rest() {
         "{told}"
     );
     assert!(told.contains("[room for "), "{told}");
-    // The last call looks at the new picture, as the job delivers it.
-    let last = cast.asked().pop().unwrap();
-    assert!(last.ends_with("Replaced: \"Open all night\"."), "{last}");
-    assert_eq!(Readings::load(&job).unwrap().spoiled().count(), 0);
-
     // The next run finds all of it done.
     let asked = cast.asked().len();
     cast.finish(&mut job, &pack()).await;

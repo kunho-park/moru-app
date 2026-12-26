@@ -416,12 +416,10 @@ fn a_picture_whose_font_cannot_be_had_names_the_font() {
     assert!(ok, "{listed}");
     let id = listed[0]["id"].as_str().unwrap();
     let words = json!({"text": "Way out", "box": [100, 100, 900, 300], "face": "brush", "color": "#000000"});
-    fs::create_dir_all(root.join("data/pictures")).unwrap();
-    fs::write(
-        root.join(format!("data/pictures/{id}.json")),
-        json!({"by": 1, "pieces": [words]}).to_string(),
-    )
-    .unwrap();
+    let kept = root.join("data/pictures/test_echo");
+    fs::create_dir_all(&kept).unwrap();
+    let kept = kept.join(format!("{id}.json"));
+    fs::write(kept, json!({"by": 2, "pieces": [words]}).to_string()).unwrap();
     fs::write(at("echo.json"), r#"{"then": "echo"}"#).unwrap();
     let (done, _) = moru(
         &[

@@ -1,0 +1,99 @@
+{
+  "front": {
+    "digest": "b4c73054e21301ea219d67b9975b4004",
+    "scope": "97294f05c3603881"
+  },
+  "job": "7679dc8b37ad",
+  "stop": {
+    "state": "completed"
+  },
+  "stats": {
+    "total_files": 3,
+    "total_entries": 7,
+    "translated_entries": 7,
+    "failed_entries": 0,
+    "tm_hits": 0,
+    "previous_version": 0,
+    "skipped_entries": 0,
+    "pending_entries": 0,
+    "left_out_entries": 0,
+    "usage": {
+      "calls": 5,
+      "input": 0,
+      "output": 0,
+      "cache_read": 0,
+      "cache_write": 0,
+      "cost": 0.0
+    },
+    "duration_seconds": 2.56,
+    "coverage_percent": 100.0,
+    "quality_score": 1.0
+  },
+  "entries": [
+    {
+      "file": "config/fancymenu/customization/title.txt",
+      "key": "element[1].source",
+      "source_text": "You can light",
+      "translated_text": "등불은",
+      "status": "warning",
+      "errors": [
+        "Left untranslated: 'light'"
+      ]
+    },
+    {
+      "file": "config/fancymenu/customization/title.txt",
+      "key": "element[1].source.part[1]",
+      "source_text": "lanterns",
+      "translated_text": "개까지",
+      "status": "warning",
+      "errors": [
+        "Glossary term mismatch: source has 'Lantern' but translation doesn't contain '랜턴'",
+        "Left untranslated: 'lanterns'"
+      ]
+    },
+    {
+      "file": "config/fancymenu/customization/title.txt",
+      "key": "element[1].source.part[2]",
+      "source_text": "at once",
+      "translated_text": "한꺼번에 켤 수 있어요",
+      "status": "warning",
+      "errors": [
+        "Left untranslated: 'once'"
+      ]
+    },
+    {
+      "file": "mods/lantern.jar!/assets/lantern/lang/en_us.json",
+      "key": "item.lantern.oil",
+      "source_text": "Lamp oil",
+      "translated_text": "등잔 기름",
+      "status": "passed",
+      "errors": []
+    },
+    {
+      "file": "mods/lantern.jar!/assets/lantern/lang/en_us.json",
+      "key": "gui.lantern.refuel",
+      "source_text": "Refuel the lantern",
+      "translated_text": "등불에 기름 넣기",
+      "status": "warning",
+      "errors": [
+        "Left untranslated: 'lantern'"
+      ]
+    },
+    {
+      "file": "config/fancymenu/assets/exit.png",
+      "key": "231954cb171a6c79.0_text",
+      "source_text": "Way out",
+      "translated_text": "나가기",
+      "status": "passed",
+      "errors": []
+    },
+    {
+      "file": "config/fancymenu/assets/exit.png",
+      "key": "231954cb171a6c79.1_text",
+      "source_text": "E",
+      "translated_text": "동",
+      "status": "passed",
+      "errors": []
+    }
+  ]
+}

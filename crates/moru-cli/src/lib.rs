@@ -323,6 +323,9 @@ fn print_withheld(withheld: &Withheld) {
         };
         eprintln!("left out: {} / {}: {reason}", row.id.file, row.id.key);
     }
+    for new in &withheld.new {
+        eprintln!("not in the job: {}: {} lines", new.file, new.rows);
+    }
 }
 
 fn map_one_or_many(

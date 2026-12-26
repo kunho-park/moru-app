@@ -777,28 +777,8 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
     assert_eq!(fixed[0].fresh.len(), 3);
     assert_eq!(fixed[0].origins["menu.pending"], (Origin::Review, None));
     assert_eq!(fixed[0].fresh["menu.pending"], "Primera opción");
-    let mut updated = files.clone();
-    updated[0]
-        .source
-        .insert("menu.new".into(), "Neue Option".into());
-    assert!(matches!(
-        review.publication_outputs(&updated),
-        Err(ReviewError::NotPublishable(
-            "source files or keys changed; translate the updated pack before publishing"
-        ))
-    ));
     review.undo(batch.id).unwrap();
     assert_eq!(review.publication_outputs(&files).unwrap().1.count(), 3);
-
-    // A withheld row still belongs to the approved source. An export never
-    // checks the rows it leaves out.
-    let mut changed = files.clone();
-    changed[0].source["menu.failed"] = "Andere Option".into();
-    assert!(matches!(
-        review.publication_outputs(&changed),
-        Err(ReviewError::Conflict { id: stale, .. }) if stale == id(&rows[1])
-    ));
-    assert_eq!(review.file_outputs(&changed).unwrap(), delivery);
 
     let skipped = [row(
         "menu.skip",
@@ -817,32 +797,49 @@ fn publication_withholds_unfinished_rows_exactly_like_an_export() {
 }
 
 #[test]
-fn publication_validates_even_skipped_rows_that_produce_no_text() {
-    let translated = row("menu.ok", "Fertig", Some("Listo"), EntryStatus::Passed);
-    let mut skipped = row("menu.skip", "{0}", None, EntryStatus::Skipped);
-    skipped.file = OVERRIDE.to_owned();
-    let rows = [translated, skipped];
+fn of_a_pack_that_is_another_one_since_goes_up_what_still_fits() {
+    let rows = [
+        row("menu.same", "Fertig", Some("Listo"), EntryStatus::Passed),
+        row(
+            "menu.changed",
+            "Weiter",
+            Some("Siguiente"),
+            EntryStatus::Passed,
+        ),
+        row("menu.gone", "Zurück", Some("Atrás"), EntryStatus::Passed),
+        row("menu.skip", "{0}", None, EntryStatus::Skipped),
+    ];
     let fixture = Fixture::new(&rows);
     let mut job = fixture.reopen();
     job.record.state = JobState::Completed;
     job.save().unwrap();
     let review = Review::new(&job);
-    let files = fixture.write_sources(&rows);
-    assert!(review.publication_outputs(&files).is_ok());
+    let mut files = fixture.write_sources(&rows);
+    let source = &mut files[0].source;
+    source["menu.changed"] = "Weiter geht es".into();
+    source["menu.skip"] = "{1}".into();
+    source.shift_remove("menu.gone");
+    // Of these three only the first is there to be translated.
+    source.insert("menu.new".into(), "Neue Option".into());
+    source.insert("menu.sign".into(), "->".into());
+    source.insert("menu.theirs".into(), "Von ihnen".into());
+    let existing = &mut files[0].existing;
+    existing.insert("menu.theirs".into(), "De ellos".into());
 
-    let missing = &files[..1];
-    let mut changed = files.clone();
-    changed[1].source["menu.skip"] = "{1}".into();
-    let mut renamed = files.clone();
-    renamed[1].source.clear();
-    renamed[1].source.insert("menu.other".into(), "{0}".into());
-    for scan in [missing, &changed, &renamed] {
-        assert!(matches!(
-            review.publication_outputs(scan),
-            Err(ReviewError::Conflict { id: stale, .. }) if stale == id(&rows[1])
-        ));
-        assert!(review.file_outputs(scan).is_ok());
-    }
+    let delivery = review.publication_outputs(&files).unwrap();
+    let (outputs, withheld) = &delivery;
+    let same = ("menu.same".to_owned(), "Listo".to_owned());
+    assert_eq!(outputs[0].fresh, IndexMap::from([same]));
+    let left = withheld.rows.iter().map(|row| row.id.clone());
+    assert_eq!(left.collect::<Vec<_>>(), [id(&rows[1]), id(&rows[2])]);
+    assert_eq!(
+        withheld.new,
+        [NewLines {
+            file: rows[0].file.clone(),
+            rows: 1,
+        }]
+    );
+    assert_eq!(review.file_outputs(&files).unwrap(), delivery);
 }
 
 #[test]
@@ -1170,7 +1167,7 @@ fn a_saved_edit_the_writer_refuses_fails_again() {
 }
 
 /// A mod that is gone, or a file that can't be opened, takes only its own
-/// rows with it. An updated pack is another matter: its rows no longer match.
+/// rows with it.
 #[test]
 fn a_source_file_that_cannot_be_read_is_left_out_of_every_delivery() {
     let mut gone = row("item.gone", "Zange", Some("Alicates"), EntryStatus::Passed);
@@ -1186,12 +1183,12 @@ fn a_source_file_that_cannot_be_read_is_left_out_of_every_delivery() {
     job.save().unwrap();
     let review = Review::new(&job);
     let left_out = |reason: &str| Withheld {
-        rows: Vec::new(),
         files: vec![WithheldFile {
             file: gone.file.clone(),
             reason: reason.to_owned(),
             rows: 1,
         }],
+        ..Withheld::default()
     };
     for (outputs, withheld) in [
         review.file_outputs(&files).unwrap(),
@@ -1210,12 +1207,9 @@ fn a_source_file_that_cannot_be_read_is_left_out_of_every_delivery() {
 
     // The jar opens but no longer holds the file: the mod was updated.
     fs::write(&jar, moru_core::archive::write_zip(&[]).unwrap()).unwrap();
-    assert!(matches!(
-        review.publication_outputs(&files),
-        Err(ReviewError::Conflict { .. })
-    ));
-    let (_, withheld) = review.file_outputs(&files).unwrap();
-    assert_eq!(withheld.failed(), 1);
+    let (_, withheld) = review.publication_outputs(&files).unwrap();
+    assert_eq!((withheld.failed(), withheld.pending()), (1, 1));
+    assert_eq!(review.file_outputs(&files).unwrap().1, withheld);
 }
 
 #[test]

@@ -1,0 +1,35 @@
+{
+  "id": "7679dc8b37ad",
+  "modpack": "PACK",
+  "source": "en_us",
+  "target": "ko_kr",
+  "model": "test/echo",
+  "options": {
+    "auto_publish": false,
+    "speech_level": "auto",
+    "term_style": "auto",
+    "minecraft_version": "1.20.1",
+    "no_tm": false,
+    "compact_short_batches": false,
+    "batch_size": 30,
+    "max_batch_chars": 8000,
+    "max_concurrent": 15,
+    "max_refine": 2,
+    "use_graph": true,
+    "curate_terms": true,
+    "term_questions": true,
+    "review": "full"
+  },
+  "state": "completed",
+  "pause": null,
+  "usage": {
+    "calls": 6,
+    "input": 0,
+    "output": 0,
+    "cache_read": 0,
+    "cache_write": 0,
+    "cost": 0.0
+  },
+  "created_ms": 1798302183258,
+  "updated_ms": 1798302190135
+}

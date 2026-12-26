@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use moru_core::archive;
 use moru_core::batching::Entries;
 use moru_core::cause::cause;
+use moru_core::entry::{EntryAction, classify_entry};
 use moru_core::handlers::{Handler, handler_for};
 use moru_core::lock::Origin;
 use moru_core::output::{self, FileOutput, GenerationResult, OutputConfig, Route};
@@ -15,8 +16,8 @@ use crate::job::JobState;
 use crate::lane::{EntryResult, EntryStatus, LaneFile};
 use crate::previous::Previous;
 
-use super::storage::{BaseRow, BaseText, Current, Snapshot, Standing, State};
-use super::{ReviewError, Withheld, WithheldFile, WithheldRow};
+use super::storage::{BaseFiles, BaseRow, BaseText, Current, Snapshot, Standing, State};
+use super::{NewLines, ReviewError, Withheld, WithheldFile, WithheldRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -26,6 +27,23 @@ pub(super) enum Purpose {
 
 const SOURCE_CHANGED: &str = "the source text changed after the translation";
 const TORN: &str = "another line of its text has no translation that can be used";
+
+/// What a run would translate in `scanned` that the job has no row for.
+fn new_lines(scanned: &[LaneFile], files: &BaseFiles, target: &str) -> Vec<NewLines> {
+    let new = scanned.iter().map(|file| {
+        let known = files.get(&file.path);
+        let rows = file.source.iter().filter(|&(key, text)| {
+            let existing = file.existing.get(key).map(String::as_str);
+            known.is_none_or(|rows| !rows.contains_key(key))
+                && classify_entry(target, key, text, existing) == EntryAction::Translate
+        });
+        NewLines {
+            file: file.path.clone(),
+            rows: rows.count(),
+        }
+    });
+    new.filter(|file| file.rows > 0).collect()
+}
 
 pub(super) fn outputs(
     snapshot: Snapshot,
@@ -54,23 +72,14 @@ pub(super) fn outputs(
             "the export scan contains duplicate file paths",
         ));
     }
-    if publishing
-        && scanned.iter().any(|file| {
-            !file.source.is_empty()
-                && files
-                    .get(&file.path)
-                    .is_none_or(|rows| rows.len() != file.source.len())
-        })
-    {
-        return Err(ReviewError::NotPublishable(
-            "source files or keys changed; translate the updated pack before publishing",
-        ));
-    }
 
     let mut entries = Vec::new();
     // Whose text a changed row has now, by file and key.
     let mut makers: HashMap<String, HashMap<String, (Origin, Option<String>)>> = HashMap::new();
-    let mut withheld = Withheld::default();
+    let mut withheld = Withheld {
+        new: new_lines(scanned, &files, &record.target),
+        ..Withheld::default()
+    };
     for (file, rows) in files {
         let current_source = by_path.get(file.as_str()).map(|file| &file.source);
         // A map's lists are no files of it: one that is gone had its text changed.
@@ -94,16 +103,6 @@ pub(super) fn outputs(
                 left_behind += usize::from(!unfinished && !empty);
                 continue;
             }
-            // A publication checks every saved row against the approved
-            // source inventory, delivered or not; an export checks only what
-            // it writes. A newly unsupported or replaced file is not an exclusion.
-            let changed = current_source.and_then(|source| source.get(&key)) != Some(&base.source);
-            if changed && publishing {
-                return Err(ReviewError::Conflict {
-                    id: base.id(&file, &key),
-                    reason: "the pack's source changed since translation; translate the current pack before exporting",
-                });
-            }
             if unfinished || empty {
                 let status = match status {
                     EntryStatus::Skipped => continue,
@@ -117,6 +116,7 @@ pub(super) fn outputs(
                 });
                 continue;
             }
+            let changed = current_source.and_then(|source| source.get(&key)) != Some(&base.source);
             if changed || torn.contains(&key) {
                 let reason = if changed { SOURCE_CHANGED } else { TORN };
                 withheld.rows.push(WithheldRow {

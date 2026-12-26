@@ -19,7 +19,7 @@ use moru_core::world;
 use moru_recipe::Recipe;
 use moru_translate::job::{ModelUsage, RESULT_FILE};
 use moru_translate::pictures::Readings;
-use moru_translate::review::{Review, ReviewFilter, Withheld};
+use moru_translate::review::{NewLines, Review, ReviewFilter, Withheld};
 use moru_translate::scope::{self, FileWork};
 use moru_translate::{
     EntryStatus, JobDir, JobRecord, LaneFile, Quality, Role, Stats, UsageTotals, glossary_version,
@@ -495,6 +495,7 @@ fn prepare(
             &rows,
             &lanes,
             &left,
+            &withheld.new,
             &review,
             share,
             destination,
@@ -572,7 +573,8 @@ fn prepare(
                 *count = count.saturating_sub(1);
             }
         }
-        let total = (summary.stats.total_entries + left_out.entries) as u64;
+        let new = withheld.new_lines();
+        let total = (summary.stats.total_entries + left_out.entries + new) as u64;
         let skipped = (summary.stats.skipped_entries + left_out.entries - left_out.lines) as u64;
         let covered = translated + memory + manual + previous;
         // Unreadable files have no known string count: this denominator is
@@ -630,7 +632,7 @@ fn prepare(
                 previous_version: Some(previous),
                 skipped: Some(skipped),
                 failed: Some(withheld.failed() as u64),
-                pending: Some((withheld.pending() + left_out.lines) as u64),
+                pending: Some((withheld.pending() + left_out.lines + new) as u64),
                 coverage_percent: coverage,
                 ..Default::default()
             }),
@@ -1005,10 +1007,11 @@ struct JarCounts {
 }
 
 /// Review rows by the mod jar they come from, with what the job leaves out
-/// of the jar.
+/// of the jar and the `new` lines it has no rows for.
 fn jar_counts(
     review: &Review,
     left: &[LaneFile],
+    new: &[NewLines],
     target: &str,
 ) -> Result<HashMap<String, JarCounts>, String> {
     let mut counts: HashMap<String, JarCounts> = HashMap::new();
@@ -1018,6 +1021,11 @@ fn jar_counts(
             let count = counts.entry(jar.to_owned()).or_default();
             count.total += work.entries as u64;
             count.skipped += (work.entries - work.lines) as u64;
+        }
+    }
+    for file in new {
+        if let Some((jar, _)) = archive::split_member(&file.file) {
+            counts.entry(jar.to_owned()).or_default().total += file.rows as u64;
         }
     }
     for row in review.list(ReviewFilter::All).map_err(err)? {
@@ -1074,6 +1082,7 @@ fn mod_packs(
     rows: &[FileOutput],
     lanes: &[LaneFile],
     left: &[LaneFile],
+    new: &[NewLines],
     review: &Review,
     share: &ModShare,
     destination: &Path,
@@ -1095,7 +1104,7 @@ fn mod_packs(
     if by_jar.is_empty() {
         return Ok((Vec::new(), 0, 0));
     }
-    let counts = jar_counts(review, left, &job.record.target)?;
+    let counts = jar_counts(review, left, new, &job.record.target)?;
     let (mut packs, mut skipped, mut failed) = (Vec::new(), 0, 0);
     for (index, (jar, mut jar_rows)) in by_jar.into_iter().enumerate() {
         let Some(identity) = share.identities.get(jar) else {
@@ -2586,13 +2595,13 @@ mod tests {
     }
 
     #[test]
-    fn newly_unsupported_saved_rows_and_all_excluded_jobs_cannot_publish() {
+    fn an_upload_has_a_public_name_and_a_line_that_still_fits() {
         let temp = tempfile::tempdir().unwrap();
         let job = installable_job(&temp, true);
         let root = Path::new(&job.record.modpack);
         let mut metadata = PackMetadata::default();
         let publish = |metadata: &mut PackMetadata| {
-            prepare(
+            let prepared = prepare(
                 &job,
                 temp.path(),
                 Some(metadata),
@@ -2600,26 +2609,25 @@ mod tests {
                 &names(),
                 None,
                 no_fonts(),
-            )
-            .err()
-            .unwrap()
+            );
+            prepared.map(|prepared| prepared.withheld.failed())
         };
         metadata.modpack_name.clone_from(&job.record.modpack);
-        assert!(publish(&mut metadata).contains("not a local path"));
+        let refused = publish(&mut metadata).unwrap_err();
+        assert!(refused.contains("not a local path"));
         metadata.modpack_name = "Fixture".into();
         metadata.modpack_version = Some(r"C:\Users\local\instance".into());
-        assert!(publish(&mut metadata).contains("not a local path"));
+        let refused = publish(&mut metadata).unwrap_err();
+        assert!(refused.contains("not a local path"));
         metadata.modpack_version = None;
-        fs::write(
-            root.join("mods/both.jar"),
-            write_zip(&[EXCLUDED_BOOK]).unwrap(),
-        )
-        .unwrap();
-        assert!(publish(&mut metadata).contains("source changed"));
+
+        // The mod has neither of its two lines any more, the pack has its own.
+        let without = write_zip(&[EXCLUDED_BOOK]).unwrap();
+        fs::write(root.join("mods/both.jar"), without).unwrap();
+        assert_eq!(publish(&mut metadata), Ok(2));
         fs::remove_file(root.join("kubejs/assets/pack/lang/en_us.json")).unwrap();
-        job.write_result(&json!({"job":"export","entries":[],"stats":Stats::default()}))
-            .unwrap();
-        assert!(publish(&mut metadata).contains("no translated rows can be delivered"));
+        let refused = publish(&mut metadata).unwrap_err();
+        assert!(refused.contains("no translated rows can be delivered"));
     }
 
     #[test]
@@ -2781,31 +2789,18 @@ mod tests {
             read(overrides, override_lang)
         );
 
-        let refusal = |metadata: &mut PackMetadata| {
-            prepare(
-                &job,
-                &published,
-                Some(metadata),
-                Default::default(),
-                &names(),
-                None,
-                no_fonts(),
-            )
-            .err()
-            .unwrap()
-        };
         save(["failed", "failed", "pending", "failed", "pending"]);
-        assert!(refusal(&mut metadata).contains("no translated rows can be delivered"));
-        save(["passed", "failed", "passed", "passed", "pending"]);
-        fs::write(
-            root.join(extra),
-            serde_json::to_vec(
-                &json!({"gui.pack.extra": "Read the book", "gui.pack.later": "Close the gate"}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(refusal(&mut metadata).contains("source changed"));
+        let refused = prepare(
+            &job,
+            &published,
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            None,
+            no_fonts(),
+        );
+        let refused = refused.err().unwrap();
+        assert!(refused.contains("no translated rows can be delivered"));
     }
 
     /// Mods for 1.12 and earlier write their namespace as they like, and a
@@ -3077,6 +3072,76 @@ mod tests {
         assert!(painted.shared_in("mods/none.jar").at_top().is_empty());
     }
 
+    /// The job is one the released 2.2.0 made of the pack beside it. That one
+    /// read the menu's line in three pieces, took the letter in the picture
+    /// for a word, and never saw the lines on the title.
+    #[test]
+    fn a_job_of_2_2_0_goes_up_with_all_that_still_fits() {
+        const ID: &str = "7679dc8b37ad";
+        let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/job-2.2.0");
+        let temp = TempDir::new().unwrap();
+        let jobs = temp.path().join("jobs");
+        fs::create_dir_all(jobs.join(ID)).unwrap();
+        let pack = serde_json::to_string(&kept.join("pack")).unwrap();
+        for file in fs::read_dir(kept.join("job")).unwrap() {
+            let file = file.unwrap();
+            let text = fs::read_to_string(file.path()).unwrap();
+            let text = text.replace("\"PACK\"", &pack);
+            fs::write(jobs.join(ID).join(file.file_name()), text).unwrap();
+        }
+        let job = JobDir::open(&jobs, ID).unwrap();
+        let mut metadata = PackMetadata {
+            modpack_name: "Lantern".into(),
+            ..Default::default()
+        };
+        let prepared = prepare(
+            &job,
+            temp.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            None,
+            no_fonts(),
+        )
+        .unwrap();
+
+        let lang = "assets/lantern/lang/ko_kr.json";
+        let mut resources = Archive::open(&prepared.files.resource_pack.unwrap()).unwrap();
+        let lines = resources.read(lang).unwrap().unwrap();
+        let lines: Value = serde_json::from_slice(&lines).unwrap();
+        assert_eq!(
+            lines,
+            json!({"item.lantern.oil": "등잔 기름", "gui.lantern.refuel": "등불에 기름 넣기"})
+        );
+        let left = prepared.withheld.rows.iter();
+        let left: Vec<_> = left
+            .map(|row| (row.id.key.as_str(), row.reasons[0].as_str()))
+            .collect();
+        let changed = "the source text changed after the translation";
+        let font = "the font Galmuri14 could not be fetched: offline mode (--offline)";
+        assert_eq!(
+            left,
+            [
+                ("element[1].source", changed),
+                ("element[1].source.part[1]", changed),
+                ("element[1].source.part[2]", changed),
+                ("231954cb171a6c79.1_text", changed),
+                ("231954cb171a6c79.0_text", font),
+            ]
+        );
+        assert_eq!(prepared.withheld.new_lines(), 2);
+        let strings = metadata.stats_v2.unwrap().strings.unwrap();
+        assert_eq!(
+            (
+                strings.total,
+                strings.translated,
+                strings.failed,
+                strings.pending
+            ),
+            (Some(9), Some(2), Some(5), Some(2))
+        );
+    }
+
     #[test]
     fn a_mods_own_pack_says_how_to_draw_its_pictures() {
         let temp = TempDir::new().unwrap();
@@ -3119,6 +3184,7 @@ mod tests {
             &job,
             &output_config(&job, "").unwrap(),
             &rows,
+            &[],
             &[],
             &[],
             &Review::new(&job),

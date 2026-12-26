@@ -143,22 +143,34 @@ fn visit<'a>(
     result.map_err(|error| format!("{path}: {error}"))
 }
 
-fn part_key(base: &str, index: usize) -> Cow<'_, str> {
-    if index == 0 {
-        Cow::Borrowed(base)
-    } else {
-        Cow::Owned(format!("{base}.part[{index}]"))
-    }
+/// The parts of a text with their keys. Links count apart, so that the other
+/// parts keep the keys they had before the words of links were read.
+fn keyed<'t>(
+    base: &'t str,
+    slot: &'t Slot<'_>,
+) -> impl Iterator<Item = (Cow<'t, str>, Range<usize>)> {
+    let (mut plain, mut links) = (0, 0);
+    prose::parts(&slot.text, slot.style).map(move |part| {
+        let (kind, count) = if part.link {
+            ("link", &mut links)
+        } else {
+            ("part", &mut plain)
+        };
+        let key = if part.link || *count != 0 {
+            Cow::Owned(format!("{base}.{kind}[{count}]"))
+        } else {
+            Cow::Borrowed(base)
+        };
+        *count += 1;
+        (key, part.span)
+    })
 }
 
 pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     let mut entries = Entries::new();
     visit(path, bytes, |key, slot| {
-        for (index, span) in prose::parts(&slot.text, slot.style).enumerate() {
-            entries.insert(
-                part_key(key, index).into_owned(),
-                slot.text[span].to_owned(),
-            );
+        for (key, span) in keyed(key, &slot) {
+            entries.insert(key.into_owned(), slot.text[span].to_owned());
         }
         Ok(())
     })?;
@@ -168,7 +180,10 @@ pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
 /// A translation sits between the source's controls and brings none of its
 /// own. The key tells the style: only a `source` field is Markdown.
 pub(super) fn check(path: &str, key: &str, source: &str, target: &str, reasons: &mut Reasons) {
-    let field = key.split_once(".part[").map_or(key, |(field, _)| field);
+    let field = [".part[", ".link["]
+        .into_iter()
+        .find_map(|kind| key.split_once(kind))
+        .map_or(key, |(field, _)| field);
     let style = match format(path) {
         Some(Format::FancyMenu) if field.ends_with(".source") => Style::Markdown,
         Some(Format::FancyMenu) => Style::Fancy,
@@ -187,8 +202,7 @@ pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<V
         let start = slot.raw.as_ptr().addr() - bytes.as_ptr().addr();
         let mut offsets = (slot.json && matches!(&slot.text, Cow::Owned(_)))
             .then(|| component::Offsets::new(slot.raw, &slot.text));
-        for (index, span) in prose::parts(&slot.text, slot.style).enumerate() {
-            let id = part_key(key, index);
+        for (id, span) in keyed(key, &slot) {
             let Some(target) = picks.take(&id, &slot.text[span.clone()]) else {
                 continue;
             };

@@ -47,7 +47,13 @@ static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("FancyMenu Markdown line prefix")
 });
 
-pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Range<usize>> + '_ {
+pub(super) struct Part {
+    pub span: Range<usize>,
+    /// It is what a link reads as.
+    pub link: bool,
+}
+
+pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Part> + '_ {
     let trimmed = text.trim();
     let mut start = 0;
     let mut end = text.trim_end().len();
@@ -63,14 +69,24 @@ pub(super) fn parts(text: &str, style: Style) -> impl Iterator<Item = Range<usiz
     if start != 0 && verbatim(text[start..].trim()) {
         start = end;
     }
+    let mut link = false;
     std::iter::from_fn(move || {
         while start < end {
             let control = next_control(text, start, style);
             let part = text[start..control.as_ref().map_or(end, |range| range.start)].trim();
+            let within = link;
+            match control.as_ref().map(|range| &text[range.clone()]) {
+                Some("[") => link = names_link(text, control.as_ref().map_or(end, |c| c.start)),
+                Some(address) if address.starts_with("](") => link = false,
+                _ => {}
+            }
             start = control.map_or(end, |range| range.end);
             if part.chars().any(char::is_alphabetic) {
                 let offset = part.as_ptr().addr() - text.as_ptr().addr();
-                return Some(offset..offset + part.len());
+                return Some(Part {
+                    span: offset..offset + part.len(),
+                    link: within,
+                });
             }
         }
         None
@@ -147,6 +163,11 @@ fn next_control(text: &str, from: usize, style: Style) -> Option<Range<usize>> {
     let mut end = matched.end();
     match matched.as_str() {
         "{" | "${" => end = balanced(text, end - 1, b'{', b'}', true).unwrap_or(text.len()),
+        // The words of a link are text, its address isn't.
+        "[" if names_link(text, start) => {}
+        "]" if text[end..].starts_with('(') => {
+            end = balanced(text, end, b'(', b')', false).unwrap_or(text.len());
+        }
         "[" | "![" => {
             let inner = end;
             if let Some(close) = balanced(text, end - 1, b'[', b']', false) {
@@ -172,6 +193,11 @@ fn next_control(text: &str, from: usize, style: Style) -> Option<Range<usize>> {
         _ => {}
     }
     Some(start..end)
+}
+
+/// Whether the bracket at `start` holds the words of a link.
+fn names_link(text: &str, start: usize) -> bool {
+    balanced(text, start, b'[', b']', false).is_some_and(|close| text[close..].starts_with('('))
 }
 
 fn link_end(text: &str, start: usize, style: Style) -> usize {

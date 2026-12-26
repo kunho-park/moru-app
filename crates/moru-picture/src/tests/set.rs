@@ -435,6 +435,88 @@ fn a_text_may_have_more_or_fewer_lines_than_before() {
     }
 }
 
+/// Words of a title that are far shorter than before stand side by side where
+/// one above the other they would leave most of its place empty.
+#[test]
+fn a_title_fills_the_place_it_had() {
+    let one = Lettering {
+        align: Align::Center,
+        ..words("HOTEL\nMELON", 41.0, 9.0, 3.0, WHITE)
+    };
+    let [left, _, right, _] = one.bounds().map(|at| at as u32);
+    let plate = Image::flat(SIZE.0, SIZE.1, BLUE);
+    let image = plate.clone().with(&[&one]);
+    let mut read = reading(&image, &[&one]);
+    // The first and the last column with letters, and how many rows of them
+    // there are one below the other.
+    let look = |out: &Image| {
+        let (all, rows): (Vec<u32>, Vec<u32>) = out.unlike(&plate).unzip();
+        let ends = (0..SIZE.1).filter(|y| rows.contains(y) && !rows.contains(&(y + 1)));
+        let (first, last) = (*all.iter().min().unwrap(), *all.iter().max().unwrap());
+        (first, last, ends.count())
+    };
+    read.pieces[0].face = Face::Block;
+    let (title, _) = set(&image, &read, &["나\n다"]);
+    let (first, last, lines) = look(&title);
+    assert!(first >= left && last < right, "{first} to {last}");
+    assert!(
+        (last - first) * 10 > (right - left) * 9,
+        "{first} to {last}"
+    );
+    assert_eq!(lines, 1);
+    // Longer ones fill it as they are.
+    let (title, _) = set(&image, &read, &["나무 다리\n마을 다리"]);
+    assert_eq!(look(&title).2, 2);
+    // Lettering that is no title stays as large as it was.
+    read.pieces[0].face = Face::Sans;
+    let (sign, outcomes) = set(&image, &read, &["나\n다"]);
+    assert_eq!(look(&sign).2, 2);
+    assert!(height(outcomes[0]) < 21.0 * 1.3 / 0.7);
+}
+
+/// Letters of thin squares fall apart for whoever is far from a map, so a
+/// list gets wide ones, though there is only just room for them.
+#[test]
+fn a_bold_list_on_a_map_stays_bold() {
+    let mut fonts = fonts();
+    let font = super::font::font(8);
+    fonts.add(font, Face::Pixel, Some(16.0)).unwrap();
+    let list = [("HOTEL", 9.0), ("MELON", 39.0), ("LINE", 69.0)]
+        .map(|(text, y)| words(text, 20.0, y, 3.0, WHITE));
+    let all: Vec<&Lettering> = list.iter().collect();
+    for (ground, plate) in [
+        ("one colour", Image::flat(SIZE.0, 100, BLUE)),
+        ("nothing", Image::clear(SIZE.0, 100)),
+    ] {
+        let image = plate.clone().with(&all);
+        let mut read = reading(&image, &all);
+        read.pieces
+            .iter_mut()
+            .for_each(|piece| piece.face = Face::Pixel);
+        let nearest = |colour| colour;
+        let mut set = |on_a_map: bool| {
+            let canvas = Canvas {
+                coarse: true,
+                nearest: if on_a_map { Some(&nearest) } else { None },
+                ..plain(&image)
+            };
+            let texts = [Some("나무"), Some("다리"), Some("마을")];
+            let (out, outcomes) = redraw(&canvas, &read, &texts, &mut fonts);
+            let heights: Vec<f32> = outcomes.into_iter().map(height).collect();
+            (out, heights)
+        };
+        let (out, heights) = set(true);
+        assert_eq!(heights, [32.0; 3], "{ground}");
+        let rows: Vec<u32> = out.unlike(&plate).map(|(_, y)| y).collect();
+        let tops: Vec<u32> = (1..100)
+            .filter(|y| rows.contains(y) && !rows.contains(&(y - 1)))
+            .collect();
+        assert_eq!(tops, [tops[0], tops[0] + 30, tops[0] + 60], "{ground}");
+        // Nobody is far from a button.
+        assert_eq!(set(false).1, [16.0; 3], "{ground}");
+    }
+}
+
 #[test]
 fn no_letter_is_cut_at_the_edge() {
     let plate = Image::flat(SIZE.0, SIZE.1, BLUE);

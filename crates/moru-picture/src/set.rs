@@ -5,7 +5,7 @@ use crate::find::{Old, enough, find, line_height, reach};
 use crate::fonts::{Fonts, Line, Shaped, Style, is_unseen};
 use crate::frame::Frame;
 use crate::near::Ground;
-use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, fill};
+use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Weight, fill};
 
 /// Below this many pixels a letter is hard to read where pixels show.
 const SMALL: f32 = 9.0;
@@ -63,8 +63,22 @@ pub(crate) fn redraw(
         words.push(ways.unwrap_or_default());
     }
     let mut ready: Vec<Ready> = Vec::new();
-    for (at, old) in olds(image, pieces, &boxes) {
-        let space = Space::of(image, &boxes, at, &old, &pieces[at]);
+    let olds = olds(image, pieces, &boxes);
+    // On a map, lines of squares may need all there is between two of them.
+    let lists = olds.iter().map(|(at, old)| {
+        let frame = &boxes.frames[*at];
+        let may = pixels == Pixels::Coarse && pieces[*at].face == Face::Pixel;
+        let others = olds.iter().filter(|(other, its)| {
+            may && other != at
+                && frame.is_near(&boxes.frames[*other], frame.height)
+                && is_alike(pieces, (*at, old), (*other, its))
+        });
+        let others = others.map(|(other, _)| boxes.frames[*other]);
+        others.take(64).collect()
+    });
+    let lists: Vec<Vec<Frame>> = lists.collect();
+    for ((at, old), list) in olds.into_iter().zip(lists) {
+        let space = Space::of(image, &boxes, at, &old, &list, &pieces[at]);
         let mut words = std::mem::take(&mut words[at]);
         match fit(&mut words, &pieces[at], &space, pixels, fonts, None) {
             Some(fit) => ready.push(Ready {
@@ -237,17 +251,27 @@ struct Space {
     capital: f32,
     whole: f32,
     middle: f32,
+    /// How wide the old strokes are.
+    stroke: f32,
     lines: usize,
 }
 
 impl Space {
-    fn of(image: &Image, boxes: &Boxes, at: usize, old: &Old, piece: &Piece) -> Self {
+    /// `list` are the boxes of the other lines of a list this one is in.
+    fn of(
+        image: &Image,
+        boxes: &Boxes,
+        at: usize,
+        old: &Old,
+        list: &[Frame],
+        piece: &Piece,
+    ) -> Self {
         let outline = old.look.outline.map_or(0.0, |(_, width)| width) * 2.0;
         let (dx, dy) = old.look.depth.map_or((0.0, 0.0), |(_, by)| by);
         let around = (outline + dx.abs(), outline + dy.abs());
         let frame = &boxes.frames[at];
         let others = boxes.beside(at, frame.width * 3.0, |_| true);
-        let free = |x: f32, y: f32| free(image, frame, old, &others, (x, y));
+        let free = |x: f32, y: f32| free(image, frame, old, (&others, list), (x, y));
         // No line anybody read is less than three pixels high.
         let most = (old.whole / 3.0).max(1.0) as usize;
         Space {
@@ -260,8 +284,14 @@ impl Space {
             capital: old.capital,
             whole: old.whole,
             middle: old.middle,
+            stroke: old.stroke,
             lines: piece.text.lines().count().clamp(1, most),
         }
+    }
+
+    /// Whether it held the few lines of a title, which fill a place together.
+    fn is_stack(&self, piece: &Piece) -> bool {
+        (2..=3).contains(&self.lines) && (display(piece.face) || piece.weight == Weight::Black)
     }
 
     /// From one old line to the next, if a text has as many.
@@ -282,7 +312,14 @@ impl Space {
 }
 
 /// How far beyond the box to one side there is nothing but its ground.
-fn free(image: &Image, frame: &Frame, old: &Old, others: &[Frame], way: (f32, f32)) -> f32 {
+/// `others` are the boxes around it and, once more, those of its list.
+fn free(
+    image: &Image,
+    frame: &Frame,
+    old: &Old,
+    (others, list): (&[Frame], &[Frame]),
+    way: (f32, f32),
+) -> f32 {
     let same = |x: u32, y: u32| match old.ground {
         Ground::Clear(_) => image.at(x, y)[3] < 128,
         Ground::Flat(colour) => {
@@ -311,6 +348,14 @@ fn free(image: &Image, frame: &Frame, old: &Old, others: &[Frame], way: (f32, f3
             };
             let inside =
                 (0.0..image.width as f32).contains(&x) && (0.0..image.height as f32).contains(&y);
+            // Lines of a list come along, so what is between two is theirs.
+            let next = |other: &&Frame| inside && other.holds(x as u32, y as u32, 1.0);
+            if way.0 == 0.0
+                && frame.is_level()
+                && let Some(next) = list.iter().find(next)
+            {
+                return (frame.below(next).abs() / 2.0).min(most);
+            }
             if !inside || !same(x as u32, y as u32) {
                 return far;
             }
@@ -383,12 +428,15 @@ fn best(
     } = words;
     let own = broken.as_ref();
     let own = own.and_then(|own| set(own, style, piece, space, pixels, most));
-    if own.as_ref().is_some_and(|fit| fit.em >= SMALL) {
+    // Short words one above the other leave most of a title's place empty,
+    // where side by side they may fill it.
+    let stack = space.is_stack(piece);
+    if !stack && own.as_ref().is_some_and(|fit| fit.em >= SMALL) {
         return own;
     }
     let lines = ((space.height + space.up + space.down) / (SMALL * 1.15)) as usize;
     // Only one is kept: with a long text each of them is large.
-    let mut best = own.map(|fit| (fit.em, fit));
+    let mut best = own.map(|fit| (fit.em * if stack { 1.25 } else { 1.0 }, fit));
     for count in 1..=lines.clamp(1, 12).max(space.lines) {
         if flat.wrap(count) != count {
             continue;
@@ -459,8 +507,17 @@ fn set(
     // A syllable of many strokes needs to be higher than a capital was, and
     // fewer lines leave each more of the place.
     let tall = if shaped.wide { 1.2 } else { 1.0 };
-    let fewer = (space.lines as f32 / lines.len() as f32).clamp(1.0, 1.4);
+    let unstacked = space.is_stack(piece) && lines.len() < space.lines;
+    let fewer = space.lines as f32 / lines.len() as f32;
+    let fewer = fewer.clamp(1.0, if unstacked { 2.0 } else { 1.4 });
     let mut high = space.capital * tall * fewer / one;
+    // Whoever is far from a map sees only some of its pixels, and thin
+    // letters fall apart. Squares as wide as the old strokes do not.
+    let bold = pixels == Pixels::Coarse && style.pixel.is_some() && shaped.wide;
+    let bold = bold && space.stroke >= 1.5;
+    if bold {
+        high = high.max(space.stroke.round().min(space.capital * 1.6 / one));
+    }
     let title = display(piece.face);
     if title {
         let empty = 1.0 - wide * high / space.width;
@@ -470,7 +527,14 @@ fn set(
     let least = if pixels == Pixels::Coarse { 12.0 } else { 0.0 } / size;
     // Where there is room, a line may go a little over its box, and letters
     // that would be too small without it as far as they need.
-    let share = if title || lines.len() == 1 { 0.3 } else { 0.04 };
+    let share = match lines.len() {
+        // A title keeps to its place.
+        _ if unstacked => 0.0,
+        1 => 0.3,
+        _ if title => 0.3,
+        count if bold && count == space.lines => 0.3 / count as f32,
+        _ => 0.04,
+    };
     let over = (space.up + space.down).min(space.height * share);
     let height = space.height + space.up + space.down;
     let gaps = (lines.len() - 1) as f32;
@@ -490,12 +554,15 @@ fn set(
         .min(((space.height + over) / all).max(there))
         .max(least)
         .min(most / size);
-    let room = space.wide(piece.align);
+    let room = match unstacked {
+        true => space.width,
+        false => space.wide(piece.align),
+    };
     let scale = match style.pixel {
         // Half a pixel more than there is room for can't be seen; a font a
         // size smaller can.
         Some(_) => (scale + 0.12)
-            .min((height + 0.5) / all)
+            .min(((height + 0.5) / all).max(there + 0.12))
             .min((room + 1.5) / wide)
             .floor(),
         None => scale.min(height / all).min(room / wide),

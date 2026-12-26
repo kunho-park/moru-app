@@ -54,7 +54,8 @@ const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// made of, chemical elements, keys of a keyboard.
 const TABLE: usize = 40;
 /// A mod with so many texts that its own language file has too writes that
-/// file with its code, and shows what is in the file.
+/// file with its code, and shows what is in the file. Only a text that is
+/// shown right where it is written stays English then.
 const MADE_BY_CODE: usize = 50;
 
 /// Who reads a text.
@@ -128,16 +129,26 @@ static LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
     .expect("library pattern compiles")
 });
 
-/// Classes nobody meets in play: tests, demos, and what writes a mod's data
-/// files while it is built.
-static FOR_DEVELOPERS: LazyLock<Regex> = LazyLock::new(|| {
+/// Classes that write a mod's data files while it is built.
+static WRITES_FILES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
-        (?:^|/)(?i:gametests?|tests?|testplots|debug|datagen|data/(?:gen|generators?|recipes?|advancements?|providers?))/
-        | (?:Test|Tests|Testing|TestPlots?|GameTest\w*|Debug\w*Command|Demo|DataGen\w*)$
+        (?:^|/)(?i:datagen|data/(?:gen|generators?|recipes?|advancements?|providers?))/
+        | DataGen\w*$
         | (?:Lang|Language|Recipe|Advancement|Model|BlockState|Tag|Loot\w*|Book)s?(?:Generator|Provider|Gen)$",
     )
-    .expect("developer pattern compiles")
+    .expect("writer pattern compiles")
+});
+
+/// What a class is called that somebody tries things with. Some are part of
+/// the game all the same: [`only_tried`].
+static TRIES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        (?:^|/)(?i:gametests?|tests?|testplots|debug)/
+        | (?:Test|Tests|Testing|TestPlots?|GameTest\w*|Debug\w*Command|Demo)$",
+    )
+    .expect("test pattern compiles")
 });
 
 /// The texts in the code of the jar's mod and of the mods in jars inside it,
@@ -343,8 +354,9 @@ fn texts_of<R: Read + Seek>(
     }
     texts.retain(|(_, text)| {
         !(shape::is_single(&text.text) && words[&(text.class, text.method)] >= TABLE
-            || known >= MADE_BY_CODE && lang.texts.contains(text.text.as_ref()))
+            || known >= MADE_BY_CODE && !text.is_direct && lang.texts.contains(text.text.as_ref()))
     });
+    for_developers(&classes, &mut texts);
     let mut rows: Vec<CodeText> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
     let mut room = MAX_TEXT_BYTES;
@@ -399,14 +411,50 @@ fn used(text: &flow::Text, lang: &Lang) -> Option<TextUse> {
     if is_told && shape::is_single(&text.text) && !shape::is_word(&text.text) {
         return None;
     }
-    let class = text.class.split('$').next().unwrap_or(text.class);
-    Some(
-        if used == TextUse::Shown && FOR_DEVELOPERS.is_match(class) {
-            TextUse::Debug
-        } else {
-            used
-        },
-    )
+    Some(used)
+}
+
+/// Marks what nobody who plays can come across, going by the class it is in.
+fn for_developers(classes: &[ClassFile], texts: &mut [(TextUse, flow::Text)]) {
+    let mut tried: Option<HashSet<&str>> = None;
+    for (used, text) in texts {
+        let class = outermost(text.class);
+        if *used == TextUse::Shown
+            && (WRITES_FILES.is_match(class)
+                || TRIES.is_match(class)
+                    && tried
+                        .get_or_insert_with(|| only_tried(classes))
+                        .contains(class))
+        {
+            *used = TextUse::Debug;
+        }
+    }
+}
+
+/// The classes that no other part of the mod leads to than those somebody
+/// tries things with.
+fn only_tried<'a>(classes: &[ClassFile<'a>]) -> HashSet<&'a str> {
+    let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
+    for class in classes {
+        let to = leads.entry(outermost(class.name)).or_default();
+        to.extend(class.pool.classes().map(outermost));
+    }
+    let is_part = |class: &&str| !TRIES.is_match(class) && !WRITES_FILES.is_match(class);
+    let mut next: Vec<&str> = leads.keys().copied().filter(is_part).collect();
+    let mut reached: HashSet<&str> = next.iter().copied().collect();
+    while let Some(class) = next.pop() {
+        for &to in leads.get(class).into_iter().flatten() {
+            if reached.insert(to) {
+                next.push(to);
+            }
+        }
+    }
+    leads.retain(|class, _| !reached.contains(class));
+    leads.into_keys().collect()
+}
+
+fn outermost(class: &str) -> &str {
+    class.split('$').next().unwrap_or(class)
 }
 
 /// A joined text as a row has it: `%s` for a value and `%%` for a percent

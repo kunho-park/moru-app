@@ -1042,3 +1042,38 @@ test('switching the picture reader saves settings, recounts, and stops suggestin
   expect(flow.start?.offers?.[0]?.betterReader).toBeUndefined();
   expect(flow.start?.offers?.[0]?.cost.capUsd).toBe(1.5);
 });
+
+test('a blind offer with a better reader on the same account can switch straight to a seeing reader', async () => {
+  let saved = { ...settings, pictures_model: '' };
+  const blindOffers = scan.offers!.map(offer => ({
+    ...offer,
+    quote: { ...offer.quote, sees: false },
+    better_reader: 'anthropic/claude-sonnet-5-5',
+  }));
+  const { flow, wb } = await opened([], {
+    scan_selected: () => ({ ...scan, pictures: 11, offers: blindOffers }),
+    patch_settings: ({ patch }: Record<string, unknown>) => {
+      saved = { ...saved, ...(patch as Partial<Settings>) };
+      return saved;
+    },
+    scope_preview: ({ scope }: Record<string, unknown>) => ({
+      scope, files: scan.files, entries: scan.entries, existing: scan.existing, pending: scan.pending,
+      left_out: scan.left_out, previous: null,
+      offers: scan.offers!.map(offer => ({
+        ...offer,
+        quote: { ...offer.quote, sees: Boolean(saved.pictures_model) },
+        pictures: saved.pictures_model || undefined,
+        better_reader: saved.pictures_model ? null : 'anthropic/claude-sonnet-5-5',
+      })),
+    }),
+  });
+  await flow.pickFolder();
+  expect(flow.start?.offers?.[0]?.blind).toBe(true);
+  expect(flow.start?.offers?.[0]?.betterReader).toBe('anthropic/claude-sonnet-5-5');
+
+  await flow.setPicturesModel('anthropic/claude-sonnet-5-5');
+  expect(wb.settings?.pictures_model).toBe('anthropic/claude-sonnet-5-5');
+  expect(flow.start?.offers?.[0]?.blind).toBeUndefined();
+  expect(flow.start?.offers?.[0]?.models.pictures).toBe('anthropic/claude-sonnet-5-5');
+  expect(flow.start?.offers?.[0]?.betterReader).toBeUndefined();
+});

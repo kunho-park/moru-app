@@ -195,6 +195,7 @@ const words = {
   switchPackPicturesBlindMeta: ['지금 AI는 그림을 못 봐요 · 최대 {n}장 원문 유지', 'This AI can’t see pictures · Up to {n} stay original', '今の AI は画像を見られません · 最大 {n} 枚は原文のまま', '当前 AI 无法查看图片 · 最多 {n} 张保留原文'],
   picturesReaderLine: ['{reader} 읽어요', 'Read by {reader}', '{reader} が読み取り', '由 {reader} 读取'],
   picturesReaderSuggest: ['{reader} 읽어요 · {better} 권장', 'Read by {reader} · {better} recommended', '{reader} が読み取り · {better} 推奨', '由 {reader} 读取 · 推荐 {better}'],
+  picturesBlindSuggest: ['{better} 권장', '{better} recommended', '{better} 推奨', '推荐 {better}'],
   picturesReaderSwitch: ['바꾸기', 'Switch', '変更', '切换'],
   detailsBtn: ['자세히', 'Details', 'くわしく', '详细设置'],
   detailSheetTitle: ['번역 자세히 설정', 'Translation details', '翻訳のくわしい設定', '详细翻译设置'],

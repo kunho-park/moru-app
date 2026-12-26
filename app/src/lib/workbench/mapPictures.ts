@@ -27,6 +27,24 @@ const leftReasons: Record<string, Words> = {
     '描き込んだ文字が崩れたり不自然になりました',
     '绘制后的文字显示异常或有残缺',
   ],
+  'its letters have more colours than new ones could': [
+    '글자마다 색이 다른 로고라 원본으로 두었어요',
+    'Multicolor logo text, so the original was kept',
+    '文字ごとに色が違うロゴのため元の画像にしました',
+    '文字为多色标志，已保留原图',
+  ],
+  "its letters can't be told from what they stand on": [
+    '글자와 배경이 섞여 구분하기 어려워요',
+    'Letters blend into the background and could not be separated',
+    '文字と背景の境目が分けられませんでした',
+    '文字与背景难以分离',
+  ],
+  'a translation would hardly be seen in its place': [
+    '이 자리에 번역을 그리면 글자가 잘 안 보여요',
+    'Translated text would be hard to read here',
+    'ここに訳文を描くと読みにくくなります',
+    '在此处绘制译文会难以看清',
+  ],
 };
 
 /** As moru-runtime's `lettering.rs` says it; why comes behind it. */

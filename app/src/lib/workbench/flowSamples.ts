@@ -356,6 +356,25 @@ export const flowSamples = {
       pack: { name: 'resources.zip', chosen: false, fits: true },
     },
   }),
+  '3-start-map-blind-suggest': started({
+    pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 19, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
+    chosen: 'quick',
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)])
+      .map(item => item.preset === 'quick'
+        ? { ...item, blind: true, betterReader: 'anthropic/claude-sonnet-5-5' }
+        : { ...item, models: { ...item.models, pictures: 'anthropic/claude-sonnet-5-5' }, betterReader: null }),
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
   '3-start-map-blind': started({
     pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 19, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
     ways: [

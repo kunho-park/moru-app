@@ -72,7 +72,7 @@
         : fmt(picturesOn ? t.switchPackPicturesMeta : t.switchPackPicturesOffMeta, { n: num.format(pictureCount) }),
   );
   let pictureReader = $derived(!picturesBlind && picturesOn ? (offer?.models.pictures || '') : '');
-  let betterReader = $derived(pictureReader && offer?.betterReader ? offer.betterReader : null);
+  let betterReader = $derived((picturesBlind || pictureReader) && offer?.betterReader ? offer.betterReader : null);
   let readerName = $derived(pictureReader ? readableModelName(pictureReader) : '');
   let betterName = $derived(betterReader ? readableModelName(betterReader) : '');
 
@@ -429,11 +429,24 @@
                   <span class="switch-meta">{picturesMeta}</span>
                   {#if picturesBlind}
                     <span class="blind-hint">
-                      <span>{t.picturesVisionHint}</span>
-                      {#if onOpenAiSettings}
-                        <button type="button" class="quiet-link blind-ai-link" onclick={() => onOpenAiSettings()}>
-                          {t.ctaChangeAi}
+                      {#if betterName && betterReader && flow.setPicturesModel}
+                        <span>{fmt(t.picturesBlindSuggest, { better: betterName })}</span>
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          class="quiet-link blind-ai-link"
+                          disabled={start.blocked === 'counting' || start.blocked === 'starting'}
+                          onclick={() => void flow.setPicturesModel?.(betterReader)}
+                        >
+                          {t.picturesReaderSwitch}
                         </button>
+                      {:else}
+                        <span>{t.picturesVisionHint}</span>
+                        {#if onOpenAiSettings}
+                          <button type="button" class="quiet-link blind-ai-link" onclick={() => onOpenAiSettings()}>
+                            {t.ctaChangeAi}
+                          </button>
+                        {/if}
                       {/if}
                     </span>
                   {:else if readerName}

@@ -695,6 +695,7 @@
       ? scaledOffers.map((item) => ({
           ...item,
           models: { ...item.models, pictures: picturesModelOverride! },
+          blind: false,
           betterReader: null,
         }))
       : scaledOffers;

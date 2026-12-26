@@ -210,6 +210,13 @@ error message and the modpack's name and version make a bug much quicker to find
 Before a pull request, run `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and in `app/`
 `bun run check` and `bun run test`.
 
+## Special thanks
+
+They shared their ideas while moru was being made and helped lay the foundations.
+
+- [TheOnlyMann](https://github.com/TheOnlyMann), for map translation
+- [StrawberrySushi_](https://github.com/Strawberry-Sushi), for modpack translation
+
 ## License
 
 [MIT](LICENSE)

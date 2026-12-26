@@ -197,6 +197,13 @@ contracts/          web-api.yaml, 앱과 moru.gg 사이의 API
 PR 전에는 `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `app/`에서 `bun run check`와
 `bun run test`를 돌려 주세요.
 
+## 스페셜 땡스
+
+모루를 만드는 동안 의견을 나누고 처음의 틀을 함께 다져 준 분들이에요.
+
+- [TheOnlyMann](https://github.com/TheOnlyMann): 맵 번역
+- [StrawberrySushi_](https://github.com/Strawberry-Sushi): 모드팩 번역
+
 ## 라이선스
 
 [MIT](LICENSE)

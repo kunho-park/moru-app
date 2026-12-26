@@ -757,7 +757,8 @@ impl Workbench {
         blocking(move || check_source(&path)).await?;
         let (share, lease) = share.unzip();
         let held = stamp(job)?;
-        let mut outcome = moru_runtime::publish_job(job, metadata, web, cancel, share).await?;
+        let mut outcome =
+            moru_runtime::publish_job(job, self.fonts(), metadata, web, cancel, share).await?;
         // Nothing to upload: the first receipt already says what happened.
         if let Some(done) = outcome
             .pending_mods

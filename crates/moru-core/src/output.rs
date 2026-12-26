@@ -167,6 +167,8 @@ pub struct OutputConfig {
     /// Pictures with their words translated, by their paths in a scan. Their
     /// rows only go into the lock.
     pub pictures: Vec<(String, Vec<u8>)>,
+    /// Files for the top of the resource pack, where the game passes them by.
+    pub at_top: Vec<(&'static str, Vec<u8>)>,
 }
 
 fn join(base: &str, rel: &str) -> String {
@@ -188,6 +190,7 @@ impl OutputConfig {
             model: None,
             overlay: None,
             pictures: Vec::new(),
+            at_top: Vec::new(),
         }
     }
 
@@ -378,6 +381,11 @@ pub fn generate_trees(config: &OutputConfig, files: &[FileOutput]) -> io::Result
             Ok(path) => result.resourcepack_files.push(path),
             Err(reason) => result.leave_out(source_path, reason),
         }
+    }
+    for (name, contents) in &config.at_top {
+        let path = join(&config.resourcepack_dir(), name);
+        write_file(&path, contents).map_err(|error| at(&path, error))?;
+        result.resourcepack_files.push(path);
     }
     if !result.resourcepack_files.is_empty() {
         let icon = join(&config.resourcepack_dir(), "pack.png");

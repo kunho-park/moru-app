@@ -10,12 +10,13 @@ use moru_core::glossary::LangPair;
 use moru_core::golden::validate_relative_path;
 use moru_core::lock::{self, Modpack, Origin};
 use moru_core::output::{
-    self, FileOutput, GenerationResult, OutputConfig, RefusedRow, RowRule, mcmeta,
+    self, FileOutput, GenerationResult, LeftOut, OutputConfig, RefusedRow, RowRule, mcmeta,
 };
 use moru_core::scanner::{Scanner, minecraft_version, mod_category};
 use moru_core::text::{one_line, prefix};
 use moru_core::textures::is_picture;
 use moru_core::world;
+use moru_recipe::Recipe;
 use moru_translate::job::{ModelUsage, RESULT_FILE};
 use moru_translate::pictures::Readings;
 use moru_translate::review::{Review, ReviewFilter, Withheld};
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir};
 
 use crate::mods::ModIdentity;
-use crate::pictures::{FontShelf, Gallery, Now};
+use crate::pictures::{BESIDE, FontShelf, Gallery, Now, ONLY_HERE};
 use crate::recipes::Recipes;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -328,7 +329,7 @@ fn prepare(
     options: ManualExportOptions,
     names: &Names,
     share: Option<&ModShare>,
-    fonts: Option<FontShelf<'_>>,
+    fonts: FontShelf<'_>,
 ) -> Result<Prepared, String> {
     let record = &job.record;
     let root = Path::new(&record.modpack);
@@ -352,10 +353,7 @@ fn prepare(
     // What the job leaves out is not delivered, and its lines count as the
     // pack's untranslated ones.
     let mut scoped = record.options.clone();
-    let readings = match fonts {
-        Some(_) => Readings::load(job).map_err(err)?,
-        None => Readings::default(),
-    };
+    let readings = Readings::load(job).map_err(err)?;
     let (lanes, left, excluded_source_files) = {
         let scanner = Scanner::new(&record.source, &record.target, &[]);
         let scan = match &overlay {
@@ -433,15 +431,23 @@ fn prepare(
             }
         }
     }
-    let mut pictures = 0;
-    if let Some(fonts) = fonts {
-        let painted = Painted::of(job, readings, &rows, fonts)?;
-        withheld.extend(&rows, painted.undrawn.clone(), Vec::new());
-        painted.take_undrawn(&mut rows);
-        pictures = painted.count;
-        config.pictures = painted.files;
+    let mut painted = Painted::of(job, readings, &rows, fonts)?;
+    withheld.extend(&rows, painted.undrawn.clone(), Vec::new());
+    painted.take_undrawn(&mut rows);
+    // Most of a picture is somebody else's work: only how to draw it goes up.
+    let mut described = Vec::new();
+    if publish.is_some() {
+        withheld.extend(&rows, Vec::new(), painted.unshared(&rows));
+        described = painted.take_shared(&mut rows);
+        config.at_top = painted.shared.at_top();
+    } else {
+        config.pictures = std::mem::take(&mut painted.files);
     }
     let result = output::generate(&config, &rows).map_err(err)?;
+    let written = result.resourcepack_files.len() + result.override_files.len();
+    let files = written - config.at_top.len() + painted.recipes.len();
+    // Neither the bilingual pack nor those of single mods get it.
+    config.at_top.clear();
     withheld.extend(&rows, result.refused, result.left_out);
     let resource = !result.resourcepack_files.is_empty();
     let overrides = !result.override_files.is_empty();
@@ -467,17 +473,15 @@ fn prepare(
         &names.zip(false, false),
     )?;
     let override_archive = zip(overrides, config.overrides_dir(), &names.zip(false, true))?;
-    let lock = result
-        .lock
-        .as_ref()
-        .ok_or("the export has no source-backed translation lock")?;
-    let lock_path = destination.join(lock::FILE_NAME);
-    if let Some(existing) = result.lock_path {
-        fs::rename(existing, &lock_path)
-    } else {
-        fs::write(&lock_path, lock.to_string())
+    // It has no rows of pictures that are only described.
+    let lock = result.lock.as_ref();
+    if lock.is_none() && described.is_empty() {
+        return Err("the export has no source-backed translation lock".into());
     }
-    .map_err(|error| err(at(lock::FILE_NAME, error)))?;
+    let lock_path = lock.map(|_| destination.join(lock::FILE_NAME));
+    if let (Some(from), Some(to)) = (&result.lock_path, &lock_path) {
+        fs::rename(from, to).map_err(|error| err(at(lock::FILE_NAME, error)))?;
+    }
 
     let namespace_packs = match &resource_pack {
         Some(primary) if options.per_mod => namespace_archives(primary, destination, names)?,
@@ -495,6 +499,7 @@ fn prepare(
             share,
             destination,
             names,
+            &painted,
         )?,
         None => (Vec::new(), 0, 0),
     };
@@ -502,7 +507,8 @@ fn prepare(
         annotate_bilingual(&mut rows, &lanes);
         config.description = Some(bilingual_description(&config, names));
         // The same files as above: what it goes without is already listed.
-        output::generate_trees(&config, &rows).map_err(err)?;
+        let trees = output::generate_trees(&config, &rows).map_err(err)?;
+        let resource = !trees.resourcepack_files.is_empty();
         let resource_pack_bilingual =
             zip(resource, config.resourcepack_dir(), &names.zip(true, false))?;
         let overrides_bilingual = zip(overrides, config.overrides_dir(), &names.zip(true, true))?;
@@ -519,21 +525,26 @@ fn prepare(
         let mut translated = 0;
         let mut memory = 0;
         let mut manual = 0;
+        let mut count = |origin: Origin| match origin {
+            Origin::Model => translated += 1,
+            Origin::Tm => memory += 1,
+            Origin::Hand | Origin::Review => manual += 1,
+        };
         let mut folders = BTreeSet::new();
-        for (path, file) in lock.files() {
+        for (path, file) in lock.into_iter().flat_map(|lock| lock.files()) {
             if let Some((folder, _)) = path
                 .strip_prefix("overrides/")
                 .and_then(|rest| rest.split_once('/'))
             {
                 folders.insert(folder.to_owned());
             }
-            for entry in file.entries().values() {
-                match entry.origin() {
-                    Origin::Model => translated += 1,
-                    Origin::Tm => memory += 1,
-                    Origin::Hand | Origin::Review => manual += 1,
-                }
-            }
+            file.entries()
+                .values()
+                .for_each(|entry| count(entry.origin()));
+        }
+        for file in &described {
+            let origin = |key| file.origins.get(key).map_or(Origin::Model, |(by, _)| *by);
+            file.fresh.keys().for_each(|key| count(origin(key)));
         }
         // Rows kept from an earlier version carry its maker into the lock; they
         // are 이전 버전 here, not this run's model, memory or hand work.
@@ -624,7 +635,7 @@ fn prepare(
                 ..Default::default()
             }),
             files: Some(FileStats {
-                count: Some((result.resourcepack_files.len() + result.override_files.len()) as u64),
+                count: Some(files as u64),
                 supported_files_only: (excluded_source_files > 0).then_some(true),
                 overrides_folders: folders.into_iter().collect(),
                 ..Default::default()
@@ -648,11 +659,11 @@ fn prepare(
             overrides: override_archive,
             resource_pack_bilingual,
             overrides_bilingual,
-            moru_lock: Some(lock_path),
+            moru_lock: lock_path,
         },
         namespace_packs,
         excluded_source_files,
-        pictures,
+        pictures: painted.count,
         withheld,
         revision,
         mod_packs,
@@ -669,7 +680,10 @@ struct Painted {
     count: usize,
     /// Rows whose words are not in their picture.
     undrawn: Vec<RefusedRow>,
-    recipes: Recipes,
+    /// How others draw them: those with all of their words.
+    shared: Recipes,
+    /// The same one by one, with the files each is for.
+    recipes: Vec<(Recipe, Vec<String>)>,
 }
 
 impl Painted {
@@ -691,8 +705,10 @@ impl Painted {
         let text = |key: &str| texts.get(key).copied();
         for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
             if let Now::InFiles(png, mut paths) = drawn.now {
-                if let Some(recipe) = &drawn.recipe {
-                    painted.recipes.add(&paths, recipe);
+                if let Some(recipe) = drawn.recipe
+                    && painted.shared.add(&paths, &recipe)
+                {
+                    painted.recipes.push((recipe, paths.clone()));
                 }
                 painted.count += usize::from(!paths.is_empty());
                 let last = paths.pop();
@@ -715,6 +731,56 @@ impl Painted {
                 full.shift_remove(&row.key);
             }
         }
+    }
+
+    /// Those of [`Painted::shared`] that lie in the mod jar `jar`.
+    fn shared_in(&self, jar: &str) -> Recipes {
+        let mut recipes = Recipes::default();
+        for (recipe, paths) in &self.recipes {
+            let paths = paths.iter().filter(|path| jar_of(path) == Some(jar));
+            recipes.add(paths, recipe);
+        }
+        recipes
+    }
+
+    /// Why others don't get the picture `file` translated: they have it with
+    /// all of its words, or as it was.
+    fn kept_back(&self, file: &FileOutput) -> Option<&'static str> {
+        let mut recipes = self.recipes.iter();
+        let is_shared = recipes.any(|(_, paths)| paths.contains(&file.source_path));
+        // It looks as it should without anybody drawing.
+        let is_same = file.fresh.iter().all(|(key, text)| {
+            let source = file.source.get(key);
+            source.is_some_and(|source| moru_picture::is_same(source, text))
+        });
+        let mut undrawn = self.undrawn.iter();
+        if is_shared || is_same {
+            None
+        } else if undrawn.any(|row| row.source_path == file.source_path) {
+            Some(BESIDE)
+        } else {
+            Some(ONLY_HERE)
+        }
+    }
+
+    /// The pictures of these rows that only the person's own pack can have.
+    fn unshared(&self, rows: &[FileOutput]) -> Vec<LeftOut> {
+        let pictures = rows.iter().filter(|file| is_picture(&file.source_path));
+        let left = pictures.filter_map(|file| {
+            Some(LeftOut {
+                source_path: file.source_path.clone(),
+                reason: self.kept_back(file)?.to_owned(),
+            })
+        });
+        left.collect()
+    }
+
+    /// Take all pictures out of `rows`, and give those that others have too.
+    fn take_shared(&self, rows: &mut Vec<FileOutput>) -> Vec<FileOutput> {
+        let pictures = rows.extract_if(.., |file| is_picture(&file.source_path));
+        pictures
+            .filter(|file| self.kept_back(file).is_none())
+            .collect()
     }
 }
 
@@ -971,6 +1037,12 @@ fn jar_counts(
     Ok(counts)
 }
 
+/// The mod jar the file at the scan path `path` lies in.
+fn jar_of(path: &str) -> Option<&str> {
+    let (jar, _) = archive::split_member(path)?;
+    jar.ends_with(".jar").then_some(jar)
+}
+
 /// The installable resource pack in `trees`, zipped at `zip` with its rows of
 /// the lock, if there is one; `None` when it holds nothing.
 fn resource_zip(
@@ -1006,15 +1078,19 @@ fn mod_packs(
     share: &ModShare,
     destination: &Path,
     names: &Names,
+    painted: &Painted,
 ) -> Result<(Vec<ModUpload>, usize, usize), String> {
     let mut by_jar: BTreeMap<&str, Vec<FileOutput>> = BTreeMap::new();
     for row in rows {
-        if let Some((jar, _)) = archive::split_member(&row.source_path)
-            && jar.ends_with(".jar")
+        if let Some(jar) = jar_of(&row.source_path)
             && !row.fresh.is_empty()
         {
             by_jar.entry(jar).or_default().push(row.clone());
         }
+    }
+    let described = painted.recipes.iter().flat_map(|(_, paths)| paths);
+    for jar in described.filter_map(|path| jar_of(path)) {
+        by_jar.entry(jar).or_default();
     }
     if by_jar.is_empty() {
         return Ok((Vec::new(), 0, 0));
@@ -1047,6 +1123,7 @@ fn mod_packs(
         // A mod's pack names no modpack release.
         jar_config.modpack = None;
         jar_config.description = None;
+        jar_config.at_top = painted.shared_in(jar).at_top();
         let plain = output::generate(&jar_config, &jar_rows)
             .map_err(err)
             .and_then(|trees| resource_zip(&jar_config, trees, &dir.join("resource_pack.zip")));
@@ -1063,6 +1140,7 @@ fn mod_packs(
         };
         annotate_bilingual(&mut jar_rows, lanes);
         jar_config.description = Some(bilingual_description(&jar_config, names));
+        jar_config.at_top.clear();
         let bilingual = output::generate_trees(&jar_config, &jar_rows)
             .map_err(err)
             .and_then(|trees| {
@@ -1268,7 +1346,7 @@ pub fn recipes_of(job: &JobDir, fonts: FontShelf<'_>) -> Result<Recipes, String>
     let mut lanes = readings.files(&record.source, &record.target);
     lanes.retain(|file| !record.options.leaves_out(&file.path));
     let (rows, _) = Review::new(job).file_outputs(&lanes).map_err(err)?;
-    Ok(Painted::of(job, readings, &rows, fonts)?.recipes)
+    Ok(Painted::of(job, readings, &rows, fonts)?.shared)
 }
 
 /// Export into a new folder inside `out`, named after the modpack folder.
@@ -1318,7 +1396,7 @@ pub fn export_job_with_options(
     let stage = fs::create_dir_all(out)
         .and_then(|()| Builder::new().prefix(".moru-").tempdir_in(out))
         .map_err(|error| err(at(out.display(), error)))?;
-    let prepared = prepare(job, stage.path(), None, options, &names, None, Some(fonts))?;
+    let prepared = prepare(job, stage.path(), None, options, &names, None, fonts)?;
     let files: Vec<_> = kinds(prepared.files)
         .chain(
             prepared
@@ -1448,10 +1526,12 @@ pub struct JobPublication {
 }
 
 /// Publish only the immutable, validated review snapshot. The staging directory outlives the PUTs and is removed on every exit path.
-/// With `share`, each identified mod jar's own pack is staged for
+/// `fonts` are to draw its pictures here first: how to draw them goes up, and
+/// never a picture. With `share`, each identified mod jar's own pack is staged for
 /// [`JobPublication::pending_mods`]; sharing never fails the publication.
 pub async fn publish_job(
     job: &JobDir,
+    fonts: FontShelf<'_>,
     mut metadata: PackMetadata,
     web: &WebClient,
     cancel: &CancellationToken,
@@ -1464,7 +1544,12 @@ pub async fn publish_job(
         .parent()
         .ok_or_else(|| "invalid job directory".to_owned())?
         .to_owned();
+    let (data, offline) = (fonts.data.to_owned(), fonts.offline);
     let staging = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let fonts = FontShelf {
+            data: &data,
+            offline,
+        };
         let job = still_approved(&root, &approved)?;
         let dir = TempDir::new().map_err(err)?;
         // Upload slots go by kind; the staged files share the export names.
@@ -1491,8 +1576,7 @@ pub async fn publish_job(
             ManualExportOptions::default(),
             &names,
             sharing.as_ref(),
-            // Most of a picture is somebody else's work: it stays here.
-            None,
+            fonts,
         )?;
         // The site's announcement of the whole pack counts its mod packs.
         if sharing.is_some() {
@@ -1554,7 +1638,7 @@ pub async fn publish_job(
 mod tests {
     use super::*;
 
-    /// These jobs have no pictures.
+    /// No picture can be drawn with these.
     fn no_fonts() -> FontShelf<'static> {
         FontShelf {
             data: Path::new("no-fonts"),
@@ -1709,6 +1793,29 @@ mod tests {
         let lock = lock::Lock::read(file(ExportKind::MoruLock)).unwrap();
         assert!(lock.files().keys().all(|path| !path.ends_with(".png")));
 
+        // It holds back nothing else that goes up.
+        let mut metadata = PackMetadata {
+            modpack_name: "Fixture".into(),
+            ..Default::default()
+        };
+        let stage = tempfile::tempdir().unwrap();
+        let published = prepare(
+            &job,
+            stage.path(),
+            Some(&mut metadata),
+            Default::default(),
+            &names(),
+            None,
+            no_fonts(),
+        )
+        .unwrap();
+        assert_eq!(published.withheld, exported.withheld);
+        let pack = published.files.resource_pack.unwrap();
+        let members = Archive::open(&pack).unwrap().names();
+        assert!(!members.contains(&crate::recipes::FILE_NAME.to_owned()));
+        let strings = metadata.stats_v2.unwrap().strings.unwrap();
+        assert_eq!((strings.total, strings.translated), (Some(4), Some(3)));
+
         // As folders it is the same.
         let lane = |path: &str, key: &str| LaneFile {
             path: path.into(),
@@ -1840,7 +1947,7 @@ mod tests {
             options,
             &names(),
             None,
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert_eq!(
@@ -1964,7 +2071,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
-            None,
+            no_fonts(),
         );
         assert_eq!(
             refusal.err().unwrap(),
@@ -1991,7 +2098,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert!(published.files.resource_pack.is_none());
@@ -2366,7 +2473,7 @@ mod tests {
                 Default::default(),
                 &names(),
                 None,
-                None,
+                no_fonts(),
             )
             .unwrap();
             assert_eq!(prepared.excluded_source_files, usize::from(mixed));
@@ -2462,7 +2569,7 @@ mod tests {
                 options,
                 &names(),
                 None,
-                None,
+                no_fonts(),
             )
             .map(|_| ())
         };
@@ -2492,7 +2599,7 @@ mod tests {
                 Default::default(),
                 &names(),
                 None,
-                None,
+                no_fonts(),
             )
             .err()
             .unwrap()
@@ -2534,7 +2641,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert!(prepared.excluded_source_files > 0);
@@ -2607,7 +2714,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert_eq!(
@@ -2682,7 +2789,7 @@ mod tests {
                 Default::default(),
                 &names(),
                 None,
-                None,
+                no_fonts(),
             )
             .err()
             .unwrap()
@@ -2805,7 +2912,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
-            None,
+            no_fonts(),
         )
         .unwrap()
         .files;
@@ -2875,7 +2982,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&share),
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert!(prepared.files.overrides.is_none());
@@ -2899,6 +3006,145 @@ mod tests {
         };
         assert_eq!(module.stats.total_entries, Some(2));
         covered(module.stats.coverage_percent, 50.0);
+    }
+
+    #[test]
+    fn of_a_picture_only_how_to_draw_all_of_it_goes_up() {
+        let output = |path: &str, words: &[&str]| {
+            let words = words.iter().enumerate();
+            let fresh: moru_core::parsers::Entries = words
+                .map(|(at, text)| (format!("p.{at}_text"), (*text).to_owned()))
+                .collect();
+            FileOutput {
+                source_path: path.to_owned(),
+                full: fresh.clone(),
+                fresh,
+                namespace: String::new(),
+                source: Default::default(),
+                origins: Default::default(),
+            }
+        };
+        let (own, copy) = (
+            "mods/ours.jar!/assets/ours/textures/exit.png",
+            "mods/theirs.jar!/assets/theirs/textures/exit.png",
+        );
+        let (partly, here) = ("config/menu/partly.png", "config/menu/here.png");
+        let same = "config/menu/tnt.png";
+        let text = "kubejs/assets/ours/lang/en_us.json";
+        let recipe = Recipe {
+            of: moru_recipe::hash(b"a file"),
+            coarse: true,
+            pieces: Vec::new(),
+        };
+        let painted = Painted {
+            undrawn: vec![RefusedRow {
+                source_path: partly.to_owned(),
+                key: "p.0_text".to_owned(),
+                reasons: vec!["unclear".to_owned()],
+            }],
+            recipes: vec![(recipe, vec![own.to_owned(), copy.to_owned()])],
+            ..Default::default()
+        };
+        let mut rows = vec![
+            output(own, &["나가기"]),
+            output(text, &["책 읽기"]),
+            output(partly, &["시작", "설정"]),
+            output(here, &["도움말"]),
+            FileOutput {
+                source: [("p.0_text".to_owned(), "TNT".to_owned())].into(),
+                ..output(same, &["TNT"])
+            },
+        ];
+        painted.take_undrawn(&mut rows);
+        let left = painted.unshared(&rows).into_iter();
+        let left: Vec<_> = left.map(|file| (file.source_path, file.reason)).collect();
+        let stays = |path: &str, why: &str| (path.to_owned(), why.to_owned());
+        assert_eq!(left, [stays(partly, BESIDE), stays(here, ONLY_HERE)]);
+        let paths = |rows: &[FileOutput]| -> Vec<String> {
+            rows.iter().map(|file| file.source_path.clone()).collect()
+        };
+        assert_eq!(paths(&painted.take_shared(&mut rows)), [own, same]);
+        assert_eq!(paths(&rows), [text]);
+
+        // Each mod's pack says it of what lies in that mod.
+        let namespaces = |jar: &str| -> Vec<String> {
+            let file: Value = serde_json::from_slice(&painted.shared_in(jar).json()).unwrap();
+            let of = file["pictures"].as_object().unwrap().keys();
+            of.cloned().collect()
+        };
+        assert_eq!(namespaces("mods/ours.jar"), ["ours"]);
+        assert_eq!(namespaces("mods/theirs.jar"), ["theirs"]);
+        assert!(painted.shared_in("mods/none.jar").at_top().is_empty());
+    }
+
+    #[test]
+    fn a_mods_own_pack_says_how_to_draw_its_pictures() {
+        let temp = TempDir::new().unwrap();
+        let job = installable_job(&temp, false);
+        let recipe = Recipe {
+            of: moru_recipe::hash(b"a file"),
+            coarse: true,
+            pieces: Vec::new(),
+        };
+        let picture = |path: &str| (recipe.clone(), vec![path.to_owned()]);
+        let painted = Painted {
+            recipes: vec![
+                picture("mods/both.jar!/assets/alpha/textures/exit.png"),
+                picture("mods/drawn.jar!/assets/drawn/textures/exit.png"),
+            ],
+            ..Default::default()
+        };
+        let identity = ModIdentity {
+            project_id: 238_222,
+            file_id: 5_101_366,
+            game_versions: vec!["1.20.1".into()],
+            file_name: None,
+            source: crate::mods::IdentitySource::Fingerprint,
+        };
+        let jars = ["mods/both.jar", "mods/drawn.jar"];
+        let share = ModShare {
+            identities: jars.map(|jar| (jar.to_owned(), identity.clone())).into(),
+            loader: None,
+        };
+        let line = |text: &str| [("item.alpha.one".to_owned(), text.to_owned())];
+        let rows = [FileOutput {
+            source_path: "mods/both.jar!/assets/alpha/lang/en_us.json".to_owned(),
+            fresh: line("책 읽기").into(),
+            full: line("책 읽기").into(),
+            namespace: "alpha".to_owned(),
+            source: line("Read the book").into(),
+            origins: Default::default(),
+        }];
+        let (packs, skipped, failed) = mod_packs(
+            &job,
+            &output_config(&job, "").unwrap(),
+            &rows,
+            &[],
+            &[],
+            &Review::new(&job),
+            &share,
+            temp.path(),
+            &names(),
+            &painted,
+        )
+        .unwrap();
+        assert_eq!((packs.len(), skipped, failed), (2, 0, 0));
+        let members = |path: &Option<PathBuf>| {
+            let path = path.as_deref();
+            path.map(|path| Archive::open(path).unwrap().names())
+        };
+        let description = crate::recipes::FILE_NAME.to_owned();
+        let [both, drawn] = [0, 1].map(|at| &packs[at].files);
+        let plain = members(&both.resource_pack).unwrap();
+        assert!(plain.contains(&description));
+        assert!(plain.contains(&"assets/alpha/lang/ko_kr.json".to_owned()));
+        let bilingual = members(&both.resource_pack_bilingual).unwrap();
+        assert!(!bilingual.contains(&description));
+        // One with nothing but pictures gets a pack too.
+        let mut plain = members(&drawn.resource_pack).unwrap();
+        plain.sort_unstable();
+        assert_eq!(plain, [&*description, "pack.mcmeta", "pack.png"]);
+        assert_eq!(members(&drawn.resource_pack_bilingual), None);
     }
 
     #[test]
@@ -2927,7 +3173,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&share),
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert_eq!((prepared.mods_skipped, prepared.mods_failed), (0, 0));
@@ -3010,7 +3256,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&ModShare::default()),
-            None,
+            no_fonts(),
         )
         .unwrap();
         assert!(unnamed.mod_packs.is_empty());
@@ -3097,7 +3343,7 @@ mod tests {
             Default::default(),
             &names(),
             None,
-            None,
+            no_fonts(),
         )
         .unwrap();
         let v2 = serde_json::to_value(metadata.stats_v2.unwrap()).unwrap();
@@ -3142,7 +3388,7 @@ mod tests {
             Default::default(),
             &names(),
             Some(&share),
-            None,
+            no_fonts(),
         )
         .unwrap();
         let metadata = json!({"pack": &metadata, "stats_v2": &metadata.stats_v2});

@@ -359,7 +359,10 @@ const NO_FONT: &str = "no font has the letters of this translation";
 const COLOURS: &str = "its letters have more colours than new ones could";
 const UNCLEAR: &str = "its letters can't be told from what they stand on";
 const FAINT: &str = "a translation would hardly be seen in its place";
-const BESIDE: &str = "a line that belongs to it stays as it was";
+pub(crate) const BESIDE: &str = "a line that belongs to it stays as it was";
+/// It takes a font only this computer has, or it is too large to be drawn
+/// while somebody plays.
+pub(crate) const ONLY_HERE: &str = "nobody else could draw this picture";
 
 /// How many of the job's pictures stay as they were because nobody could read
 /// them for sure.

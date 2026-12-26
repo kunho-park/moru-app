@@ -879,6 +879,19 @@ fn pictures_go_where_the_game_looks_for_them() {
 }
 
 #[test]
+fn a_file_for_the_top_makes_a_pack_by_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = config(tmp.path());
+    config.at_top = vec![("moru.pictures.json", b"{}".to_vec())];
+    let result = generate(&config, &[]).unwrap();
+    assert_eq!(result.resourcepack_files.len(), 1);
+    let pack = PathBuf::from(config.resourcepack_dir());
+    for file in ["moru.pictures.json", "pack.mcmeta", "pack.png"] {
+        assert!(pack.join(file).is_file(), "{file}");
+    }
+}
+
+#[test]
 fn export_without_source_text_writes_no_lock() {
     let tmp = tempfile::tempdir().unwrap();
     jar(

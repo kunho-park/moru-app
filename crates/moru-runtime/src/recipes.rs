@@ -55,20 +55,34 @@ impl Recipes {
         serde_json::to_vec(self).expect("a recipe is plain data")
     }
 
+    /// As what a resource pack has at its top; nothing when there is none.
+    pub(crate) fn at_top(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let file = (!self.is_empty()).then(|| (FILE_NAME, self.json()));
+        file.into_iter().collect()
+    }
+
     /// Put in the recipe of the picture that lies at each of `paths`, as a scan
     /// names them. One the site would refuse the upload for, or the game can't
-    /// open, is left out.
-    pub(crate) fn add(&mut self, paths: &[String], recipe: &Recipe) {
+    /// open, is left out. Says whether it is in at least once.
+    pub(crate) fn add(
+        &mut self,
+        paths: impl IntoIterator<Item: AsRef<str>>,
+        recipe: &Recipe,
+    ) -> bool {
         let is_short = |text: &str| text.chars().count() <= MAX_LETTERS;
         let is_short = |Step { was, new }: &Step| is_short(was) && is_short(&new.text);
         if !recipe.pieces.iter().all(is_short) {
-            return;
+            return false;
         }
-        let bytes = serde_json::to_vec(recipe).expect("a recipe is plain data");
+        let before = self.count;
+        let size = serde_json::to_vec(recipe)
+            .expect("a recipe is plain data")
+            .len();
         for path in paths {
-            let bytes = self.bytes + bytes.len() + path.len();
+            let path = path.as_ref();
+            let bytes = self.bytes + size + path.len();
             if self.count == MAX_RECIPES || bytes > MAX_BYTES {
-                return;
+                break;
             }
             let (pictures, name) = match overrides::asset(path) {
                 Some(asset) => match asset.split_once('/') {
@@ -84,6 +98,7 @@ impl Recipes {
             pictures.insert(name, recipe.clone());
             (self.count, self.bytes) = (self.count + 1, bytes);
         }
+        self.count > before
     }
 }
 
@@ -135,7 +150,7 @@ mod tests {
             "mods/ours.jar!/assets/ours/textures/text/two words.png",
             "mods/ours.jar!/assets/ours/textures/Text/notice.png",
         ];
-        recipes.add(&paths.map(str::to_owned), &recipe());
+        recipes.add(paths, &recipe());
         assert_eq!(recipes.len(), 6);
         let file: Value = serde_json::from_slice(&recipes.json()).unwrap();
         let names = |value: &Value| -> Vec<String> {
@@ -163,7 +178,7 @@ mod tests {
     fn a_recipe_says_what_the_site_takes_and_not_what_was_written() {
         let mut recipes = Recipes::default();
         let path = "kubejs/assets/ours/textures/exit.png".to_owned();
-        recipes.add(&[path], &recipe());
+        recipes.add([path], &recipe());
         let file: Value = serde_json::from_slice(&recipes.json()).unwrap();
         assert_eq!(
             file["pictures"]["ours"]["textures/exit.png"],
@@ -186,8 +201,9 @@ mod tests {
         let mut recipes = Recipes::default();
         let mut long = recipe();
         long.pieces[0].new.text = "가".repeat(MAX_LETTERS + 1);
-        recipes.add(&[path(0)], &long);
-        assert!(recipes.is_empty());
+        assert!(!recipes.add([path(0)], &long));
+        assert!(!recipes.add(["kubejs/assets/ours/textures/two words.png"], &recipe()));
+        assert!(recipes.is_empty() && recipes.at_top().is_empty());
 
         let paths: Vec<String> = (0..MAX_RECIPES + 5).map(path).collect();
         recipes.add(&paths, &recipe());

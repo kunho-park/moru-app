@@ -76,7 +76,12 @@ pub fn run(args: PublishArgs) -> Result<ExitCode, String> {
         };
         let done = rt
             .block_on(moru_runtime::publish_job(
-                &job, metadata, &web, &cancel, None,
+                &job,
+                FontShelf::of(&data),
+                metadata,
+                &web,
+                &cancel,
+                None,
             ))
             .map_err(|error| error.to_string())?;
         (serde_json::json!(done.receipt), done.withheld)

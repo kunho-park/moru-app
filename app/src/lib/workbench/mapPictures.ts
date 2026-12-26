@@ -45,6 +45,12 @@ const leftReasons: Record<string, Words> = {
     '同じまとまりの別の行を置き換えられないため、元のままにしました',
     '同一段中的另一行无法替换，因此一并保留原文',
   ],
+  'nobody else could draw this picture': [
+    '이 컴퓨터에서만 그릴 수 있는 그림이에요',
+    'Only this computer can draw this picture',
+    'このパソコンでしか描けない画像です',
+    '只有这台电脑能绘制此图片',
+  ],
 };
 
 /** As moru-runtime's `lettering.rs` says it; why comes behind it. */

@@ -3057,6 +3057,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moru-recipe"
+version = "2.2.0"
+dependencies = [
+ "moru-core",
+ "moru-picture",
+ "serde",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "moru-runtime"
 version = "2.2.0"
 dependencies = [
@@ -3065,6 +3075,7 @@ dependencies = [
  "moru-core",
  "moru-llm",
  "moru-picture",
+ "moru-recipe",
  "moru-translate",
  "moru-web-client",
  "reqwest",
@@ -5704,7 +5715,6 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
- "png",
  "tiny-skia-path",
 ]
 

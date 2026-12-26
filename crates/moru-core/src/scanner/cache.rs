@@ -23,7 +23,7 @@ use crate::textures::Texture;
 
 /// Bumped whenever what a record holds, or how members are chosen,
 /// changes.
-const SCHEMA: u32 = 11;
+const SCHEMA: u32 = 12;
 
 /// Size and modification time: what tells an archive changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

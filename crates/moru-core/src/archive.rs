@@ -157,6 +157,10 @@ impl<R: Read + Seek> Archive<R> {
         Ok(())
     }
 
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.zip.index_for_name(name).is_some()
+    }
+
     /// The member's bytes, or None when the archive has no such member.
     pub fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
         match self.zip.index_for_name(name) {

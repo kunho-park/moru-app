@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::glossary::LangPair;
-use crate::placeholder::{Piece, pieces, unreadable_format};
+use crate::placeholder::{Piece, has_same_values, pieces, unreadable_format};
 
 /// A value and the words around it, up to the ones next to it.
 struct Slot<'t> {
@@ -17,6 +17,13 @@ struct Slot<'t> {
     before: String,
     literal: &'t str,
     after: String,
+}
+
+impl Slot<'_> {
+    /// Whether the value in front of it belongs to it: `%s of %s`.
+    fn is_owner(&self) -> bool {
+        matches!(self.before.trim(), "of" | "of the")
+    }
 }
 
 fn slots(text: &str) -> Vec<Slot<'_>> {
@@ -127,8 +134,7 @@ static DOER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Behind a number of things: ` players`, ` block(s)`.
 static COUNTED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^ (?:[A-Za-z]*[A-Za-z]{2}(?:ies|[^s\W]s)|[A-Za-z]+\(s\))(?:[\s,.!:]|$)")
-        .expect("counted pattern compiles")
+    Regex::new(r"^ [A-Za-z]{2,}(?:[^s\W]s|\(s\))(?:[\s,.!:]|$)").expect("counted pattern compiles")
 });
 
 /// In front of how many there are of something.
@@ -195,12 +201,16 @@ fn prepositions(slots: &[Slot<'_>]) -> Vec<Option<&'static str>> {
     given
 }
 
-/// Whether the value at `at` has the one it belongs to behind it, as `%s의 %s`
-/// has it, and the source the other way round: `%s of %s`.
-fn is_owned(sources: &[Slot<'_>], said: &[Slot<'_>], at: usize, owner: usize) -> bool {
-    let before = |place| sources.iter().find(|source| source.place == place);
-    let is_owner = before(owner).is_some_and(|it| matches!(it.before.trim(), "of" | "of the"));
-    is_owner && said[at].after.trim_start().starts_with("의 ")
+/// Whether the value at `at` has the one it belongs to behind it, `%s의 %s`,
+/// where the source has them the other way round: `%s of %s`.
+fn is_owned(sources: &[Slot<'_>], said: &[Slot<'_>], at: usize) -> bool {
+    let Some(next) = said.get(at + 1) else {
+        return false;
+    };
+    let owner = sources.iter().find(|source| source.place == next.place);
+    next.place == said[at].place + 1
+        && owner.is_some_and(Slot::is_owner)
+        && said[at].after.trim_start().starts_with("의 ")
 }
 
 /// Whether the values from `first` to `last` stand together as they do in the
@@ -224,9 +234,7 @@ pub(crate) fn turned_round(source: &str, translated: &str) -> Option<String> {
     let given = prepositions(&sources);
     let given_to = |slot: &Slot<'_>| given.get(slot.place).copied().flatten();
     said.iter().enumerate().find_map(|(at, slot)| {
-        // `The %s of %s` is `%2$s의 %1$s`.
-        let next = said.get(at + 1).map(|next| next.place);
-        if next == Some(slot.place + 1) && is_owned(&sources, &said, at, slot.place + 1) {
+        if is_owned(&sources, &said, at) {
             return Some(format!("{}의", slot.literal));
         }
         ROLES.iter().find_map(|role| {
@@ -276,7 +284,8 @@ pub fn set_right<'t>(pair: &LangPair, source: &str, translated: &'t str) -> Opti
         (false, true) => return None,
     };
     let line = numbered(translated, &places);
-    let is_right = unreadable_format(source, &line).is_none()
+    let is_right = has_same_values(source, &line)
+        && unreadable_format(source, &line).is_none()
         && (pair.target != "ko_kr" || turned_round(source, &line).is_none());
     is_right.then_some(Cow::Owned(line))
 }
@@ -311,7 +320,7 @@ fn by_role(sources: &[Slot<'_>], said: &[Slot<'_>]) -> Option<Vec<usize>> {
             .find_map(|role| Some((role, role.behind(said, at)?)));
         let place = if let Some((role, behind)) = role {
             let place = only(&given, |own| *own == Some(role.word))?;
-            // `for %s entities` is not `%s에 대해 %s 개체`.
+            // `for %s entities` is a number, and one has 개 or 명 behind it.
             let is_one = COUNTED_RE.is_match(&sources[place].after)
                 && ["에 대", "에서", "에게", "로부터"]
                     .iter()
@@ -332,9 +341,7 @@ fn by_role(sources: &[Slot<'_>], said: &[Slot<'_>]) -> Option<Vec<usize>> {
             place
         } else if at + 1 < said.len() && said[at].after.trim() == "의" {
             // `%s of %s` with a number of things in front is no `%s의 %s`.
-            let owner = only(sources, |source| {
-                matches!(source.before.trim(), "of" | "of the")
-            })?;
+            let owner = only(sources, Slot::is_owner)?;
             let owned = sources.get(owner.checked_sub(1)?)?;
             let is_number = owned.literal != "%s"
                 || sources[owner].literal != "%s"
@@ -512,6 +519,9 @@ mod tests {
             // The words say the opposite.
             (ago, "%s일 전 %d에 의해 수정됨"),
             ("Set position %d (%s)", "위치 %d를 (%d)로 설정했습니다."),
+            // `%2d` would be left without a number.
+            ("%2d of %s", "%s 중 %2d"),
+            ("%s of %s (%2d)", "%s 중 %s (%2d)"),
             ("Speed: %s%%", "속도: %s%"),
         ] {
             assert_eq!(right(source, translated), None, "{translated}");

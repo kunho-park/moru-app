@@ -1121,6 +1121,14 @@ impl Scanner {
             language.is_none_or(|language| language == self.source_locale)
         });
 
+        for file in &mut result.translation_files {
+            if file.handler == Handler::Language
+                && let Some(lines) = &mut file.entries
+            {
+                let (path, locale) = (&file.input_path, &self.source_locale);
+                world::drop_games_lines(path, locale, lines, &vanilla::lang_file);
+            }
+        }
         code_rows::add(&mut result);
 
         let mark = Instant::now();

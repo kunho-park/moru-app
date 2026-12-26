@@ -18,7 +18,8 @@ const MIN_NAME: usize = 4;
 /// Adds the texts players see. What only shows in F3 or explains a setting in
 /// its file is not worth translating.
 pub(super) fn add(result: &mut ScanResult) {
-    // The language file each jar has for each mod, and how it is written.
+    // The language file each jar has for each mod, and how it is written. The
+    // folder of a mod before 1.13 may be small letters where its name isn't.
     let mut tables: HashMap<(String, String), usize> = HashMap::new();
     let (mut json, mut lang) = (0, 0);
     for (index, file) in result.translation_files.iter().enumerate() {
@@ -34,7 +35,7 @@ pub(super) fn add(result: &mut ScanResult) {
             } else {
                 &mut json
             }) += 1;
-            tables.insert((mount.to_owned(), namespace.to_owned()), index);
+            tables.insert((mount.to_owned(), namespace.to_ascii_lowercase()), index);
         }
     }
     let format = if lang > json { "lang" } else { "json" };
@@ -48,7 +49,7 @@ pub(super) fn add(result: &mut ScanResult) {
         if texts.is_empty() {
             continue;
         }
-        let table = (found.jar.clone(), found.id.clone());
+        let table = (found.jar.clone(), found.id.to_ascii_lowercase());
         let index = *tables.entry(table).or_insert_with(|| {
             let locale = &result.source_locale;
             files.push(new_file(found, &format!("{locale}.{format}")));

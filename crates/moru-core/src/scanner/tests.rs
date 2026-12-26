@@ -1225,11 +1225,11 @@ fn control_is_distinct_from_invalid_input_or_an_unparseable_file() {
     assert!(scan.file(path).unwrap().parse_error.is_some());
 }
 
-/// The sample mod whose code has text, as `version`.
-fn code_jar(path: &Path, version: &str) {
+/// The sample mod whose code has text, by the name `id` and as `version`.
+fn code_jar(path: &Path, id: &str, version: &str) {
     const SAMPLE: &[u8] = include_bytes!("../../tests/fixtures/code/sample.jar");
     let mut zip = Archive::from_bytes(SAMPLE.to_vec()).unwrap();
-    let toml = format!("[[mods]]\nmodId=\"sample\"\nversion=\"{version}\"\n");
+    let toml = format!("[[mods]]\nmodId=\"{id}\"\nversion=\"{version}\"\n");
     let mut files = vec![("META-INF/mods.toml".to_owned(), toml.into_bytes())];
     for name in [
         "assets/sample/lang/en_us.json",
@@ -1251,11 +1251,30 @@ fn code_jar(path: &Path, version: &str) {
 }
 
 #[test]
+fn text_in_code_is_in_the_language_file_a_mod_has_whatever_its_capitals() {
+    let root = tempfile::tempdir().unwrap();
+    code_jar(&root.path().join("mods/sample.jar"), "Sample", "2.0");
+    let result = scan(root.path(), &[]);
+    let of_the_mod =
+        |file: &&TranslationFile| file.input_path.starts_with("mods/sample.jar!/assets");
+    let tables: Vec<_> = result.translation_files.iter().filter(of_the_mod).collect();
+    let [table] = tables[..] else {
+        panic!("one language file, not {}", tables.len());
+    };
+    assert_eq!(
+        table.input_path,
+        "mods/sample.jar!/assets/sample/lang/en_us.json"
+    );
+    let mut keys = table.entries.as_ref().unwrap().keys();
+    assert!(keys.any(|key| key.starts_with("moru.Sample.")));
+}
+
+#[test]
 fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let jar = root.path().join("mods/sample-2.0.jar");
-    code_jar(&jar, "2.0");
+    code_jar(&jar, "sample", "2.0");
     let options = ScanOptions {
         cache_dir: Some(cache.path().into()),
     };
@@ -1300,7 +1319,7 @@ fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
     assert!(has(&again, "From the record"));
 
     // A new jar is looked through again.
-    code_jar(&jar, "2.1");
+    code_jar(&jar, "sample", "2.1");
     let (changed, timing) = scan();
     assert_eq!(timing.archives_cached, 0);
     assert_eq!(changed.code[0].version.as_deref(), Some("2.1"));
@@ -1313,8 +1332,8 @@ fn text_in_code_is_looked_for_once_and_kept_with_the_jar_record() {
 #[test]
 fn text_in_code_is_among_the_rows_of_its_mod() {
     let root = tempfile::tempdir().unwrap();
-    code_jar(&root.path().join("mods/sample.jar"), "1.0");
-    code_jar(&root.path().join("mods/also.jar"), "1.0");
+    code_jar(&root.path().join("mods/sample.jar"), "sample", "1.0");
+    code_jar(&root.path().join("mods/also.jar"), "sample", "1.0");
     let key = |id, text| code_text::key(id, text);
     let coupled = key("sample", "Only Minecarts can be coupled");
     let translated = serde_json::json!({ coupled.clone(): "광산 수레끼리만 이을 수 있어요" });
@@ -1380,7 +1399,7 @@ fn text_in_code_is_among_the_rows_of_its_mod() {
 #[test]
 fn looking_through_code_stops_with_the_scan() {
     let root = tempfile::tempdir().unwrap();
-    code_jar(&root.path().join("mods/sample.jar"), "1.0");
+    code_jar(&root.path().join("mods/sample.jar"), "sample", "1.0");
     let reading = std::sync::atomic::AtomicBool::new(false);
     let stopped = Scanner::new("en_us", "ko_kr", &[]).scan_controlled(
         root.path(),
@@ -1531,6 +1550,63 @@ fn target_lines_in_always_on_folders_count_for_the_mods_they_translate() {
     ));
     assert_eq!(legacy["item.demo.wand.name"], "지팡이");
     assert!(!legacy.contains_key("item.demo.rod.name"));
+}
+
+#[test]
+fn a_thing_a_modpack_calls_otherwise_is_translated_by_its_new_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    zip(
+        &modpack.join("mods/demo.jar"),
+        &[
+            (
+                "assets/demo/lang/en_us.json",
+                r#"{"axe":"Fluix Axe","ore":"Quartz Ore","ram":"Mountain Ram"}"#,
+            ),
+            (
+                "assets/demo/lang/ko_kr.json",
+                r#"{"axe":"플루익스 도끼","ore":"석영 광석"}"#,
+            ),
+        ],
+    );
+    let pack = "kubejs/assets/demo/lang/en_us.json";
+    write(
+        &modpack.join(pack),
+        r#"{"axe":"Shimmer Axe","ore":"Quartz Ore"}"#,
+    );
+    let result = scan(modpack, &[]);
+    let lines = |path: &str| {
+        let lane = result.lane_entries(pair_for(&result, path), &|| false);
+        lane.unwrap().unwrap()
+    };
+    let (source, existing) = lines(pack);
+    assert_eq!(source["axe"], "Shimmer Axe");
+    assert!(!existing.contains_key("axe"), "that is the old name");
+    assert_eq!(existing["ore"], "석영 광석");
+    let (source, _) = lines("mods/demo.jar!/assets/demo/lang/en_us.json");
+    assert_eq!(source.keys().collect::<Vec<_>>(), ["ram"]);
+}
+
+#[test]
+fn the_games_own_lines_in_a_resource_pack_are_not_translated_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path();
+    let mut lines = vanilla::lang_file("en_us").unwrap();
+    lines.insert("menu.quit".to_owned(), "Back to the Desk".to_owned());
+    zip(
+        &modpack.join("resourcepacks/Menu.zip"),
+        &[(
+            "assets/minecraft/lang/en_us.json",
+            &serde_json::to_string(&lines).unwrap(),
+        )],
+    );
+    options(&modpack.join("options.txt"), &["file/Menu.zip"]);
+    let result = scan(modpack, &[]);
+    let kept = source_entries(
+        &result,
+        "resourcepacks/Menu.zip!/assets/minecraft/lang/en_us.json",
+    );
+    assert_eq!(kept.keys().collect::<Vec<_>>(), ["menu.quit"]);
 }
 
 #[test]

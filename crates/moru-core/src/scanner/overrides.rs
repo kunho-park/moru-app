@@ -317,7 +317,8 @@ pub(super) struct Resolution {
 }
 
 /// Layer priorities: mod assets, the always-on folders, then the selected
-/// packs in their order. Only the packs also replace source text.
+/// packs in their order. Only the packs also change the words in the table of
+/// the mod.
 const MOD: usize = 0;
 const OVERLAY: usize = 1;
 const FIRST_PACK: usize = 2;
@@ -364,33 +365,23 @@ pub(super) fn resolve<'a>(
         if file.handler != Handler::Language || file.entries.as_ref().is_none_or(|e| e.is_empty()) {
             continue;
         }
-        if let Some((namespace, locale, format)) = always_on_language(&file.input_path) {
-            // Its own source texts stay a pair of their own.
-            if locale.eq_ignore_ascii_case(target_locale) {
-                slots
-                    .entry((namespace, format))
-                    .or_default()
-                    .targets
-                    .push(Layer {
-                        file: index,
-                        priority: Some(OVERLAY),
-                    });
-            }
-            continue;
-        }
-        let Some((mount, namespace, locale, format)) = asset_language(&file.input_path) else {
-            continue;
+        let in_pack = || {
+            let (mount, namespace, locale, format) = asset_language(&file.input_path)?;
+            let parent = mount.rsplit_once('/').map(|(parent, _)| parent);
+            let priority = if file.file_type == "mod" && is_mod_jar(mount) {
+                Some(MOD)
+            } else if let Some(index) = enabled.get_index_of(mount) {
+                Some(index + FIRST_PACK)
+            } else if parent.is_some_and(is_pack_root) {
+                None
+            } else {
+                return None;
+            };
+            Some((namespace, locale, format, priority))
         };
-        let priority = if file.file_type == "mod" && is_mod_jar(mount) {
-            Some(MOD)
-        } else if let Some(index) = enabled.get_index_of(mount) {
-            Some(index + FIRST_PACK)
-        } else if mount
-            .rsplit_once('/')
-            .is_some_and(|(parent, _)| is_pack_root(parent))
-        {
-            None
-        } else {
+        let always_on = always_on_language(&file.input_path)
+            .map(|(namespace, locale, format)| (namespace, locale, format, Some(OVERLAY)));
+        let Some((namespace, locale, format, priority)) = always_on.or_else(in_pack) else {
             continue;
         };
         let layer = Layer {
@@ -495,13 +486,28 @@ fn resolve_slot(
             }
             targets.insert(
                 key.as_str(),
-                Row {
-                    file: layer.file,
-                    entry,
-                },
+                (
+                    Row {
+                        file: layer.file,
+                        entry,
+                    },
+                    layer.priority,
+                ),
             );
         }
     }
+    // A resource pack that says a line otherwise mostly means the same, but a
+    // modpack that does it in its own folder made another thing of it. What
+    // the mod has for the line is the name of the old one.
+    let is_renamed = |key: &str, text: &str| {
+        let mut before = slot
+            .sources
+            .iter()
+            .filter(|layer| layer.priority == Some(MOD))
+            .filter_map(|layer| entries(layer.file).get(key))
+            .peekable();
+        before.peek().is_some() && before.all(|old| old != text)
+    };
     let mut owners = HashMap::new();
     for layer in &slot.sources {
         observer.check()?;
@@ -536,7 +542,7 @@ fn resolve_slot(
             let owner = owners.get(key.as_str());
             if layer.priority == Some(MOD)
                 && let Some(&Owner::Active(row, priority)) = owner
-                && priority > MOD
+                && priority >= FIRST_PACK
                 && entries(row.file)
                     .get_index(row.entry)
                     .is_some_and(|(_, ov)| ov != value)
@@ -553,7 +559,13 @@ fn resolve_slot(
             let Some(&paired_target) = pair else {
                 continue;
             };
-            let target = targets.get(key.as_str()).copied();
+            let mut target = targets.get(key.as_str()).copied();
+            if (layer.priority, target.map(|(_, at)| at)) == (Some(OVERLAY), Some(Some(MOD)))
+                && is_renamed(key, value)
+            {
+                target = None;
+            }
+            let target = target.map(|(row, _)| row);
             let owns_output = match owner {
                 Some(Owner::Active(row, _)) => row.file == layer.file,
                 Some(Owner::Optional(file)) => *file == layer.file && target.is_none(),

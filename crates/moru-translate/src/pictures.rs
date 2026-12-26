@@ -242,6 +242,14 @@ impl Readings {
 
     /// The job's own; none before its pictures were read.
     pub fn load(job: &JobDir) -> Result<Readings, JobError> {
+        let mut readings = Self::as_read(job)?;
+        readings.settle_names();
+        Ok(readings)
+    }
+
+    /// What the job's file has: names aren't settled in it. A word that was
+    /// taken for one would speak for the next, each time it is read again.
+    fn as_read(job: &JobDir) -> Result<Readings, JobError> {
         let path = job.dir.join(FILE);
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -465,7 +473,7 @@ pub(crate) struct PicturesRun<'a> {
 /// `Err` when the provider or the budget ended the run; what was read until
 /// then is kept.
 pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings, Pause> {
-    let mut readings = Readings::load(job).unwrap_or_default();
+    let mut readings = Readings::as_read(job).unwrap_or_default();
     let before = readings.clone();
     let open: Vec<&Drawn> = run
         .drawn
@@ -513,7 +521,6 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
     readings
         .read
         .sort_by_key(|id, _| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
-    readings.settle_names();
     readings.unread = left
         .iter()
         .flat_map(Same::all)
@@ -525,6 +532,7 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
     {
         moru_core::warn!("keeping what pictures say: {error}");
     }
+    readings.settle_names();
     match pause {
         Some(pause) => Err(pause),
         None => Ok(readings),

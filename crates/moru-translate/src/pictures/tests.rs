@@ -671,6 +671,9 @@ async fn in_a_row(files: &[(&str, &str, &str)]) -> Vec<String> {
     let mut job = job(dir.path(), "row");
     job.record.options.max_concurrent = 1;
     let read = look(&job, &all, None, &model).await.unwrap();
+    // Whoever goes on with the job sees the same.
+    assert_eq!(look(&job, &all, None, &model).await.unwrap(), read);
+    assert_eq!(Readings::load(&job).unwrap(), read);
     let words = read.read.values().flat_map(Read::words);
     words.map(|(_, piece)| piece.text.clone()).collect()
 }
@@ -683,6 +686,7 @@ async fn a_name_among_names_is_not_taken_for_a_word() {
         ("pack/tips/title_unka.png", "Unka", "name"),
         ("pack/tips/title_branches.png", "Branches", "words"),
         ("pack/tips/title_medusa.png", "Medusa", "words"),
+        ("pack/tips/title_vivavii.png", "VivaVii", "words"),
         ("pack/tips/building.png", "BUILDING", "words"),
         ("pack/tips/tips.png", "TIPS", "words"),
         ("pack/mobs/title_medusa.png", "Medusa", "words"),

@@ -28,9 +28,13 @@ const DEFAULT_LOCALE: &str = "en_us";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Guide {
-    /// `assets/<ns>/ae2guide/…` or `assets/<ns>/guides/<ns>/<id>/…`, with
-    /// translations under `_<locale>/`.
-    GuideMe,
+    /// GuideME: `assets/<ns>/ae2guide/…` or `assets/<ns>/guides/<ns>/<id>/…`,
+    /// with translations under `_<locale>/`.
+    Known,
+    /// GuideME too, in a folder a mod has given a name of its own:
+    /// `assets/modern_industrialization/mi_guidebook/…`. Other Markdown can
+    /// lie at such a place, so a page also has to begin like one.
+    Named,
     /// `assets/oracle_index/books/<book>/…`, with translations under
     /// `translated/<locale>/`, or `.translated/` for books without
     /// `content/` and `docs/`.
@@ -64,11 +68,13 @@ fn locate(path: &str) -> Option<Page<'_>> {
             continue;
         }
         let (guide, root_end) = if is(at + 2, "ae2guide") {
-            (Guide::GuideMe, at + 2)
+            (Guide::Known, at + 2)
         } else if is(at + 2, "guides") {
-            (Guide::GuideMe, at + 4)
+            (Guide::Known, at + 4)
         } else if is(at + 1, "oracle_index") && is(at + 2, "books") {
             (Guide::Oracle, at + 3)
+        } else if is_resource(&path[segments[at].0..]) {
+            (Guide::Named, at + 2)
         } else {
             continue;
         };
@@ -83,7 +89,7 @@ fn locate(path: &str) -> Option<Page<'_>> {
         let mut locale = None;
         let folder = segments[first].1;
         match guide {
-            Guide::GuideMe => {
+            Guide::Known | Guide::Named => {
                 if let Some(code) = folder.strip_prefix('_')
                     && first + 1 < segments.len()
                 {
@@ -117,10 +123,16 @@ fn locate(path: &str) -> Option<Page<'_>> {
     None
 }
 
+/// Whether the game can load it: a `README.md` it cannot.
+fn is_resource(path: &str) -> bool {
+    path.bytes()
+        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'))
+}
+
 fn is_page(guide: Guide, rel: &str) -> bool {
     let lowered = rel.to_ascii_lowercase();
     match guide {
-        Guide::GuideMe => lowered.ends_with(".md"),
+        Guide::Known | Guide::Named => lowered.ends_with(".md"),
         Guide::Oracle => {
             let top = lowered.split('/').next().unwrap_or_default();
             !matches!(top, "assets" | ".assets" | "data")
@@ -135,12 +147,9 @@ fn is_meta(path: &str) -> bool {
 
 /// Whether `path` is a guide page or an Oracle Index folder-title file.
 pub(crate) fn accepts(path: &str) -> bool {
-    let path = path.replace('\\', "/");
     let lowered = path.to_ascii_lowercase();
-    ["ae2guide/", "guides/", "oracle_index/"]
-        .iter()
-        .any(|marker| lowered.contains(marker))
-        && locate(&path).is_some()
+    (lowered.ends_with(".md") || lowered.contains("oracle_index"))
+        && locate(&path.replace('\\', "/")).is_some()
 }
 
 /// The page's identity across languages (lowercased, from `assets/`) and
@@ -158,7 +167,7 @@ pub(crate) fn target_path(path: &str, locale: &str) -> Option<String> {
     let path = path.replace('\\', "/");
     let page = locate(&path)?;
     let folder = match page.guide {
-        Guide::GuideMe => format!("_{locale}"),
+        Guide::Known | Guide::Named => format!("_{locale}"),
         Guide::Oracle => {
             let top = page.rel.split('/').next().unwrap_or_default();
             let dir = if top.eq_ignore_ascii_case("content") || top.eq_ignore_ascii_case("docs") {
@@ -175,6 +184,11 @@ pub(crate) fn target_path(path: &str, locale: &str) -> Option<String> {
 pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     if is_meta(path) {
         return meta_extract(path, bytes);
+    }
+    if !has_place(bytes)
+        && locate(&path.replace('\\', "/")).is_some_and(|page| page.guide == Guide::Named)
+    {
+        return Ok(Entries::new());
     }
     let text = utf8(path, bytes)?;
     Ok(slots(text)
@@ -201,6 +215,19 @@ pub(super) fn apply(path: &str, original: &[u8], picks: &mut Picks<'_>) -> Resul
     }
     out.push_str(&text[last..]);
     Ok(out.into_bytes())
+}
+
+/// Whether a page says at its top where in the guide it is, as those of
+/// GuideME do.
+fn has_place(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut lines = bytes
+        .split(|&byte| byte == b'\n')
+        .map(<[u8]>::trim_ascii_end);
+    lines.next() == Some(b"---")
+        && lines
+            .take_while(|&line| line != b"---")
+            .any(|line| line == b"navigation:")
 }
 
 fn utf8<'a>(path: &str, bytes: &'a [u8]) -> Result<&'a str, String> {

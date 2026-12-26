@@ -146,6 +146,16 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// Every class it names; an array by its descriptor.
+    pub fn classes(&self) -> impl Iterator<Item = &'a str> {
+        self.constants
+            .iter()
+            .filter_map(|constant| match *constant {
+                Constant::Class(name) => Some(self.name(name)),
+                _ => None,
+            })
+    }
+
     /// A text written in the source. One that is no text, but bytes somebody
     /// keeps in a string, is none.
     pub fn text(&self, at: u16) -> Option<Cow<'a, str>> {

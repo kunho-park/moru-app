@@ -13,7 +13,11 @@ printf '{"schemaVersion": 1, "id": "inner", "version": "0.3"}\n' > "$OUT/inner/f
 mkdir -p "$OUT/sample/META-INF/jarjar" "$OUT/sample/assets/sample/lang" "$OUT/sample/assets/sample/gui"
 cp src/sample/machine.gui "$OUT/sample/assets/sample/gui/"
 printf '[[mods]]\nmodId = "sample"\nversion = "1.2"\n' > "$OUT/sample/META-INF/mods.toml"
-printf '{"sample.title": "Sample Mod"}\n' > "$OUT/sample/assets/sample/lang/en_us.json"
+{
+    printf '{"sample.title": "Sample Mod"'
+    grep -io '"[^"]*gem[^"]*"' src/sample/Gems.java | awk '{ printf ", \"gem.%d\": %s", NR, $0 }'
+    printf '}\n'
+} > "$OUT/sample/assets/sample/lang/en_us.json"
 DATE=2020-01-01T00:00:00Z
 jar --create --no-manifest --date=$DATE --file "$OUT/sample/META-INF/jarjar/inner.jar" -C "$OUT/inner" .
 jar --create --no-manifest --date=$DATE --file sample.jar -C "$OUT/sample" .

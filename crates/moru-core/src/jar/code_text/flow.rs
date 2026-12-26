@@ -52,6 +52,8 @@ pub struct Text<'a> {
     pub method: &'a str,
     /// Everything that becomes of it.
     pub uses: Uses,
+    /// It is shown right where it is written, on no other way.
+    pub is_direct: bool,
     /// What it is a part of, with the other parts and `\1` for values.
     pub whole: Option<String>,
     /// Methods outside the jar it goes into that are not known here.
@@ -283,8 +285,11 @@ impl<'a> Program<'a> {
                 }
             }
         }
+        let shown = USES + 2 * uses::SHOWN.trailing_zeros();
+        let direct: HashSet<Node> = into.of(shown).iter().copied().collect();
         for (node, text) in &mut texts {
             text.uses = uses[*node as usize];
+            text.is_direct = direct.contains(node);
         }
         into.reached_from(&outside, &mut texts);
         texts.into_iter().map(|(_, text)| text).collect()
@@ -597,6 +602,7 @@ impl<'p, 'a> Walk<'p, 'a> {
                 class: self.class.name,
                 method: self.method,
                 uses: 0,
+                is_direct: false,
                 whole: None,
                 outside: Vec::new(),
             },

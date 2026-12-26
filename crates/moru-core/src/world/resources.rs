@@ -237,7 +237,7 @@ fn digest(text: &str) -> u32 {
 
 /// Whether a line is the game's own: a pack made to change one splash often
 /// has all the others too.
-pub(super) fn is_games(line: &str) -> bool {
+pub(crate) fn is_games(line: &str) -> bool {
     GAMES.contains(&digest(line.trim()))
 }
 

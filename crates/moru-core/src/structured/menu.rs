@@ -1,9 +1,11 @@
-//! Player-visible FancyMenu customization and Darkhax Tips text. Only
-//! known fields are visited, and apply always starts from the original bytes.
+//! Player-visible FancyMenu customization, Darkhax Tips text and the yellow
+//! lines on the title. Only known fields are visited, and apply always starts
+//! from the original bytes.
 
 mod component;
 mod fancy;
 mod prose;
+mod splashes;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +20,7 @@ const FANCY_ROOT: &str = "config/fancymenu/customization/";
 enum Format {
     FancyMenu,
     Tips,
+    Splashes,
 }
 
 fn format(path: &str) -> Option<Format> {
@@ -31,12 +34,17 @@ fn format(path: &str) -> Option<Format> {
                 .all(|part| !part.is_empty() && !part.starts_with('.')))
         .then_some(Format::FancyMenu);
     }
-    tips_relative(path).map(|_| Format::Tips)
+    pack_member(path).map(|(_, kind)| kind)
 }
 
-/// The exact `assets/` member tail for Tips, independent of where the pack
-/// was mounted. Output uses this too; pack names may themselves be `assets`.
-pub(crate) fn tips_relative(path: &str) -> Option<&str> {
+/// The exact `assets/` member tail of a file that a resource pack has,
+/// independent of where the pack was mounted. Output uses this too; pack names
+/// may themselves be `assets`.
+pub(crate) fn pack_relative(path: &str) -> Option<&str> {
+    pack_member(path).map(|(relative, _)| relative)
+}
+
+fn pack_member(path: &str) -> Option<(&str, Format)> {
     let path = path.strip_prefix('/').unwrap_or(path);
     let relative = if let Some((archive, member)) = path.rsplit_once("!/") {
         let mounted = archive
@@ -63,13 +71,18 @@ pub(crate) fn tips_relative(path: &str) -> Option<&str> {
         }
         member.strip_prefix("assets/")?
     };
+    if relative == splashes::PATH {
+        return Some((relative, Format::Splashes));
+    }
     let mut parts = relative.splitn(3, '/');
     let namespace = parts.next()?;
     if parts.next()? != "tips" || !resource_part(namespace) {
         return None;
     }
     let stem = parts.next()?.strip_suffix(".json")?;
-    stem.split('/').all(resource_part).then_some(relative)
+    stem.split('/')
+        .all(resource_part)
+        .then_some((relative, Format::Tips))
 }
 
 fn resource_pack_child(path: &str) -> Option<&str> {
@@ -105,6 +118,8 @@ pub(crate) fn accepts(path: &str) -> bool {
 
 #[derive(Clone, Copy)]
 enum Style {
+    /// A line that is one text, whatever is in it.
+    Whole,
     Literal,
     Fancy,
     Markdown,
@@ -139,38 +154,41 @@ fn visit<'a>(
     let result = match kind {
         Format::FancyMenu => fancy::visit(source, &mut slot),
         Format::Tips => component::tips(source, &mut slot),
+        Format::Splashes => splashes::visit(source, &mut slot),
     };
     result.map_err(|error| format!("{path}: {error}"))
 }
 
-/// The parts of a text with their keys. Links count apart, so that the other
-/// parts keep the keys they had before the words of links were read.
+/// The parts of a text with their keys. They are numbered as when a link still
+/// ended a part and its words were one by themselves, so that the parts after
+/// it keep the keys they had.
 fn keyed<'t>(
     base: &'t str,
     slot: &'t Slot<'_>,
-) -> impl Iterator<Item = (Cow<'t, str>, Range<usize>)> {
+) -> impl Iterator<Item = (Cow<'t, str>, prose::Part)> {
     let (mut plain, mut links) = (0, 0);
     prose::parts(&slot.text, slot.style).map(move |part| {
         let (kind, count) = if part.link {
-            ("link", &mut links)
+            ("link", links)
         } else {
-            ("part", &mut plain)
+            ("part", plain)
         };
-        let key = if part.link || *count != 0 {
+        let key = if part.link || count != 0 {
             Cow::Owned(format!("{base}.{kind}[{count}]"))
         } else {
             Cow::Borrowed(base)
         };
-        *count += 1;
-        (key, part.span)
+        plain += part.stretches;
+        links += part.named;
+        (key, part)
     })
 }
 
 pub(super) fn extract(path: &str, bytes: &[u8]) -> Result<Entries, String> {
     let mut entries = Entries::new();
     visit(path, bytes, |key, slot| {
-        for (key, span) in keyed(key, &slot) {
-            entries.insert(key.into_owned(), slot.text[span].to_owned());
+        for (key, part) in keyed(key, &slot) {
+            entries.insert(key.into_owned(), part.text(&slot.text).into_owned());
         }
         Ok(())
     })?;
@@ -187,6 +205,7 @@ pub(super) fn check(path: &str, key: &str, source: &str, target: &str, reasons: 
     let style = match format(path) {
         Some(Format::FancyMenu) if field.ends_with(".source") => Style::Markdown,
         Some(Format::FancyMenu) => Style::Fancy,
+        Some(Format::Splashes) => return splashes::check(target, reasons),
         _ => Style::Literal,
     };
     reasons.invented(
@@ -202,15 +221,16 @@ pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<V
         let start = slot.raw.as_ptr().addr() - bytes.as_ptr().addr();
         let mut offsets = (slot.json && matches!(&slot.text, Cow::Owned(_)))
             .then(|| component::Offsets::new(slot.raw, &slot.text));
-        for (id, span) in keyed(key, &slot) {
-            let Some(target) = picks.take(&id, &slot.text[span.clone()]) else {
+        for (id, part) in keyed(key, &slot) {
+            let Some(target) = picks.take(&id, &part.text(&slot.text)) else {
                 continue;
             };
+            let target = part.written(target);
             let span = if let Some(offsets) = &mut offsets {
-                offsets.span(span)
+                offsets.span(part.span)
             } else {
                 let quote = if slot.json { 1 } else { 0 };
-                span.start + quote..span.end + quote
+                part.span.start + quote..part.span.end + quote
             };
             capacity = capacity - span.len() + target.len();
             edits.push(Edit {
@@ -231,7 +251,7 @@ pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<V
     for edit in edits {
         output.extend_from_slice(&bytes[cursor..edit.span.start]);
         if edit.json {
-            component::write_fragment(&mut output, edit.value)
+            component::write_fragment(&mut output, &edit.value)
                 .map_err(|error| format!("{path}: cannot encode menu text: {error}"))?;
         } else {
             output.extend_from_slice(edit.value.as_bytes());
@@ -244,6 +264,6 @@ pub(super) fn apply(path: &str, bytes: &[u8], picks: &mut Picks<'_>) -> Result<V
 
 struct Edit<'a> {
     span: Range<usize>,
-    value: &'a str,
+    value: Cow<'a, str>,
     json: bool,
 }

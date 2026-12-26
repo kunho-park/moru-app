@@ -53,6 +53,7 @@ pub use lines::{LinePack, pack};
 pub use lines::{MapWay, list_of, needs_copy};
 pub use plan::{Left, NAMES, PICTURES, ROWS_ROOT, Reason, conflicts, is_rows, refusal};
 pub use resources::MapPack;
+pub(crate) use resources::is_games;
 #[cfg(feature = "native")]
 pub use save::disk::{Cover, MapSource, check_pack, cover, holds_save, release};
 pub use save::{Storage, Stream};

@@ -3,6 +3,7 @@
 pub(crate) mod datapack;
 mod ftb;
 pub(crate) mod guide;
+mod inline;
 #[cfg(feature = "native")]
 mod kubejs;
 pub(crate) mod menu;

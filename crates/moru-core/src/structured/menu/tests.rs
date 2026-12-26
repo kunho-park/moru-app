@@ -1,4 +1,4 @@
-use super::{Entries, accepts, extract, tips_relative};
+use super::{Entries, accepts, extract, pack_relative};
 use crate::handlers::Handler;
 
 const V2_PATH: &str = "config/fancymenu/customization/legacy.txt";
@@ -73,7 +73,7 @@ fn mounted_tip_paths_share_one_exact_pack_member() {
         "mods/pack.jar!/assets/example_pack/tips/intro/mining.json",
     ] {
         assert_eq!(
-            tips_relative(path),
+            pack_relative(path),
             Some("example_pack/tips/intro/mining.json")
         );
         round_trip(path, original, &[("tip.text", "Keep a torch handy.")]);
@@ -186,8 +186,10 @@ vanilla_button {
             ("element[0].label.text", "Open the atlas"),
             ("element[0].hoverlabel", "Show the atlas"),
             ("element[1].source", "Welcome"),
-            ("element[1].source.part[1]", "Watch for"),
-            ("element[1].source.part[2]", "danger"),
+            (
+                "element[1].source.part[1]",
+                "Watch for <md-keep raw=\"**\"/>danger<md-keep raw=\"**\"/>",
+            ),
             ("element[1].source.link[0]", "Wiki"),
             ("element[1].source.part[3]", "Ready with"),
             ("vanilla_button[0].label", "View mods"),
@@ -196,7 +198,10 @@ vanilla_button {
     let translated = edits(&[
         ("element[0].label.text", "\"지도\" 열기"),
         ("element[1].source", "환영합니다"),
-        ("element[1].source.part[2]", "위험"),
+        (
+            "element[1].source.part[1]",
+            "<md-keep raw=\"**\"/>위험<md-keep raw=\"**\"/>을 조심하세요",
+        ),
         ("element[1].source.link[0]", "위키"),
         ("element[1].source.part[3]", "준비 완료"),
         ("vanilla_button[0].label", "모드 보기"),
@@ -204,7 +209,7 @@ vanilla_button {
     let expected = original
         .replace("Open the atlas", r#"\"지도\" 열기"#)
         .replace("# Welcome", "# 환영합니다")
-        .replace("**danger**", "**위험**")
+        .replace("Watch for **danger**", "**위험**을 조심하세요")
         .replace("[Wiki]", "[위키]")
         .replace("Ready with", "준비 완료")
         .replace("View mods", "모드 보기");
@@ -313,19 +318,158 @@ fn the_words_of_a_link_are_read_and_its_address_and_pictures_are_not() {
         V3_PATH,
         original,
         &[
-            ("element[0].source", "See the"),
-            ("element[0].source.link[0]", "latest"),
-            ("element[0].source.link[1]", "log"),
-            ("element[0].source.part[1]", "first,"),
-            ("element[0].source.part[2]", "or"),
-            ("element[0].source.link[2]", "ask"),
+            (
+                "element[0].source",
+                "See the <md-link to=\"https://example.org/a_(b)\"><md-keep raw=\"**\"/>latest<md-keep raw=\"**\"/> log</md-link> first,",
+            ),
+            (
+                "element[0].source.part[2]",
+                "or <md-link to=\"https://example.org/ask\">ask</md-link>.",
+            ),
         ],
     );
     let moved = edits(&[(
-        "element[0].source.link[2]",
-        "질문](https://example.org/other)",
+        "element[0].source.part[2]",
+        "또는 <md-link to=\"https://example.org/other\">질문</md-link>하세요.",
     )]);
     assert!(apply(V3_PATH, original.as_bytes(), &moved).is_err());
+}
+
+#[test]
+fn a_sentence_goes_on_through_its_links() {
+    let menu = |text: &str| {
+        format!(
+            "type = fancymenu_layout\nelement {{\n  source = {text}\n  source_mode = direct\n  element_type = text_v2\n}}\n"
+        )
+    };
+    let original = menu(
+        "## Welcome!%n%%n%Please view the latest changelog [here](https://example.org/a_(b)?x=1&y=2). Ask us on Discord!%n%[2.0](click:log) Read on [the wiki](https://example.org)%n%[&eAsk](https://example.org/a) | [Play](https://example.org/b)%n%&eBye",
+    );
+    let sentence = "Please view the latest changelog <md-link to=\"https://example.org/a_(b)?x=1&#38;y=2\">here</md-link>. Ask us on Discord!";
+    round_trip(
+        V3_PATH,
+        &original,
+        &[
+            ("element[0].source", "Welcome!"),
+            ("element[0].source.part[1]", sentence),
+            (
+                "element[0].source.part[3]",
+                "<md-link to=\"click:log\">2.0</md-link> Read on <md-link to=\"https://example.org\">the wiki</md-link>",
+            ),
+            ("element[0].source.link[2]", "Ask"),
+            ("element[0].source.link[3]", "Play"),
+            ("element[0].source.part[4]", "Bye"),
+        ],
+    );
+    assert_eq!(
+        crate::placeholder::plain(sentence),
+        "Please view the latest changelog here. Ask us on Discord!"
+    );
+    let translated = edits(&[(
+        "element[0].source.part[1]",
+        "최신 변경 사항은 <md-link to=\"https://example.org/a_(b)?x=1&#38;y=2\">여기</md-link>에서 확인해 주세요. 디스코드로 물어보세요!",
+    )]);
+    assert_eq!(
+        apply(V3_PATH, original.as_bytes(), &translated).unwrap(),
+        original
+            .replace(
+                "Please view the latest changelog [here](https://example.org/a_(b)?x=1&y=2). Ask us on Discord!",
+                "최신 변경 사항은 [여기](https://example.org/a_(b)?x=1&y=2)에서 확인해 주세요. 디스코드로 물어보세요!"
+            )
+            .into_bytes()
+    );
+}
+
+#[test]
+fn a_sentence_goes_on_through_its_colours() {
+    let menu = |text: &str| {
+        format!(
+            "type = fancymenu_layout\nelement {{\n  source = {text}\n  source_mode = direct\n  element_type = text_v2\n}}\n"
+        )
+    };
+    let read = |text: &str| -> Vec<String> {
+        extract(V3_PATH, menu(text).as_bytes())
+            .unwrap()
+            .into_values()
+            .collect()
+    };
+    // Those at the ends stay with their words, for the words may go elsewhere.
+    assert_eq!(
+        read("&eOpen chests&r by hand. Some &lgood ones&r%n%&aare hidden&f"),
+        ["&eOpen chests&r by hand. Some &lgood ones&r", "are hidden"]
+    );
+    // One colour for all of it is no part of it, nor is that of the next one.
+    assert_eq!(read("&l&6Start game&r"), ["Start game"]);
+    assert_eq!(
+        read("&fA &chard&f way &6{\"placeholder\":\"ram\"}&r left"),
+        ["&fA &chard&f way", "left"]
+    );
+    assert_eq!(read("**Read this**"), ["Read this"]);
+
+    let original = menu("%#FF5500%Files missing%#%? Hold %#55FFFF%**T**%#% to fix &xit!");
+    let hold = "Hold <md-keep raw=\"&#37;#55FFFF&#37;\"/><md-keep raw=\"**\"/>T<md-keep raw=\"**\"/><md-keep raw=\"&#37;#&#37;\"/>";
+    let sentence = format!(
+        "<md-keep raw=\"&#37;#FF5500&#37;\"/>Files missing<md-keep raw=\"&#37;#&#37;\"/>? {hold} to fix <md-keep raw=\"&#38;x\"/>it!"
+    );
+    round_trip(V3_PATH, &original, &[("element[0].source", &sentence)]);
+    assert_eq!(
+        crate::placeholder::plain(&sentence),
+        "Files missing? Hold T to fix it!"
+    );
+    let translated = edits(&[(
+        "element[0].source",
+        &sentence
+            .replace("Files missing", "파일이 없나요")
+            .replace(
+                &format!("{hold} to fix "),
+                &format!("고치려면 {}를 누르고 있", hold.trim_start_matches("Hold ")),
+            )
+            .replace("it!", "으세요!"),
+    )]);
+    assert_eq!(
+        apply(V3_PATH, original.as_bytes(), &translated).unwrap(),
+        menu("%#FF5500%파일이 없나요%#%? 고치려면 %#55FFFF%**T**%#%를 누르고 있&x으세요!")
+            .into_bytes()
+    );
+}
+
+#[test]
+fn yellow_lines_go_by_what_they_say() {
+    let path = "config/openloader/resources/pack/assets/minecraft/texts/splashes.txt";
+    for path in [
+        path,
+        "kubejs/assets/minecraft/texts/splashes.txt",
+        "resourcepacks/pack.zip!/assets/minecraft/texts/splashes.txt",
+    ] {
+        assert_eq!(pack_relative(path), Some("minecraft/texts/splashes.txt"));
+        assert_eq!(
+            crate::output::route_for(path),
+            crate::output::Route::ResourcePack
+        );
+    }
+    assert!(!accepts("assets/example/texts/splashes.txt"));
+
+    // "Made in Sweden!" is the game's own.
+    let original = "Stay awhile, [friend]...\r\nMade in Sweden!\n\n  §eNow on 1.20!  \n!!!\nStay awhile, [friend]...\n";
+    let entries = extract(path, original.as_bytes()).unwrap();
+    let texts: Vec<&str> = entries.values().map(String::as_str).collect();
+    assert_eq!(texts, ["Stay awhile, [friend]...", "§eNow on 1.20!"]);
+    let turned = extract(path, "§eNow on 1.20!\nStay awhile, [friend]...".as_bytes()).unwrap();
+    assert_eq!(
+        turned.keys().rev().collect::<Vec<_>>(),
+        entries.keys().collect::<Vec<_>>()
+    );
+
+    let key = entries.keys().next().unwrap().as_str();
+    let translated = edits(&[(key, "잠시 쉬었다 가게, [친구]...")]);
+    assert_eq!(
+        apply(path, original.as_bytes(), &translated).unwrap(),
+        original
+            .replace("Stay awhile, [friend]...", "잠시 쉬었다 가게, [친구]...")
+            .into_bytes()
+    );
+    let two = edits(&[(key, "잠시 쉬었다\n가게")]);
+    assert!(apply(path, original.as_bytes(), &two).is_err());
 }
 
 #[test]

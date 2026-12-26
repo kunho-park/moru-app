@@ -35,6 +35,7 @@ use tempfile::{Builder, TempDir};
 
 use crate::mods::ModIdentity;
 use crate::pictures::{FontShelf, Gallery, Now};
+use crate::recipes::Recipes;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -668,6 +669,7 @@ struct Painted {
     count: usize,
     /// Rows whose words are not in their picture.
     undrawn: Vec<RefusedRow>,
+    recipes: Recipes,
 }
 
 impl Painted {
@@ -689,6 +691,9 @@ impl Painted {
         let text = |key: &str| texts.get(key).copied();
         for drawn in Gallery::open(job, readings, fonts)?.draw_all(text) {
             if let Now::InFiles(png, mut paths) = drawn.now {
+                if let Some(recipe) = &drawn.recipe {
+                    painted.recipes.add(&paths, recipe);
+                }
                 painted.count += usize::from(!paths.is_empty());
                 let last = paths.pop();
                 let copies = paths.into_iter().map(|path| (path, png.clone()));
@@ -1253,6 +1258,17 @@ pub fn export_folders(
     let mut result = output::generate(&config, &rows).map_err(err)?;
     result.refused.extend(painted.undrawn);
     Ok(result)
+}
+
+/// How to draw the job's pictures, for players who have the originals. `fonts`
+/// are to draw them here first: only one with all of its words has a recipe.
+pub fn recipes_of(job: &JobDir, fonts: FontShelf<'_>) -> Result<Recipes, String> {
+    let record = &job.record;
+    let readings = Readings::load(job).map_err(err)?;
+    let mut lanes = readings.files(&record.source, &record.target);
+    lanes.retain(|file| !record.options.leaves_out(&file.path));
+    let (rows, _) = Review::new(job).file_outputs(&lanes).map_err(err)?;
+    Ok(Painted::of(job, readings, &rows, fonts)?.recipes)
 }
 
 /// Export into a new folder inside `out`, named after the modpack folder.

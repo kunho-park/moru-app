@@ -35,7 +35,7 @@ pub(crate) use crate::progress::{Inventory, Observer};
 use crate::scene::Scene;
 use crate::structured::RowRule;
 use crate::text;
-use crate::textures::{self, Texture};
+use crate::textures::{self, Named, Texture};
 use crate::world::{self, MapInfo, MapSource};
 use cache::{ArchiveRecord, CodeRecord, MemberRecord, ScanCache, Stamp};
 use walk::NamePattern;
@@ -696,6 +696,83 @@ fn pictures_in<R: Read + Seek>(
     Ok(found)
 }
 
+/// Where the pictures are that the game shows.
+struct Shown<'a> {
+    loose: Vec<String>,
+    /// Archives, and whose assets each has.
+    archives: Vec<(&'a str, Vec<String>)>,
+    enabled: &'a overrides::EnabledPacks,
+}
+
+impl Shown<'_> {
+    /// The pictures that are `named`, besides those in `found`. A player looks
+    /// at them whatever their folder is called and however their letters are
+    /// drawn, so only their size counts.
+    fn named(
+        &self,
+        root: &Path,
+        named: &Named,
+        found: &[Texture],
+        observer: &impl Observer,
+        overlay: Option<&archive::Overlay>,
+    ) -> Result<Vec<Texture>, ControlledScanError> {
+        let found: HashSet<&str> = found.iter().map(|picture| picture.path.as_str()).collect();
+        let loose = self.loose.iter().filter(|rel| {
+            let shown = overrides::shown(rel, self.enabled);
+            shown.is_some_and(|(_, asset)| named.assets.contains(asset))
+        });
+        let files = named.files.iter().filter(|rel| archive::is_safe_name(rel));
+        let files = loose.chain(files).map(String::as_str);
+        let files: BTreeSet<&str> = files.filter(|rel| !found.contains(rel)).collect();
+        let loose = files.into_par_iter().map(|rel| {
+            observer.check()?;
+            let png = archive::read_path_over(root, rel, overlay).unwrap_or_default();
+            let picture = textures::look(rel, &png, true);
+            Ok::<_, ControlledScanError>(Vec::from_iter(picture))
+        });
+
+        let mut assets: HashMap<&str, Vec<String>> = HashMap::new();
+        for asset in &named.assets {
+            let of = asset.split('/').next().unwrap_or_default();
+            assets
+                .entry(of)
+                .or_default()
+                .push(format!("assets/{asset}"));
+        }
+        let archived = self.archives.par_iter().map(|(rel, namespaces)| {
+            let of_it = namespaces.iter().filter_map(|of| assets.get(of.as_str()));
+            let mut names = of_it.flatten().peekable();
+            if names.peek().is_none() {
+                return Ok(Vec::new());
+            }
+            let path = archive::confined_path(root, &root.join(rel));
+            let Ok(mut zip) = path.and_then(|path| Archive::open(&path)) else {
+                return Ok(Vec::new());
+            };
+            let mut pngs = Vec::new();
+            for name in names {
+                observer.check()?;
+                let path = archive::member_path(rel, name);
+                if found.contains(path.as_str()) || zip.has(&format!("{name}.mcmeta")) {
+                    continue;
+                }
+                if let Ok(Some(png)) = zip.read_capped(name, textures::MAX_BYTES) {
+                    pngs.push((path, png));
+                }
+            }
+            // One mod may have all of a pack's, and large ones.
+            let pngs = pngs.into_par_iter();
+            Ok(pngs
+                .filter_map(|(path, png)| textures::look(&path, &png, true))
+                .collect())
+        });
+        let pictures: Result<Vec<Vec<Texture>>, _> = loose.chain(archived).collect();
+        let mut pictures = pictures?.concat();
+        pictures.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(pictures)
+    }
+}
+
 /// Queue the loose files a handler claims.
 fn push_loose(
     sources: &mut Vec<Source>,
@@ -870,6 +947,13 @@ enum Source {
     Font { rel: String },
 }
 
+/// Everything a scan reads.
+struct Sources {
+    all: Vec<Source>,
+    /// The loose pictures in whatever the game shows, chosen or not.
+    pictures: Vec<String>,
+}
+
 /// What reading one source produced.
 #[derive(Default)]
 struct Outcome {
@@ -883,6 +967,10 @@ struct Outcome {
     code: Vec<CodeMod>,
     textures: Vec<Texture>,
     glyphs: Vec<String>,
+    /// The pictures this file of the pack names.
+    named: Named,
+    /// Whose assets the archive has, if the game shows its pictures.
+    namespaces: Vec<String>,
 }
 
 pub(crate) fn entries_for(
@@ -1058,7 +1146,10 @@ impl Scanner {
 
         let mark = Instant::now();
         let enabled_packs = overrides::enabled_packs(modpack, overlay, observer)?;
-        let sources = self.sources(modpack, &enabled_packs, observer)?;
+        let Sources {
+            all: sources,
+            pictures,
+        } = self.sources(modpack, &enabled_packs, observer)?;
         timings.walk = mark.elapsed();
 
         let mark = Instant::now();
@@ -1078,11 +1169,16 @@ impl Scanner {
 
         let mut keep = HashSet::new();
         let mut glyphs = HashSet::new();
+        let mut named = Named::default();
+        let mut archives = Vec::new();
         for (source, read) in sources.iter().zip(reads) {
             observer.check()?;
             match source {
                 Source::Loose { .. } => timings.loose_files += read.files.len(),
-                Source::Archive { .. } => timings.archives += 1,
+                Source::Archive { rel, .. } => {
+                    timings.archives += 1;
+                    archives.push((rel.as_str(), read.namespaces));
+                }
                 Source::Texture { .. } | Source::Font { .. } => {}
             }
             timings.archives_cached += usize::from(read.cached);
@@ -1093,9 +1189,24 @@ impl Scanner {
             result.code.extend(read.code);
             result.textures.extend(read.textures);
             glyphs.extend(read.glyphs);
+            named.add(read.named);
             keep.extend(read.cache_key);
         }
+        if self.pictures {
+            let shown = Shown {
+                loose: pictures,
+                archives,
+                enabled: &enabled_packs,
+            };
+            let more = shown.named(modpack, &named, &result.textures, observer, overlay)?;
+            result.textures.extend(more);
+        }
         result.textures = overrides::on_top(result.textures, &glyphs, &enabled_packs);
+        // Only who plays in another language sees the pictures for it.
+        result.textures.retain(|picture| {
+            let language = textures::language(&picture.path);
+            language.is_none_or(|language| language == self.source_locale)
+        });
 
         code_rows::add(&mut result);
 
@@ -1239,11 +1350,11 @@ impl Scanner {
         root: &Path,
         enabled_packs: &overrides::EnabledPacks,
         observer: &impl Observer,
-    ) -> Result<Vec<Source>, ControlledScanError> {
+    ) -> Result<Sources, ControlledScanError> {
         let below = |rel: &str, pattern| walk::files_below_with(root, rel, pattern, observer);
         let immediate = |rel: &str, pattern| walk::files_in_with(root, rel, pattern, observer);
         let mut sources = Vec::new();
-        let mut pictures = Vec::new();
+        let (mut chosen, mut pictures) = (Vec::new(), Vec::new());
         let mut look = |files: &[String], own: bool| {
             if self.pictures {
                 let with_more: HashSet<&str> = files
@@ -1251,7 +1362,8 @@ impl Scanner {
                     .filter_map(|rel| rel.strip_suffix(".mcmeta"))
                     .collect();
                 let alone = files.iter().filter(|rel| !with_more.contains(rel.as_str()));
-                pictures.extend(alone.filter_map(|rel| shown(rel, own)));
+                chosen.extend(alone.clone().filter_map(|rel| shown(rel, own)));
+                pictures.extend(alone.filter(|rel| textures::is_picture(rel)).cloned());
             }
         };
         let loader_pack = |rel: &str| overrides::always_mounted(rel);
@@ -1388,8 +1500,11 @@ impl Scanner {
                 shown: true,
             });
         }
-        sources.extend(pictures);
-        Ok(sources)
+        sources.extend(chosen);
+        Ok(Sources {
+            all: sources,
+            pictures,
+        })
     }
 
     fn read_source<O: Observer>(
@@ -1417,7 +1532,12 @@ impl Scanner {
                 observer.check()?;
                 let (entries, parse_error, manual_review) =
                     self.parse_member::<O>(*handler, rel, &bytes);
+                let named = match self.pictures {
+                    true => Named::by(&bytes),
+                    false => Named::default(),
+                };
                 Ok(Outcome {
+                    named,
                     files: vec![TranslationFile {
                         input_path: rel.clone(),
                         file_type,
@@ -1611,20 +1731,18 @@ impl Scanner {
                         names.extend(name);
                     }
                     record.mod_name = names.into_iter().next();
-                    if !O::PAIR_ONLY || record.mod_ids.is_empty() {
-                        let mut namespaces = BTreeSet::new();
-                        for index in 0..zip.member_count() {
-                            observer.check()?;
-                            if let Some(name) = zip.member_name(index)
-                                && let Some(ns) = asset_namespace(&name)
-                                && !namespaces.contains(ns)
-                            {
-                                namespaces.insert(ns.to_owned());
-                            }
-                        }
-                        record.namespaces = namespaces.into_iter().collect();
+                }
+                let mut namespaces = BTreeSet::new();
+                for index in 0..zip.member_count() {
+                    observer.check()?;
+                    if let Some(name) = zip.member_name(index)
+                        && let Some(ns) = asset_namespace(&name)
+                        && !namespaces.contains(ns)
+                    {
+                        namespaces.insert(ns.to_owned());
                     }
                 }
+                record.namespaces = namespaces.into_iter().collect();
                 if blacklisted(&record).is_none() {
                     let mut claimed = Vec::new();
                     for index in 0..zip.member_count() {
@@ -1698,6 +1816,7 @@ impl Scanner {
                     ..texture
                 })
                 .collect();
+            read.namespaces = record.namespaces.clone();
         }
         if kind == ArchiveKind::ModJar
             && let Some(code) = record.code.take()

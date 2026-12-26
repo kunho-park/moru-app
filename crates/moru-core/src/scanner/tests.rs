@@ -1754,6 +1754,8 @@ fn pictures_a_player_reads_are_found_and_no_others() {
             ("assets/a/font/default.json", font),
             ("assets/a/textures/item/sword.png", &words),
             ("assets/a/textures/gui/broken.png", b"PNG"),
+            ("assets/a/ae2guide/pic/screen.png", &words),
+            ("assets/a/ae2guide/_es_es/pic/screen.png", &words),
         ],
     );
     // The pack's own are few and drawn in every style: somebody looks at all
@@ -1773,10 +1775,11 @@ fn pictures_a_player_reads_are_found_and_no_others() {
             pictures(&result),
             [
                 "mods/a.jar!/assets/a/textures/gui/title.png",
+                "mods/a.jar!/assets/a/ae2guide/pic/screen.png",
                 "config/fancymenu/assets/exit.png",
             ]
         );
-        let [title, exit] = &result.textures[..] else {
+        let [title, _, exit] = &result.textures[..] else {
             unreachable!()
         };
         assert_eq!((title.width, title.height), (160, 64));
@@ -1784,6 +1787,60 @@ fn pictures_a_player_reads_are_found_and_no_others() {
         assert_eq!(result.mods[0].name.as_deref(), Some("Anvil"));
     }
     assert!(scan(&modpack, &[]).textures.is_empty());
+}
+
+#[test]
+fn a_picture_that_quests_or_menus_name_counts_wherever_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let modpack = tmp.path().join("modpack");
+    let plain = scenery(320, 64);
+    pack(
+        &modpack.join("mods/ours.jar"),
+        &[
+            ("fabric.mod.json", br#"{"id": "ours-of-them"}"#),
+            ("assets/ours/textures/text/notice.png", &plain),
+            ("assets/ours/textures/text/nobody_names_it.png", &plain),
+            ("assets/ours/textures/text/small.png", &scenery(32, 32)),
+            ("assets/ours/textures/text/moving.png", &plain),
+            ("assets/ours/textures/text/moving.png.mcmeta", b"{}"),
+            ("assets/ours/textures/item/coin.png", &plain),
+        ],
+    );
+    write(
+        &modpack.join("config/ftbquests/quests/chapters/start.snbt"),
+        r#"{ id: "1", images: [
+            { image: "ours:textures/text/notice.png" }
+            { image: "ours:textures/text/small.png" }
+            { image: "ours:textures/text/moving.png" }
+            { image: "ours:textures/item/coin.png" }
+        ] }"#,
+    );
+    write(
+        &modpack.join("kubejs/assets/questtexts/lang/en_us.json"),
+        r#"{"a.image0": "{image:ours:textures/pages/icons/map.png width:100}"}"#,
+    );
+    let map = "kubejs/assets/ours/textures/pages/icons/map.png";
+    put(&modpack.join(map), &plain);
+    write(
+        &modpack.join("config/fancymenu/customization/title.txt"),
+        "type = fancymenu_layout\nelement {\n  source = [source:local]/menu data/icons/Exit.png\n}\n",
+    );
+    put(&modpack.join("menu data/icons/Exit.png"), &plain);
+    let options = ScanOptions {
+        cache_dir: Some(tmp.path().join("cache")),
+    };
+    let expected = [
+        map,
+        "menu data/icons/Exit.png",
+        "mods/ours.jar!/assets/ours/textures/text/notice.png",
+    ];
+    // Read, and then kept from before; and the same when somebody translates.
+    for _ in 0..2 {
+        let (result, _) = with_pictures().scan_with(&modpack, &options).unwrap();
+        assert_eq!(pictures(&result), expected);
+        let scan = with_pictures().scan_controlled(&modpack, &options, &|| false, &|_| {});
+        assert_eq!(pictures(&scan.unwrap().0), expected);
+    }
 }
 
 #[test]

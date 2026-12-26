@@ -1,15 +1,20 @@
 //! Pictures of a modpack that may have words in them: what its menus and
-//! guide books show, and what the pack's maker added. Whether they do, only
-//! somebody who looks can tell; here the thousands without anything like a
-//! line of letters go.
+//! guide books show, what the pack's maker added, and whatever its quests and
+//! menus name. Whether they do, only somebody who looks can tell; here the
+//! thousands without anything like a line of letters go.
 
 mod lettered;
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use lettered::lettered;
 
+use crate::handlers::is_locale_part;
 use crate::world::PICTURES;
 
 /// Files and pictures larger than this are not looked at.
@@ -318,6 +323,60 @@ pub(crate) fn may_be_read(path: &str, own: bool) -> bool {
         .any(|word| SHOWN.contains(&word.as_str()))
 }
 
+/// The language a guide book has the picture at `path` for, when it lies in the
+/// folder of one: `ae2guide/_es_es/pic/terminal.png`.
+pub(crate) fn language(path: &str) -> Option<&str> {
+    let folders = path.rsplit('/').skip(1);
+    let mut languages = folders.filter_map(|folder| folder.strip_prefix('_'));
+    languages.find(|language| is_locale_part(language))
+}
+
+/// The pictures that quests, menus and other texts of a pack name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Named {
+    /// `ours:textures/text/notice.png` as `ours/textures/text/notice.png`,
+    /// below the assets of any pack or mod.
+    pub(crate) assets: HashSet<String>,
+    /// `[source:local]/config/menu/title.png` as its path in the game's
+    /// folder.
+    pub(crate) files: HashSet<String>,
+}
+
+impl Named {
+    /// Those in one of the pack's files, without items, blocks and whatever
+    /// else the game itself keeps in a folder of its own.
+    pub(crate) fn by(file: &[u8]) -> Self {
+        static NAME: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?-u)\[source:local\]/?([^\r\n]+?\.png)|([a-z0-9_.-]+):((?:[a-z0-9_.-]+/)+[a-z0-9_.-]+\.png)",
+            )
+            .expect("the pattern of a picture's name compiles")
+        });
+        let mut named = Named::default();
+        for name in NAME.captures_iter(file) {
+            let part = |at| {
+                name.get(at)
+                    .and_then(|part| str::from_utf8(part.as_bytes()).ok())
+            };
+            if let Some(file) = part(1) {
+                named.files.insert(file.to_owned());
+            } else if let (Some(namespace), Some(path)) = (part(2), part(3)) {
+                let below = path.strip_prefix("textures/").unwrap_or(path);
+                let folder = below.split('/').next().unwrap_or_default();
+                if !NOT_SHOWN.contains(&folder) {
+                    named.assets.insert(format!("{namespace}/{path}"));
+                }
+            }
+        }
+        named
+    }
+
+    pub(crate) fn add(&mut self, other: Named) {
+        self.assets.extend(other.assets);
+        self.files.extend(other.files);
+    }
+}
+
 /// The pictures a font definition takes its letters from.
 pub(crate) fn glyphs(font: &[u8]) -> Vec<String> {
     #[derive(Deserialize)]
@@ -387,6 +446,28 @@ mod tests {
         ] {
             assert!(!may_be_read(path, true), "{path}");
         }
+    }
+
+    #[test]
+    fn quests_and_menus_name_pictures_in_their_own_ways() {
+        let file = br#"
+            images: [{ image: "ours:textures/text/notice.png", width: 8.0d }]
+            "quest.1.image0": "{image:ours:textures/pages/icons/map.png width:100}"
+            source = [source:local]/config/fancymenu/assets/New World.png
+            background = [source:location]ours:textures/menu.png
+            icon: "ours:textures/item/coin.png", "minecraft:textures/block/stone.png"
+            web: "https://example.org/a.png", "ours:textures/text/sound.ogg"
+        "#;
+        let named = Named::by(file);
+        let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let assets: HashSet<String> = set(&[
+            "ours/textures/text/notice.png",
+            "ours/textures/pages/icons/map.png",
+            "ours/textures/menu.png",
+        ]);
+        assert_eq!(named.assets, assets);
+        let files: HashSet<String> = set(&["config/fancymenu/assets/New World.png"]);
+        assert_eq!(named.files, files);
     }
 
     #[test]

@@ -14,8 +14,8 @@ default = ["native"]
 # can still be read and written in memory, as moru-wasm does in a browser.
 native = [
     "code-text",
+    "pictures",
     "dep:atomicwrites",
-    "dep:png",
     "dep:rusqlite",
     "dep:rustix",
     "dep:tempfile",
@@ -26,6 +26,8 @@ native = [
 ]
 # Finding the text in a mod's code, which the game mod does by itself too.
 code-text = ["dep:rayon", "dep:toml"]
+# PNG files, for whoever draws a picture with a recipe.
+pictures = ["dep:png"]
 
 [dependencies]
 base64.workspace = true

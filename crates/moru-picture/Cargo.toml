@@ -8,13 +8,18 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["system"]
+# The computer's own fonts, for letters none of the added ones has. The Linux
+# build finds them when it runs, not when it is built.
+system = ["fontique/system", "fontique/fontconfig-dlopen", "parley/system"]
+
 [dependencies]
-# The Linux build finds the system's fonts when it runs, not when it is built.
-fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
-parley = "0.14"
+fontique = { version = "0.14", default-features = false, features = ["std"] }
+parley = { version = "0.14", default-features = false, features = ["std"] }
 serde.workspace = true
 skrifa = "0.50"
-tiny-skia = "0.12"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [dev-dependencies]
 png.workspace = true

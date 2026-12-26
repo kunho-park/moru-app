@@ -14,18 +14,19 @@ use moru_core::handlers::file_name;
 use moru_core::output::RefusedRow;
 use moru_core::scanner::ScanResult;
 use moru_core::scene::Shown;
-use moru_core::textures::{Rgba, id_of};
+use moru_core::textures::id_of;
 use moru_core::world::PICTURES;
 use moru_core::world::patch::Patch;
 use moru_core::world::pictures::{
     MapPicture, MapPixels, MapTile, map_color, nearest_map_color, pictures,
 };
-use moru_picture::{Canvas, Fonts, Image, Outcome, Piece, redraw};
+use moru_picture::{Canvas, Fonts, Image, Outcome, redraw};
+use moru_recipe::{Look, MAX_SIDE, Recipe, Wanted, is_whole, open, png_of};
 use moru_translate::JobDir;
 use moru_translate::pictures::{Drawn, Read, Readings};
 use moru_translate::run::PackFacts;
 
-use crate::lettering::{Lettering, Look};
+use crate::lettering::Lettering;
 
 /// In the folder of a job that started from somebody's translation of its
 /// map: that translation.
@@ -162,19 +163,6 @@ fn in_files(scan: &ScanResult, name: &str, overlay: Option<&Arc<Overlay>>) -> Ve
     drawn
 }
 
-fn open(png: &[u8]) -> Option<Image> {
-    let Rgba {
-        width,
-        height,
-        pixels,
-    } = Rgba::read(png)?;
-    Some(Image {
-        width,
-        height,
-        pixels,
-    })
-}
-
 fn image(pixels: &MapPixels) -> Image {
     Image {
         width: pixels.width,
@@ -196,6 +184,8 @@ pub struct Redrawn {
     pub now: Now,
     /// The rows whose words are not in it, and why.
     pub left: Vec<RefusedRow>,
+    /// For others who have the file, when all of its words are translated.
+    pub recipe: Option<Recipe>,
 }
 
 /// What is new for whatever shows the picture; nothing when it stays as it
@@ -233,14 +223,6 @@ impl<'a> FontShelf<'a> {
     }
 }
 
-fn look(read: &Read, piece: &Piece) -> Look {
-    Look {
-        face: piece.face,
-        weight: piece.weight,
-        coarse: read.coarse,
-    }
-}
-
 /// The pictures of a job with what was read in them, open to be drawn as
 /// often as their rows change.
 pub struct Gallery {
@@ -250,7 +232,7 @@ pub struct Gallery {
 }
 
 enum From {
-    Map(Vec<(MapPicture, MapPixels)>),
+    Map(Vec<(MapPicture, MapPixels)>, Box<Fonts>),
     Pack(PathBuf, Option<Arc<Overlay>>),
 }
 
@@ -260,21 +242,27 @@ impl Gallery {
     pub fn open(job: &JobDir, readings: Readings, fonts: FontShelf<'_>) -> Result<Self, String> {
         let record = &job.record;
         let root = Path::new(&record.modpack);
+        let looks = || {
+            let words = |read: &Read| {
+                let coarse = read.coarse;
+                let looks = read.words().map(|(_, piece)| Look::of(piece, coarse));
+                looks.collect::<Vec<_>>()
+            };
+            readings.read.values().flat_map(words)
+        };
+        let FontShelf { data, offline } = fonts;
+        let lettering = Lettering::prepare(data, &record.target, looks(), offline, &|| false)
+            .expect("nothing stops it");
         let from = if record.options.map {
             let mut pictures = pictures(root)?;
             pictures.retain(|(picture, _)| readings.read.contains_key(&picture.id));
-            From::Map(pictures)
+            let wanted = Wanted::all(lettering.catalogue, looks());
+            let fonts = lettering.fonts(&wanted, true);
+            From::Map(pictures, Box::new(fonts))
         } else {
             let overlay = crate::originals::lent(root, &record.source);
             From::Pack(root.to_owned(), overlay)
         };
-        let looks = readings
-            .read
-            .values()
-            .flat_map(|read| read.words().map(|(_, piece)| look(read, piece)));
-        let FontShelf { data, offline } = fonts;
-        let lettering = Lettering::prepare(data, &record.target, looks, offline, &|| false)
-            .expect("nothing stops it");
         Ok(Gallery {
             from,
             readings,
@@ -290,7 +278,7 @@ impl Gallery {
     /// How the picture `id` looks in the game.
     pub fn before(&self, id: &str) -> Option<Picture> {
         let (width, height, png) = match &self.from {
-            From::Map(pictures) => {
+            From::Map(pictures, _) => {
                 let (_, pixels) = pictures.iter().find(|(picture, _)| picture.id == id)?;
                 (pixels.width, pixels.height, pixels.png().ok()?)
             }
@@ -323,23 +311,22 @@ impl Gallery {
         let mut left = Vec::new();
         for (at, piece) in read.words() {
             if texts[at].is_some()
-                && let Some(why) = self.lettering.lacks(look(read, piece))
+                && let Some(why) = self.lettering.lacks(Look::of(piece, read.coarse))
             {
                 texts[at] = None;
                 left.push(row(at, why));
             }
         }
-        let fonts = &mut self.lettering.fonts;
-        let (now, outcomes) = match &self.from {
-            From::Map(pictures) => {
+        let (now, outcomes, recipe) = match &mut self.from {
+            From::Map(pictures, fonts) => {
                 let (picture, before) = pictures.iter().find(|(picture, _)| picture.id == id)?;
                 let (after, outcomes) = on_map(before, read, &texts, fonts);
                 let tiles = picture.tiles_of(&after, before);
-                (Now::OnMaps(after, tiles), outcomes)
+                (Now::OnMaps(after, tiles), outcomes, None)
             }
             From::Pack(root, overlay) => {
                 let png = file(root, overlay.as_deref(), id, read)?;
-                in_file(png, read, &texts, fonts)?
+                in_file(png, read, &texts, &self.lettering)?
             }
         };
         left.extend(outcomes.iter().enumerate().filter_map(|(at, outcome)| {
@@ -354,7 +341,7 @@ impl Gallery {
             };
             Some(row(at, why.to_owned()))
         }));
-        Some(Redrawn { now, left })
+        Some(Redrawn { now, left, recipe })
     }
 
     /// All of them, one after another.
@@ -389,31 +376,29 @@ fn file(root: &Path, overlay: Option<&Overlay>, id: &str, read: &Read) -> Option
     (id_of(&png) == id).then_some(png)
 }
 
+/// Drawn as anybody else draws it with the recipe.
 fn in_file(
     png: Vec<u8>,
     read: &Read,
     texts: &[Option<&str>],
-    fonts: &mut Fonts,
-) -> Option<(Now, Vec<Outcome>)> {
+    lettering: &Lettering,
+) -> Option<(Now, Vec<Outcome>, Option<Recipe>)> {
     let old = open(&png)?;
-    let canvas = Canvas {
-        image: &old,
-        plate: None,
-        nearest: None,
-        coarse: read.coarse,
-    };
-    let (new, outcomes) = redraw(&canvas, &read.reading, texts, fonts);
-    if new == old {
-        return Some((Now::InFiles(png, Vec::new()), outcomes));
+    let recipe = Recipe::new(&png, read.coarse, &read.reading, texts);
+    let wanted = recipe.fonts(lettering.catalogue);
+    let (mut new, mut outcomes) = recipe.draw(&old, &mut lettering.fonts(&wanted, false));
+    let has_all = is_whole(&outcomes) && read.words().all(|(at, _)| texts[at].is_some());
+    let is_shared = has_all && old.width.max(old.height) <= MAX_SIDE;
+    if outcomes.contains(&Outcome::NoFont) {
+        // This computer may have a font with the letters all of these lack.
+        (new, outcomes) = recipe.draw(&old, &mut lettering.fonts(&wanted, true));
     }
-    let new = Rgba {
-        width: new.width,
-        height: new.height,
-        pixels: new.pixels,
-    };
+    if new == old {
+        return Some((Now::InFiles(png, Vec::new()), outcomes, None));
+    }
     let files = std::iter::once(&read.file).chain(&read.also);
-    let now = Now::InFiles(new.png(), files.cloned().collect());
-    Some((now, outcomes))
+    let now = Now::InFiles(png_of(new), files.cloned().collect());
+    Some((now, outcomes, is_shared.then_some(recipe)))
 }
 
 fn on_map(
@@ -451,6 +436,7 @@ fn on_map(
 mod tests {
     use moru_core::archive::{NewMember, write_zip};
     use moru_core::scanner::Scanner;
+    use moru_core::textures::Rgba;
 
     use super::*;
 

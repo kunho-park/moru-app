@@ -10,6 +10,7 @@ pub mod mods;
 mod mojang;
 pub mod originals;
 pub mod pictures;
+pub mod recipes;
 
 use std::collections::HashMap;
 use std::fs;
@@ -22,6 +23,7 @@ use moru_translate::{JobDir, TmMemory, glossary_version, sources};
 pub use deliver::{
     ExportKind, Exported, JobPublication, ManualExportOptions, ModShare, ModShareOutcome, PackName,
     PendingMods, PublishError, export_folders, export_job, export_job_with_options, publish_job,
+    recipes_of,
 };
 pub use map::{
     MapExport, MapPackExport, MapPatch, MapPatched, MapPublication, apply_map_patch, export_map,

@@ -10,7 +10,9 @@ use crate::frame::Frame;
 use crate::label::{self, Base};
 use crate::mask::Mask;
 use crate::near::Ground;
-use crate::{Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, block, fill};
+use crate::{
+    Align, Canvas, Face, Image, Outcome, Piece, Reading, Role, Weight, block, fill, is_same,
+};
 
 /// Below this many pixels a letter is hard to read where pixels show.
 const SMALL: f32 = 9.0;
@@ -57,7 +59,7 @@ pub(crate) fn redraw(
     };
     // What is the same in both languages is not set anew.
     for (text, piece) in texts.iter_mut().zip(pieces) {
-        text.take_if(|text| *text == seen(&piece.text));
+        text.take_if(|text| is_same(text, &piece.text));
     }
     if texts.iter().all(Option::is_none) {
         return (image.clone(), outcomes);
@@ -615,7 +617,7 @@ fn fit(
 }
 
 /// The best of the ways to break a text into lines. Its own breaks count as
-/// long as it can be read with them.
+/// long as it can be read with them and there were no fewer lines before.
 fn best(
     words: &mut Words,
     piece: &Piece,
@@ -635,7 +637,8 @@ fn best(
     // Short words one above the other leave most of a title's place empty,
     // where side by side they may fill it.
     let stack = space.is_stack(piece);
-    if !stack && own.as_ref().is_some_and(|fit| fit.em >= SMALL) {
+    let keeps = |fit: &Fit| fit.em >= SMALL && fit.lines.len() <= space.lines;
+    if !stack && own.as_ref().is_some_and(keeps) {
         return own;
     }
     let lines = ((space.height + space.up + space.down) / (SMALL * 1.15)) as usize;

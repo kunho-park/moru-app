@@ -87,8 +87,13 @@ impl Fonts {
 
     /// Add a font file for a kind of lettering; the first added is preferred.
     /// `pixel` is the size a font of squares is made for.
-    pub fn add(&mut self, data: Vec<u8>, face: Face, pixel: Option<f32>) -> Result<(), BadFont> {
-        let data = Blob::new(Arc::new(data));
+    pub fn add(
+        &mut self,
+        data: impl Into<Arc<Vec<u8>>>,
+        face: Face,
+        pixel: Option<f32>,
+    ) -> Result<(), BadFont> {
+        let data = Blob::new(data.into());
         let own = FontRef::from_index(data.as_ref(), 0)
             .ok()
             .and_then(|font| {

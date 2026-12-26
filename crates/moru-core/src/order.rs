@@ -137,10 +137,27 @@ static COUNTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^ [A-Za-z]{2,}(?:[^s\W]s|\(s\))(?:[\s,.!:]|$)").expect("counted pattern compiles")
 });
 
-/// In front of how many there are of something.
-static AMOUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:least|most|exactly|only|up to|about|than|showing)\s*$")
-        .expect("amount pattern compiles")
+/// Words in front of an amount in the source, and what Korean has in front of
+/// it for them.
+static AMOUNTS: LazyLock<[[Regex; 2]; 3]> = LazyLock::new(|| {
+    let ends = |words| Regex::new(&format!(r"(?i)\b(?:{words})\s*$"));
+    [
+        ["at least|a min(?:imum)? of", "최소|최소한|적어도"],
+        ["at most|up to|a max(?:imum)? of", "최대|최대로"],
+        ["exactly", "정확히"],
+    ]
+    .map(|pair| pair.map(|words| ends(words).expect("amount pattern compiles")))
+});
+
+/// Behind a number of different things. Of these Korean may say 최대 where the
+/// source has no word.
+static KINDS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:개의|가지| ?종)? ?(?:(?:서로 )?다른|종류)").expect("kinds pattern compiles")
+});
+
+/// In front of a number that has no word in Korean.
+static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:only|about|than|showing|page)\s*$").expect("number pattern compiles")
 });
 
 impl Role {
@@ -213,6 +230,21 @@ fn is_owned(sources: &[Slot<'_>], said: &[Slot<'_>], at: usize) -> bool {
         && said[at].after.trim_start().starts_with("의 ")
 }
 
+/// The words of an amount in front of the value at `at`, and the value of the
+/// source that has them: `최소 %s` is `at least %s`. Where Korean says them of
+/// two values, neither tells anything.
+fn amount<'t>(sources: &[Slot<'_>], said: &'t [Slot<'_>], at: usize) -> Option<(&'t str, usize)> {
+    if KINDS_RE.is_match(&said[at].after) {
+        return None;
+    }
+    AMOUNTS.iter().find_map(|[source, words]| {
+        let found = words.find(&said[at].before)?;
+        only(said, |slot| words.is_match(&slot.before))?;
+        let place = only(sources, |slot| source.is_match(&slot.before))?;
+        Some((found.as_str(), sources[place].place))
+    })
+}
+
 /// Whether the values from `first` to `last` stand together as they do in the
 /// source: what is behind `%s의 %s`, `%s~%s` or `%s %s 방향=%s` is about all.
 fn is_one_phrase(said: &[Slot<'_>], first: usize, last: usize) -> bool {
@@ -236,6 +268,11 @@ pub(crate) fn turned_round(source: &str, translated: &str) -> Option<String> {
     said.iter().enumerate().find_map(|(at, slot)| {
         if is_owned(&sources, &said, at) {
             return Some(format!("{}의", slot.literal));
+        }
+        if let Some((words, place)) = amount(&sources, &said, at)
+            && place != slot.place
+        {
+            return Some(format!("{words}{}", slot.literal));
         }
         ROLES.iter().find_map(|role| {
             let behind = role.behind(&said, at)?;
@@ -318,7 +355,9 @@ fn by_role(sources: &[Slot<'_>], said: &[Slot<'_>]) -> Option<Vec<usize>> {
         let role = ROLES
             .iter()
             .find_map(|role| Some((role, role.behind(said, at)?)));
-        let place = if let Some((role, behind)) = role {
+        let place = if let Some((_, place)) = amount(sources, said, at) {
+            place
+        } else if let Some((role, behind)) = role {
             let place = only(&given, |own| *own == Some(role.word))?;
             // `for %s entities` is a number, and one has 개 or 명 behind it.
             let is_one = COUNTED_RE.is_match(&sources[place].after)
@@ -340,13 +379,20 @@ fn by_role(sources: &[Slot<'_>], said: &[Slot<'_>]) -> Option<Vec<usize>> {
             }
             place
         } else if at + 1 < said.len() && said[at].after.trim() == "의" {
-            // `%s of %s` with a number of things in front is no `%s의 %s`.
+            // `3 of 10` is no `10의 3`, and `%s of %s` alone may be that.
             let owner = only(sources, Slot::is_owner)?;
             let owned = sources.get(owner.checked_sub(1)?)?;
+            let around = [&owned.before, &sources[owner].after];
             let is_number = owned.literal != "%s"
                 || sources[owner].literal != "%s"
-                || AMOUNT_RE.is_match(&owned.before)
-                || COUNTED_RE.is_match(&sources[owner].after);
+                || NUMBER_RE.is_match(&owned.before)
+                || AMOUNTS
+                    .iter()
+                    .any(|[words, _]| words.is_match(&owned.before))
+                || COUNTED_RE.is_match(&sources[owner].after)
+                || !around
+                    .iter()
+                    .any(|words| words.contains(char::is_alphabetic));
             if is_number || places.contains(&Some(owned.place)) || places[at + 1].is_some() {
                 return None;
             }
@@ -455,6 +501,11 @@ mod tests {
                 "'%3$s'에서 %1$s / %2$s개의 아이템을 내보냈습니다.",
             ),
             (
+                "Found dimensions %s, while exactly %s was expected.",
+                "크기가 정확히 %s이어야 하지만, %s(으)로 확인되었습니다.",
+                "크기가 정확히 %2$s이어야 하지만, %1$s(으)로 확인되었습니다.",
+            ),
+            (
                 "Mysterious warriors have been spotted %s of %s!",
                 "수상한 전사들이 %s의 %s 방향에서 발견되었습니다!",
                 "수상한 전사들이 %2$s의 %1$s 방향에서 발견되었습니다!",
@@ -495,6 +546,13 @@ mod tests {
                 "%s will now accept work orders from %s",
                 "%s에서 %s의 작업 지시를 받습니다.",
             ),
+            (
+                "Expected at least %s of %s, while %s were found.",
+                "%s 블록은 최소 %s개여야 하지만, %s개가 확인되었습니다.",
+            ),
+            // Numbers, or a name and its owner?
+            ("%s of %s", "%s의 %s"),
+            ("Page %s of %s", "%s의 %s쪽"),
             // Somebody has thought about the order.
             ("%1$d of %2$d Channels", "%1$d의 %2$d 채널"),
         ] {
@@ -536,6 +594,16 @@ mod tests {
             ("Moved from %s to %s", "%s에서 %s(으)로 옮겼습니다"),
             ("%s was slain by %s", "%s이(가) %s에게 살해당했습니다"),
             ("Showing %d of %d", "%d개 표시 중 (전체 %d개)"),
+            ("Holds up to %s of %s", "최대 %s개의 %s을(를) 담아요"),
+            (
+                "Holds %s different items, up to %s of each.",
+                "최대 %s 종류의 아이템을 각각 %s개까지 보관합니다.",
+            ),
+            ("Up to %s within %s blocks", "%2$s블록 안에서 최대 %1$s"),
+            (
+                "Up to %1$s blocks forward, for 1 of %2$s units",
+                "최대 %2$s인 충전량을 1 써서 최대 %1$s블록 앞으로",
+            ),
             ("Most common from %s to %s", "%s~%s에서 가장 흔함"),
             (
                 "Received an empty result for %s %s direction=%s",

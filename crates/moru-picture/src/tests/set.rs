@@ -445,7 +445,8 @@ fn a_text_may_have_more_or_fewer_lines_than_before() {
         empty.filter(|y| !rows.contains(y)).count()
     };
     for (old, text, count) in [
-        (&one, "나무 다리\n마을", 2),
+        // Two lines in the place of one would be smaller.
+        (&one, "나무 다리\n마을", 1),
         (&one, long, 2),
         (&two, "나무", 1),
         (&two, "나무 다리\n마을", 2),
@@ -500,6 +501,35 @@ fn a_title_fills_the_place_it_had() {
     let (sign, outcomes) = set(&image, &read, &["나\n다"]);
     assert_eq!(look(&sign).2, 2);
     assert!(height(outcomes[0]) < 14.0 * 1.3 / 0.7);
+}
+
+/// Strokes of squares get as wide as the old ones were, unless many of the
+/// gaps in the letters would close.
+#[test]
+fn strokes_get_wider_where_letters_stay_open() {
+    // Squares of two pixels for strokes of three, and of one for two.
+    for (square, width, stroke) in [(3.0, 112, 3), (2.0, 76, 1)] {
+        let plate = Image::flat(width, 40, BLUE);
+        let one = words("HOTEL", 4.0, 8.0, square, WHITE);
+        let image = plate.clone().with(&[&one]);
+        let mut read = reading(&image, &[&one]);
+        read.pieces[0].face = Face::Pixel;
+        let canvas = Canvas {
+            coarse: true,
+            ..plain(&image)
+        };
+        // A third of its gaps are one square wide.
+        let texts = [Some("마을 나무 마을")];
+        let (out, outcomes) = redraw(&canvas, &read, &texts, &mut fonts());
+        assert_eq!(height(outcomes[0]), 8.0 * (square - 1.0));
+        let rows = (0..40).map(|y| (0..width).map(move |x| (x, y)).collect::<Vec<_>>());
+        let strokes = rows.flat_map(|row| {
+            let runs = row.chunk_by(|a, b| out.at(a.0, a.1) == out.at(b.0, b.1));
+            let white = runs.filter(|run| out.at(run[0].0, run[0].1) == [255; 4]);
+            white.map(<[_]>::len).collect::<Vec<_>>()
+        });
+        assert_eq!(strokes.min(), Some(stroke));
+    }
 }
 
 /// Letters of thin squares fall apart for whoever is far from a map, so a

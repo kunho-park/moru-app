@@ -617,7 +617,7 @@ fn fit(
 }
 
 /// The best of the ways to break a text into lines. Its own breaks count as
-/// long as it can be read with them.
+/// long as it can be read with them and there were no fewer lines before.
 fn best(
     words: &mut Words,
     piece: &Piece,
@@ -637,7 +637,8 @@ fn best(
     // Short words one above the other leave most of a title's place empty,
     // where side by side they may fill it.
     let stack = space.is_stack(piece);
-    if !stack && own.as_ref().is_some_and(|fit| fit.em >= SMALL) {
+    let keeps = |fit: &Fit| fit.em >= SMALL && fit.lines.len() <= space.lines;
+    if !stack && own.as_ref().is_some_and(keeps) {
         return own;
     }
     let lines = ((space.height + space.up + space.down) / (SMALL * 1.15)) as usize;

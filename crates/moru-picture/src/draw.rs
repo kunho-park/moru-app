@@ -52,8 +52,8 @@ fn alone(line: &Line, scale: f32, fine: f32) -> Option<(Mask, f32)> {
 }
 
 /// How many pixels wider strokes of squares may be to look like the old ones.
-/// Where that would leave less than a square of many of the gaps in and
-/// between letters, none.
+/// None where many of the gaps in and between letters would close, or most of
+/// them be left with less than a square.
 pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
     let own = fit.scale as usize;
     let by = ((stroke * 1.1).round() as usize)
@@ -72,7 +72,8 @@ pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
             }
         }
     }
-    if closed * 5 > gaps { 0 } else { by }
+    let few = if by < own { 3 } else { 5 };
+    if closed * few > gaps { 0 } else { by }
 }
 
 /// How much wider the strokes of new letters have to be to look like the old
@@ -365,13 +366,13 @@ fn draw_squares(
         anti_alias: false,
         ..Paint::default()
     };
+    // Computers differ in the last digits. What is halfway between two pixels
+    // has to go to the same one on each.
+    let whole = |at: f32| ((at * 16.0).round() / 16.0).round();
     for (line, (dx, dy)) in fit.lines.iter().zip(&fit.starts) {
         let Some(path) = &line.path else { continue };
-        let at = Transform::from_translate(
-            (x + dx).round() - left as f32,
-            (y + dy).round() - top as f32,
-        )
-        .pre_scale(fit.scale, fit.scale);
+        let at = Transform::from_translate(whole(x + dx) - left as f32, whole(y + dy) - top as f32)
+            .pre_scale(fit.scale, fit.scale);
         sheet.fill_path(path, &paint, FillRule::Winding, at, None);
     }
     let letters = Mask::of(part, |x, y| {

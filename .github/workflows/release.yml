@@ -2,7 +2,8 @@ name: Release
 
 # A v2 (or later) tag builds the desktop app for Windows (NSIS, x64) and
 # macOS (Apple silicon, Intel), signs the updater packages and uploads them to
-# a draft GitHub Release. Publishing the draft stays a person's step: the app
+# a draft GitHub Release, installs and starts them (try.yml). Publishing the
+# draft stays a person's step, once those pictures look right: the app
 # finds updates through moru.gg's /api/app/latest.json, which reads published
 # releases only. A tag with a prerelease suffix (v2.0.0-beta.1) makes a
 # prerelease: GitHub keeps the last full release as latest, and the feed
@@ -166,3 +167,9 @@ jobs:
             exit 1
           fi
           gh release upload "$GITHUB_REF_NAME" "$out"/* --clobber -R "$GITHUB_REPOSITORY"
+
+  try:
+    needs: build
+    uses: ./.github/workflows/try.yml
+    with:
+      tag: ${{ github.ref_name }}

@@ -1,0 +1,86 @@
+name: Try the installers
+
+# Installs a release's files on a clean computer, runs the app for a minute and
+# takes a picture of it. An app that ends right after its start can't fetch a
+# better version by itself, so nothing is published before this went through.
+# By hand it takes any release, drafts too.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to try (v2.2.0)
+        required: true
+        type: string
+
+# Drafts are only shown to a token that may write.
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch it and the version most people have
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          before=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName -q '.[].tagName' | grep -E '^v[2-9]' | grep -vxF "$TAG" | sort -V | tail -1)
+          echo "$TAG over $before"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*_x64-setup.exe' -D new
+          gh release download "$before" -R "$GITHUB_REPOSITORY" -p '*_x64-setup.exe' -D before
+      - name: Install, start and update
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          scripts/try-windows.ps1 -Version $env:TAG.TrimStart('v') -Out pictures `
+            -Installer (Get-Item new/*.exe).FullName -Before (Get-Item before/*.exe).FullName
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: pictures
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install and start it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*_aarch64.dmg'
+          mkdir pictures
+          hdiutil attach -nobrowse -mountpoint /tmp/moru ./*.dmg
+          cp -R "/tmp/moru/moru 2.app" /Applications/
+          codesign --verify --deep "/Applications/moru 2.app"
+          open "/Applications/moru 2.app"
+          for second in $(seq 60); do
+            sleep 1
+            if [ "$second" -gt 10 ] && ! pgrep -x moru2 > /dev/null; then
+              echo "::error::ended by itself after $second s"
+              exit 1
+            fi
+          done
+          screencapture -x pictures/installed.png || true
+          log="$HOME/Library/Application Support/gg.moru.workbench/logs/moru.log"
+          cp "$log" pictures/
+          tail -40 "$log"
+          ! grep -q "panicked at" "$log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos
+          path: pictures

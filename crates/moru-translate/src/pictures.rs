@@ -95,7 +95,8 @@ pub struct Read {
 }
 
 /// What was read in a job's pictures, by their ids. One without words is in
-/// here too, so nobody looks at it again.
+/// here too, so nobody looks at it again; one nobody was sure about is read
+/// anew by the next run.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Readings {
     pub read: IndexMap<String, Read>,
@@ -129,8 +130,7 @@ impl Read {
 
     /// Whether it has lettering, and nobody could read any of it for sure.
     pub fn is_unsure(&self) -> bool {
-        let mut pieces = self.reading.pieces.iter();
-        pieces.any(|piece| piece.role == Kind::Unsure) && self.words().next().is_none()
+        is_unsure(&self.reading)
     }
 
     /// The key of the row that has the piece at `at`. It ends in no number:
@@ -141,9 +141,8 @@ impl Read {
 
     /// The pieces that are translated, with their place in the reading.
     pub fn words(&self) -> impl Iterator<Item = (usize, &Piece)> {
-        self.reading.pieces.iter().enumerate().filter(|(_, piece)| {
-            piece.role == Kind::Words && piece.text.chars().any(char::is_alphabetic)
-        })
+        let pieces = self.reading.pieces.iter().enumerate();
+        pieces.filter(|(_, piece)| is_translated(piece))
     }
 
     /// The new text of each piece, for [`moru_picture::redraw`].
@@ -207,13 +206,17 @@ impl Read {
         };
         format!(
             "Lettering in one picture{what} {place}. The translation is drawn in its place, \
-             so keep it as short as the room for it. What a film, a game, a shop or a company \
-             is called keeps its sound or stays as it is, whatever it means"
+             so keep it as short as the room for it. What a shop or a company is called keeps \
+             its sound, whatever it means"
         )
     }
 }
 
 impl Readings {
+    fn is_open(&self, id: &str) -> bool {
+        self.read.get(id).is_none_or(Read::is_unsure)
+    }
+
     /// The job's own; none before its pictures were read.
     pub fn load(job: &JobDir) -> Result<Readings, JobError> {
         let path = job.dir.join(FILE);
@@ -263,14 +266,23 @@ impl Readings {
     }
 }
 
+fn is_translated(piece: &Piece) -> bool {
+    piece.role == Kind::Words && piece.text.chars().any(char::is_alphabetic)
+}
+
+fn is_unsure(reading: &Reading) -> bool {
+    let unsure = |piece: &Piece| piece.role == Kind::Unsure;
+    reading.pieces.iter().any(unsure) && !reading.pieces.iter().any(is_translated)
+}
+
 /// How many pictures a run would have to read: neither the job nor an
-/// earlier one did.
+/// earlier one did, not for sure at least.
 pub fn unread(job: Option<&JobDir>, drawn: &[Drawn], store: Option<&Path>) -> usize {
     let known = job.and_then(|job| Readings::load(job).ok());
     let known = known.unwrap_or_default();
     drawn
         .iter()
-        .filter(|drawn| !known.read.contains_key(&drawn.id))
+        .filter(|drawn| known.is_open(&drawn.id))
         .filter(|drawn| kept(store, &drawn.id).is_none())
         .count()
 }
@@ -388,7 +400,7 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
         .drawn
         .iter()
         .copied()
-        .filter(|drawn| !readings.read.contains_key(&drawn.id))
+        .filter(|drawn| readings.is_open(&drawn.id))
         .collect();
     let mut left = Same::group(&open);
     left.retain(|same| {
@@ -494,7 +506,9 @@ impl Reader<'_> {
         tell(0);
         let mut done = 0;
         let mut take = |same: &Same<'_>, reading: Reading| {
-            keep(self.run.store, &same.first.id, &reading);
+            if !is_unsure(&reading) {
+                keep(self.run.store, &same.first.id, &reading);
+            }
             same.take(reading, readings);
         };
         let mut with_words: Vec<&Same<'_>> = left.iter().collect();

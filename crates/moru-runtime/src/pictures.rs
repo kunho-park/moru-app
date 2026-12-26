@@ -23,7 +23,6 @@ use moru_core::world::pictures::{
 use moru_picture::{Canvas, Fonts, Image, Outcome, Piece, redraw};
 use moru_translate::JobDir;
 use moru_translate::pictures::{Drawn, Read, Readings};
-use moru_translate::review::Review;
 use moru_translate::run::PackFacts;
 
 use crate::lettering::{Lettering, Look};

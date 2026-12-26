@@ -84,21 +84,43 @@ pub(super) fn alone(image: &Image) -> Vec<u8> {
     sheet.png()
 }
 
-/// How high a line of a cut-out is in one look and the next. Larger letters
-/// are not read better: Luna got every letter of 30 pieces right at 48, one in
-/// twenty wrong at 40 and one in ten at 96.
-pub(super) const LINES: [f32; 2] = [48.0, 40.0];
+/// How the pieces are cut out for one look.
+#[derive(Clone, Copy)]
+pub(super) struct Look {
+    /// How high a line is.
+    line: f32,
+    /// -1 turns tilted lettering the other way round.
+    pub turn: f32,
+}
+
+/// One after the other, until a text is sure. Models misread letters by their
+/// size, and larger ones are not read better: Luna had 1 of 100 wrong at 48
+/// pixels a line, 4 at 40 and 10 at 96, and never the same ones.
+pub(super) const LOOKS: [Look; 3] = [
+    Look {
+        line: 48.0,
+        turn: 1.0,
+    },
+    Look {
+        line: 40.0,
+        turn: -1.0,
+    },
+    Look {
+        line: 56.0,
+        turn: 1.0,
+    },
+];
 /// The widest a cut-out gets.
 const CUTOUT: f32 = 1000.0;
 /// How high a sheet of them gets: a model sees a longer one smaller.
 const SHEET: u32 = 1200;
 
-/// The lettering of `pieces` upright, enlarged until a line is `line` pixels
-/// high, on as few sheets as hold them, and how many are on each.
-pub(super) fn cutouts(image: &Image, pieces: &[&Piece], line: f32) -> Vec<(usize, Vec<u8>)> {
+/// The lettering of `pieces` upright and enlarged for `look`, on as few sheets
+/// as hold them, and how many are on each.
+pub(super) fn cutouts(image: &Image, pieces: &[&Piece], look: Look) -> Vec<(usize, Vec<u8>)> {
     let cuts: Vec<Sheet> = pieces
         .iter()
-        .map(|piece| cut_out(image, piece, line))
+        .map(|piece| cut_out(image, piece, look))
         .collect();
     let mut sheets: Vec<Vec<Sheet>> = Vec::new();
     let mut left = 0;
@@ -126,16 +148,16 @@ pub(super) fn cutouts(image: &Image, pieces: &[&Piece], line: f32) -> Vec<(usize
     sheets.iter().map(sheet).collect()
 }
 
-fn cut_out(image: &Image, piece: &Piece, wanted: f32) -> Sheet {
+fn cut_out(image: &Image, piece: &Piece, look: Look) -> Sheet {
     let [left, top, right, bottom] = piece.bounds;
     let (across, down) = (image.width as f32 / 1000.0, image.height as f32 / 1000.0);
     let line = (bottom - top) * down / piece.text.lines().count().max(1) as f32;
     let around = 2.0 + line * 0.15;
     let width = ((right - left) * across + 2.0 * around).max(1.0);
     let height = ((bottom - top) * down + 2.0 * around).max(1.0);
-    let scale = (wanted / line.max(1.0)).clamp(1.0, 12.0);
+    let scale = (look.line / line.max(1.0)).clamp(1.0, 12.0);
     let scale = scale.min(CUTOUT / width);
-    let (sin, cos) = piece.angle.to_radians().sin_cos();
+    let (sin, cos) = (piece.angle * look.turn).to_radians().sin_cos();
     let middle = ((left + right) / 2.0 * across, (top + bottom) / 2.0 * down);
     let size = |length: f32| (length * scale).round().max(1.0) as u32;
     // Made smaller, a pixel is the average of several.

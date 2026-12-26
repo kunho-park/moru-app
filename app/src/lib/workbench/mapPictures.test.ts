@@ -205,12 +205,11 @@ describe('pixel scaling, modpack origins, left reasons and errors', () => {
     for (const locale of ['ko', 'en', 'ja', 'zh-CN'] as const) {
       expect(pictureLeftReason('the letters of this text were not found in its picture', locale).length).toBeGreaterThan(0);
       expect(pictureLeftReason('no font has the letters of this translation', locale).length).toBeGreaterThan(0);
-      expect(pictureLeftReason('the translation came out wrong in its picture', locale))
-        .not.toBe(pictureLeftReason('unknown reason', locale));
       for (const reason of [
         'its letters have more colours than new ones could',
         "its letters can't be told from what they stand on",
         'a translation would hardly be seen in its place',
+        'a line that belongs to it stays as it was',
       ]) {
         expect(pictureLeftReason(reason, locale)).not.toBe(pictureLeftReason('unknown reason', locale));
       }

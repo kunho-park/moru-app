@@ -514,19 +514,19 @@ async fn only_what_two_looks_agree_on_is_translated() {
         agreed("Kill Dill", &["Kell Dill", "Kill Dill"]).await,
         ["Kill Dill"]
     );
-    // Three readings are none.
-    assert!(
-        agreed("Kell Dell", &["Kill Dell", "Kill Dill"])
-            .await
-            .is_empty()
+    assert_eq!(
+        agreed("Kell Dell", &["Kill Dell", "Kill Dill", "KILL DILL"]).await,
+        ["KILL DILL"]
     );
+    // Three readings are none, and nothing twice is nothing.
+    assert!(agreed("Kell Dell", &["Kill Dell", "", ""]).await.is_empty());
     // The whole picture has the say in figures, the cut-outs in letters.
     assert_eq!(
         agreed("Open 2037", &["Open 2057", "OPEN 2037"]).await,
         ["OPEN 2037"]
     );
     assert!(
-        agreed("Open 2037", &["Open 2057", "Open 2057"])
+        agreed("Open 2037", &["Open 2057", "Open 2057", "Open 2057"])
             .await
             .is_empty()
     );
@@ -534,6 +534,41 @@ async fn only_what_two_looks_agree_on_is_translated() {
         agreed("Leuel 2", &["Level 2", "LEVEL 2"]).await,
         ["LEVEL 2"]
     );
+    // One sign less is another command.
+    let command = "Use /function reset:level";
+    assert!(
+        agreed("Use /function resetlevel", &[command, command, command])
+            .await
+            .is_empty()
+    );
+    assert_eq!(agreed(command, &[command, command]).await, [command]);
+}
+
+#[tokio::test]
+async fn lettering_told_the_wrong_way_round_is_turned_when_it_is_read_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(dir.path(), "turned");
+    let mut tilted = piece("Grain", thousandths());
+    tilted["angle"] = json!(20);
+    let first = answer(&[tilted]);
+    let looks = Mutex::new(vec!["Grain", "%/~"]);
+    let model = ScriptedModel::new("test/eye", move |messages: &Messages| {
+        match messages.user.as_str() {
+            "1 cut-outs." => {
+                let look = looks.lock().unwrap().pop().expect("no more looks");
+                Reply::text(json!({"1": look}).to_string())
+            }
+            _ => first.clone(),
+        }
+    })
+    .seeing();
+    let read = look(&job, &[picture("aa", true)], None, &model).await;
+    let read = read.unwrap();
+    let words: Vec<f32> = read.read["aa"]
+        .words()
+        .map(|(_, piece)| piece.angle)
+        .collect();
+    assert_eq!(words, [-20.0]);
 }
 
 #[tokio::test]
@@ -565,10 +600,14 @@ async fn a_block_is_translated_as_a_whole_or_not_at_all() {
         lettered("One happy customer", top),
         lettered("Closed", 90),
     ]);
+    let looks = Mutex::new(vec!["One hippie customer", "One happen customer"]);
     let model = ScriptedModel::new("test/eye", move |messages: &Messages| {
         Reply::text(match messages.user.as_str() {
             "3 cut-outs." => r#"{"1": "Trusted", "2": "One nappy", "3": "Closed"}"#,
-            "1 cut-outs." => r#"{"1": "One happen customer"}"#,
+            "1 cut-outs." => {
+                let look = looks.lock().unwrap().pop().expect("no more looks");
+                return Reply::text(json!({"1": look}).to_string());
+            }
             _ => return first.clone(),
         })
     })
@@ -579,4 +618,30 @@ async fn a_block_is_translated_as_a_whole_or_not_at_all() {
     let words: Vec<&str> = read.words().map(|(_, piece)| &*piece.text).collect();
     assert_eq!((words, read.reading.pieces.len()), (vec!["Closed"], 3));
     assert!(!read.is_unsure());
+}
+
+#[tokio::test]
+async fn a_picture_nobody_is_sure_about_is_read_again_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("pictures");
+    let (first, next) = (job(dir.path(), "first"), job(dir.path(), "next"));
+    let drawn = [picture("aa", true)];
+    let reads = |cut_out: &'static str| {
+        ScriptedModel::new("test/eye", move |messages: &Messages| {
+            match messages.user.as_str() {
+                "1 cut-outs." => Reply::text(json!({"1": cut_out}).to_string()),
+                _ => answer(&[piece("Grain", thousandths())]),
+            }
+        })
+        .seeing()
+    };
+    let read = look(&first, &drawn, Some(&store), &reads("")).await;
+    let read = read.unwrap();
+    assert!(read.read["aa"].is_unsure() && read.unread.is_empty());
+    for job in [&first, &next] {
+        assert_eq!(unread(Some(job), &drawn, Some(&store)), 1);
+    }
+    let read = look(&first, &drawn, Some(&store), &reads("Grain")).await;
+    assert_eq!(read.unwrap().read["aa"].words().count(), 1);
+    assert_eq!(unread(Some(&next), &drawn, Some(&store)), 0);
 }

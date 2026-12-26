@@ -21,12 +21,6 @@ const leftReasons: Record<string, Words> = {
     'この訳文の文字を描けるフォントがありません',
     '没有可绘制此译文字符的字体',
   ],
-  'the translation came out wrong in its picture': [
-    '그려 넣은 글자가 깨지거나 어색하게 나왔어요',
-    'Translated text did not look right in the picture',
-    '描き込んだ文字が崩れたり不自然になりました',
-    '绘制后的文字显示异常或有残缺',
-  ],
   'its letters have more colours than new ones could': [
     '글자마다 색이 다른 로고라 원본으로 두었어요',
     'Multicolor logo text, so the original was kept',
@@ -44,6 +38,12 @@ const leftReasons: Record<string, Words> = {
     'Translated text would be hard to read here',
     'ここに訳文を描くと読みにくくなります',
     '在此处绘制译文会难以看清',
+  ],
+  'a line that belongs to it stays as it was': [
+    '함께 있는 다른 줄을 바꾸지 못해 같이 원본으로 두었어요',
+    'Another line in the same block could not be replaced, so both stay original',
+    '同じまとまりの別の行を置き換えられないため、元のままにしました',
+    '同一段中的另一行无法替换，因此一并保留原文',
   ],
 };
 

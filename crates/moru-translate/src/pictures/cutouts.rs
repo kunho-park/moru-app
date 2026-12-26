@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use moru_picture::{Image, Piece, Reading, Role as Kind};
 use serde_json::{Map, Value};
 
-use super::{Reader, part, sheet};
+use super::{Reader, is_translated, part, sheet};
 use crate::prompt;
 
 impl Reader<'_> {
@@ -19,34 +19,29 @@ impl Reader<'_> {
         // picture first.
         let mut open: Vec<(usize, Vec<String>)> = Vec::new();
         for (at, piece) in reading.pieces.iter().enumerate() {
-            if piece.role == Kind::Words && piece.text.chars().any(char::is_alphabetic) {
+            if is_translated(piece) {
                 open.push((at, vec![piece.text.clone()]));
             }
         }
-        for line in sheet::LINES {
+        for look in sheet::LOOKS {
             if open.is_empty() {
                 break;
             }
             let pieces: Vec<&Piece> = open.iter().map(|(at, _)| &reading.pieces[*at]).collect();
             let mut seen = Vec::with_capacity(pieces.len());
-            for (count, sheet) in sheet::cutouts(image, &pieces, line) {
+            for (count, sheet) in sheet::cutouts(image, &pieces, look) {
                 seen.extend(self.cutouts(count, sheet).await?);
             }
             for ((at, read), seen) in open.iter_mut().zip(seen) {
-                // Letters are read better enlarged, figures in the whole
-                // picture, and a wrong year looks like a right one.
-                let holds = figures(&seen) == figures(&read[0]);
-                let same = read.iter().find(|read| letters(read) == letters(&seen));
-                if let Some(same) = same.filter(|_| holds) {
-                    // Signs, too, but where words and lines end shows in the
-                    // picture.
-                    let whole = words(&seen) == words(&read[0]);
-                    let first = letters(same) == letters(&read[0]);
-                    let text = if whole || !first { &seen } else { &read[0] };
-                    reading.pieces[*at].text = text.clone();
-                    read.clear();
-                } else {
-                    read.push(seen);
+                match confirmed(read, &seen) {
+                    Some(text) => {
+                        let piece = &mut reading.pieces[*at];
+                        piece.text = text;
+                        // Some models count degrees the other way round.
+                        piece.angle *= look.turn;
+                        read.clear();
+                    }
+                    None => read.push(seen),
                 }
             }
             open.retain(|(_, read)| !read.is_empty());
@@ -85,6 +80,46 @@ fn texts(answer: &Map<String, Value>, count: usize) -> Option<Vec<String>> {
         let text = |text: &str| text.replace("\\n", "\n").trim().to_owned();
         texts.map(text).collect()
     })
+}
+
+/// What a piece says when it was `read` that way before, the whole picture
+/// first, and is `seen` now; `None` while that is not sure.
+fn confirmed(read: &[String], seen: &str) -> Option<String> {
+    let first = &read[0];
+    if letters(seen).is_empty() {
+        return None;
+    }
+    // A sign too few makes another command.
+    if is_command(first) || is_command(seen) {
+        let same = read.iter().all(|read| signs(read) == signs(seen));
+        return (same && read.len() > 1).then(|| first.clone());
+    }
+    // Letters are read better enlarged, figures in the whole picture, and a
+    // wrong year looks like a right one.
+    let same = read.iter().find(|read| letters(read) == letters(seen));
+    let same = same.filter(|_| figures(first) == figures(seen))?;
+    // Signs are read better enlarged, too, but where words and lines end shows
+    // in the picture.
+    let whole = words(seen) == words(first) || letters(same) != letters(first);
+    Some(if whole {
+        seen.to_owned()
+    } else {
+        first.clone()
+    })
+}
+
+fn is_command(text: &str) -> bool {
+    let command = |word: &str| {
+        let name = word.strip_prefix('/');
+        name.is_some_and(|name| name.starts_with(char::is_alphabetic))
+    };
+    text.split_whitespace().any(command)
+}
+
+/// Everything there is to see in it.
+fn signs(text: &str) -> String {
+    let signs = text.chars().filter(|c| !c.is_whitespace());
+    signs.flat_map(char::to_lowercase).collect()
 }
 
 /// How many are in each line.

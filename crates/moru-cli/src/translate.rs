@@ -12,7 +12,6 @@ use moru_core::scanner::minecraft_version;
 use moru_core::world::{self, MapWay};
 use moru_runtime::pictures::{self, FontShelf};
 use moru_translate::job::now_ms;
-use moru_translate::pictures::Readings;
 use moru_translate::prompt::{SpeechLevel, TermStyle};
 use moru_translate::scope;
 use moru_translate::{
@@ -41,6 +40,10 @@ pub struct TranslateArgs {
     /// (default: the reviewing model).
     #[arg(long)]
     terms_model: Option<String>,
+    /// Who reads what is drawn into pictures, `provider/model` (default: the
+    /// first of the others that sees).
+    #[arg(long)]
+    pictures_model: Option<String>,
     /// How much of the finished translation is read over before the job is
     /// done: `off`, `flagged` (the lines a check doubts) or `full` (every
     /// sentence). A resumed job keeps its own.
@@ -158,6 +161,11 @@ fn new_job(args: &TranslateArgs, root: &Path) -> Result<JobDir, String> {
         curate_terms: true,
         term_questions: true,
         terms_model,
+        pictures_model: args
+            .pictures_model
+            .as_deref()
+            .map(|id| model_id(id, "--pictures-model"))
+            .transpose()?,
         review: args.review,
         review_model,
         ..JobOptions::default()
@@ -280,6 +288,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         pictures: Pictures {
             drawn: &drawn,
             store: Some(&pictures::readings_dir(&data)),
+            redraw: Some(&pictures::redraws(&data, args.run.fetches_nothing())),
         },
         pack: Some(&PackFacts::of(&scan)),
         again: false,
@@ -334,7 +343,7 @@ pub fn run(args: TranslateArgs) -> Result<ExitCode, String> {
         })),
         "map": copied,
         "map_pack": packed,
-        "pictures_unread": Readings::load(&job).map_or(0, |pictures| pictures.unread.len()),
+        "pictures_unread": pictures::left_alone(&job),
     });
     println!(
         "{}",

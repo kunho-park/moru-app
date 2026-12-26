@@ -43,7 +43,7 @@ impl Image {
 
     /// The part something is to be seen in: left, top, right and bottom, the
     /// last two not included.
-    fn seen(&self) -> [u32; 4] {
+    pub fn seen(&self) -> [u32; 4] {
         let mut seen = [self.width, self.height, 0, 0];
         for (y, row) in (0..).zip(self.pixels.chunks(self.width.max(1) as usize)) {
             let solid = |pixel: &[u8; 4]| pixel[3] > 0;

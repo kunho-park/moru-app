@@ -1,7 +1,7 @@
 //! Pictures as a model gets them: large enough that small letters can be
 //! read, on grey where they are see-through, and many on one numbered sheet.
 
-use moru_picture::Image;
+use moru_picture::{Image, Piece};
 
 /// Pictures on one sheet.
 pub(super) const PICTURES: usize = 20;
@@ -82,6 +82,102 @@ pub(super) fn alone(image: &Image) -> Vec<u8> {
     let mut sheet = Sheet::new(width, height);
     sheet.put(image, scale, (0, 0));
     sheet.png()
+}
+
+/// A picture and what became of it, numbered, the longer sides together.
+pub(super) fn both(old: &Image, new: &Image) -> Vec<u8> {
+    let wide = old.width > old.height;
+    let scale = Scale::into(old, if wide { LARGE } else { SMALL });
+    let (width, height) = scale.size(old);
+    let (across, down) = (width + GAP, height + LABEL + GAP);
+    let (columns, rows) = if wide { (1, 2) } else { (2, 1) };
+    let mut sheet = Sheet::new(columns * across, rows * down);
+    for (at, image) in (0u32..).zip([old, new]) {
+        let (left, top) = (at % columns * across, at / columns * down);
+        sheet.number(at + 1, (left, top));
+        sheet.put(image, scale, (left, top + LABEL));
+    }
+    sheet.png()
+}
+
+/// The widest a cut-out gets, and how high a line of it should be.
+const CUTOUT: f32 = 1000.0;
+const LINE: f32 = 48.0;
+/// How high a sheet of cut-outs gets: a model sees a longer one smaller.
+const SHEET: u32 = 1200;
+
+/// The lettering of `pieces` upright and enlarged, on as few sheets as hold
+/// them, and how many are on each. A later `look` shows more around them, at
+/// another size.
+pub(super) fn cutouts(image: &Image, pieces: &[&Piece], look: usize) -> Vec<(usize, Vec<u8>)> {
+    let cuts = pieces.iter().map(|piece| cut_out(image, piece, look));
+    let mut sheets: Vec<Vec<Image>> = Vec::new();
+    let mut left = 0;
+    for cut in cuts {
+        let height = cut.height + LABEL + GAP;
+        if height > left {
+            sheets.push(Vec::new());
+            left = SHEET;
+        }
+        left = left.saturating_sub(height);
+        sheets.last_mut().expect("there is one").push(cut);
+    }
+    let sheet = |cuts: &Vec<Image>| {
+        let width = cuts.iter().map(|cut| cut.width).max().unwrap_or(1);
+        let height = cuts.iter().map(|cut| cut.height + LABEL + GAP).sum();
+        let mut sheet = Sheet::new(width + GAP, height);
+        let mut top = 0;
+        for (number, cut) in (1u32..).zip(cuts) {
+            sheet.number(number, (0, top));
+            sheet.put(cut, Scale::Up(1), (0, top + LABEL));
+            top += cut.height + LABEL + GAP;
+        }
+        (cuts.len(), sheet.png())
+    };
+    sheets.iter().map(sheet).collect()
+}
+
+fn cut_out(image: &Image, piece: &Piece, look: usize) -> Image {
+    let [left, top, right, bottom] = piece.bounds;
+    let (across, down) = (image.width as f32 / 1000.0, image.height as f32 / 1000.0);
+    let line = (bottom - top) * down / piece.text.lines().count().max(1) as f32;
+    let around = 2.0 + line * 0.15 * (1 + look) as f32;
+    let width = ((right - left) * across + 2.0 * around).max(1.0);
+    let height = ((bottom - top) * down + 2.0 * around).max(1.0);
+    let wanted = LINE * (1.0 + 0.5 * look as f32) / line.max(1.0);
+    let scale = wanted.clamp(1.0, 8.0).min(CUTOUT / width);
+    let (sin, cos) = piece.angle.to_radians().sin_cos();
+    let middle = ((left + right) / 2.0 * across, (top + bottom) / 2.0 * down);
+    let size = |length: f32| (length * scale).round().max(1.0) as u32;
+    // Made smaller, a pixel is the average of several.
+    let each = (1.0 / scale).ceil().max(1.0) as u32;
+    let pixel = |x: f32, y: f32| {
+        let (dx, dy) = (x / scale - width / 2.0, y / scale - height / 2.0);
+        let x = (middle.0 + dx * cos + dy * sin).floor();
+        let y = (middle.1 - dx * sin + dy * cos).floor();
+        let inside = x >= 0.0 && y >= 0.0 && x < image.width as f32 && y < image.height as f32;
+        match inside {
+            true => on_grey(image.pixels[(y as u32 * image.width + x as u32) as usize]),
+            false => [GREY; 3],
+        }
+    };
+    let (columns, rows) = (size(width), size(height));
+    let mut pixels = Vec::with_capacity(columns as usize * rows as usize);
+    for (x, y) in (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))) {
+        let mut sum = [0u32; 3];
+        for (dx, dy) in (0..each).flat_map(|dy| (0..each).map(move |dx| (dx, dy))) {
+            let part = |at: u32, step: u32| at as f32 + (step as f32 + 0.5) / each as f32;
+            let colour = pixel(part(x, dx), part(y, dy));
+            (0..3).for_each(|c| sum[c] += u32::from(colour[c]));
+        }
+        let [r, g, b] = sum.map(|c| (c / (each * each)) as u8);
+        pixels.push([r, g, b, 255]);
+    }
+    Image {
+        width: columns,
+        height: rows,
+        pixels,
+    }
 }
 
 /// `images` with their numbers from 1, row by row.

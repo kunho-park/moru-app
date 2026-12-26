@@ -2,10 +2,13 @@
 //! read become rows like any other, and whoever delivers the job draws the
 //! translation into the picture ([`moru_picture::redraw`]).
 
+mod cutouts;
+mod proof;
 mod sheet;
 #[cfg(test)]
 mod tests;
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -25,6 +28,7 @@ use moru_picture::{Colour, Image, Piece, Reading, Role as Kind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::Role;
@@ -37,10 +41,13 @@ use crate::lane::{
 use crate::model::TranslationModel;
 use crate::prompt::{self, Messages};
 
+use proof::Proof;
+pub(crate) use proof::{ProofRun, prove};
+
 const FILE: &str = "pictures.json";
 /// Changes when pictures are read in another way, so that a job reads them
 /// again instead of taking an earlier one's word.
-const READ_BY: u32 = 1;
+const READ_BY: u32 = 2;
 /// With more pictures than this, sheets of them tell first which have words.
 pub(crate) const SHEET_FROM: usize = 10;
 pub(crate) const PICTURES_ON_SHEET: usize = sheet::PICTURES;
@@ -89,7 +96,19 @@ pub struct Read {
     pub shown: Vec<Shown>,
     #[serde(flatten)]
     pub reading: Reading,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Proof>,
 }
+
+/// Draws a job's pictures with their translation.
+pub trait Redraw: Send {
+    /// The picture `id` with what `texts` has for the keys of its rows, and
+    /// the keys of those that are not in it; `None` when it stays as it is.
+    fn redrawn(&mut self, id: &str, texts: &HashMap<&str, &str>) -> Option<(Image, Vec<String>)>;
+}
+
+/// Opens the pictures of a job with what was read in them.
+pub type OpenRedraw<'a> = &'a (dyn Fn(&JobDir, Readings) -> Result<Box<dyn Redraw>, String> + Sync);
 
 /// What was read in a job's pictures, by their ids. One without words is in
 /// here too, so nobody looks at it again.
@@ -121,7 +140,20 @@ impl Read {
             place: drawn.place.clone(),
             shown: drawn.shown.clone(),
             reading,
+            proof: None,
         }
+    }
+
+    /// Whether these `texts` came out wrong when they were drawn into it, so
+    /// that it stays as it is.
+    pub fn spoiled_by(&self, texts: &[Option<&str>]) -> bool {
+        self.proof
+            .as_ref()
+            .is_some_and(|proof| proof.refuses(texts))
+    }
+
+    fn is_spoiled(&self) -> bool {
+        self.proof.as_ref().is_some_and(Proof::is_bad)
     }
 
     /// The key of the row that has the piece at `at`. It ends in no number:
@@ -198,12 +230,19 @@ impl Read {
         };
         format!(
             "Lettering in one picture{what} {place}. The translation is drawn in its place, \
-             so keep it as short as the room for it"
+             so keep it as short as the room for it. What a film, a game, a shop or a company \
+             is called keeps its sound or stays as it is, whatever it means"
         )
     }
 }
 
 impl Readings {
+    /// Those whose translation came out wrong when it was drawn into them.
+    pub fn spoiled(&self) -> impl Iterator<Item = (&str, &Read)> {
+        let read = self.read.iter().map(|(id, read)| (id.as_str(), read));
+        read.filter(|(_, read)| read.is_spoiled())
+    }
+
     /// The job's own; none before its pictures were read.
     pub fn load(job: &JobDir) -> Result<Readings, JobError> {
         let path = job.dir.join(FILE);
@@ -254,15 +293,105 @@ impl Readings {
 }
 
 /// How many pictures a run would have to read: neither the job nor an
-/// earlier one did.
+/// earlier one did, or what it drew came out wrong.
 pub fn unread(job: Option<&JobDir>, drawn: &[Drawn], store: Option<&Path>) -> usize {
     let known = job.and_then(|job| Readings::load(job).ok());
     let known = known.unwrap_or_default();
-    drawn
-        .iter()
-        .filter(|drawn| !known.read.contains_key(&drawn.id))
-        .filter(|drawn| kept(store, &drawn.id).is_none())
-        .count()
+    let open = |drawn: &&Drawn| match known.read.get(&drawn.id) {
+        Some(read) => read.is_spoiled(),
+        None => kept(store, &drawn.id).is_none(),
+    };
+    drawn.iter().filter(open).count()
+}
+
+/// Pictures that are one but for clear margins: a map hangs the same poster
+/// into frames of another size. The first is read, and the others go by it.
+struct Same<'d> {
+    first: &'d Drawn,
+    /// Where it is in its image.
+    at: [u32; 2],
+    others: Vec<(&'d Drawn, [u32; 2])>,
+}
+
+impl<'d> Same<'d> {
+    /// `drawn` as one or several of it.
+    fn group(drawn: &[&'d Drawn]) -> Vec<Same<'d>> {
+        let mut in_file: HashMap<&str, usize> = HashMap::new();
+        for &one in drawn {
+            *in_file.entry(&one.file).or_default() += 1;
+        }
+        let mut same: Vec<Same<'d>> = Vec::with_capacity(drawn.len());
+        let mut seen = HashMap::new();
+        for &one in drawn {
+            let mut at = [0; 2];
+            // The rows of a pack's pictures are each file's own.
+            if in_file[one.file.as_str()] > 1 {
+                let image = (one.image)();
+                let [left, top, right, bottom] = image.seen();
+                if left < right {
+                    at = [left, top];
+                    let mut hash = Sha256::new();
+                    for y in top..bottom {
+                        let row = (y * image.width) as usize;
+                        let row = &image.pixels[row..][left as usize..right as usize];
+                        hash.update(row.as_flattened());
+                    }
+                    let content = (&one.file, right - left, hash.finalize());
+                    match seen.entry(content) {
+                        Entry::Occupied(first) => {
+                            let first: &mut Same<'d> = &mut same[*first.get()];
+                            first.others.push((one, at));
+                            continue;
+                        }
+                        Entry::Vacant(place) => {
+                            place.insert(same.len());
+                        }
+                    }
+                }
+            }
+            same.push(Same {
+                first: one,
+                at,
+                others: Vec::new(),
+            });
+        }
+        same
+    }
+
+    fn count(&self) -> usize {
+        1 + self.others.len()
+    }
+
+    fn all(&self) -> impl Iterator<Item = &'d Drawn> {
+        std::iter::once(self.first).chain(self.others.iter().map(|(other, _)| *other))
+    }
+
+    /// Give each what was read in the first. They share their rows, so all of
+    /// them get the same translation.
+    fn take(&self, reading: Reading, readings: &mut Readings) {
+        for (other, at) in &self.others {
+            let read = Read {
+                key: self.first.key.clone(),
+                ..Read::of(other, self.moved(&reading, other, *at))
+            };
+            readings.read.insert(other.id.clone(), read);
+        }
+        let read = Read::of(self.first, reading);
+        readings.read.insert(self.first.id.clone(), read);
+    }
+
+    fn moved(&self, reading: &Reading, other: &Drawn, at: [u32; 2]) -> Reading {
+        let side = |n: usize, drawn: &Drawn| [drawn.width, drawn.height][n % 2] as f32;
+        let mut moved = reading.clone();
+        for piece in &mut moved.pieces {
+            for (n, end) in piece.bounds.iter_mut().enumerate() {
+                let pixels = *end * side(n, self.first) / 1000.0;
+                let pixels = pixels - self.at[n % 2] as f32 + at[n % 2] as f32;
+                *end = pixels * 1000.0 / side(n, other);
+            }
+        }
+        moved
+    }
 }
 
 /// What reading a job's pictures uses besides the job.
@@ -277,33 +406,33 @@ pub(crate) struct PicturesRun<'a> {
     pub transport: &'a TransportPolicy,
 }
 
-/// Read the pictures nobody read yet, and keep with the job what is in all of
-/// them. One that can't be read stays as it is: a picture never fails a job.
-/// `Err` when the provider or the budget ended the run; what was read until
-/// then is kept.
+/// Read the pictures nobody read yet, and those whose translation came out
+/// wrong, and keep with the job what is in all of them. One that can't be
+/// read stays as it is: a picture never fails a job. `Err` when the provider
+/// or the budget ended the run; what was read until then is kept.
 pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings, Pause> {
     let mut readings = Readings::load(job).unwrap_or_default();
     let before = readings.clone();
-    let mut left: Vec<&Drawn> = Vec::new();
-    for drawn in run.drawn {
-        if readings.read.contains_key(&drawn.id) {
-            continue;
-        }
-        match kept(run.store, &drawn.id) {
-            Some(reading) => {
-                let read = Read::of(drawn, reading);
-                readings.read.insert(drawn.id.clone(), read);
-            }
-            None => left.push(drawn),
-        }
-    }
+    readings.read.retain(|_, read| !read.is_spoiled());
+    let open: Vec<&Drawn> = run
+        .drawn
+        .iter()
+        .copied()
+        .filter(|drawn| !readings.read.contains_key(&drawn.id))
+        .collect();
+    let mut left = Same::group(&open);
+    left.retain(|same| {
+        let kept = kept(run.store, &same.first.id);
+        kept.map(|reading| same.take(reading, &mut readings))
+            .is_none()
+    });
     let model = run.models.iter().find(|model| model.sees());
     let pause = match model {
         Some(model) if !left.is_empty() => {
             let caller = Caller::new(
                 job,
                 *model,
-                Role::Terms,
+                Role::Pictures,
                 run.control,
                 run.events,
                 run.transport,
@@ -322,6 +451,12 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
         }
         _ => None,
     };
+    // One nobody could read again keeps what was read before.
+    for (id, read) in &before.read {
+        if !readings.read.contains_key(id) {
+            readings.read.insert(id.clone(), read.clone());
+        }
+    }
     let order: HashMap<&str, usize> = run
         .drawn
         .iter()
@@ -333,6 +468,7 @@ pub(crate) async fn read(job: &JobDir, run: PicturesRun<'_>) -> Result<Readings,
         .sort_by_key(|id, _| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
     readings.unread = left
         .iter()
+        .flat_map(Same::all)
         .filter(|drawn| !readings.read.contains_key(&drawn.id))
         .map(|drawn| drawn.id.clone())
         .collect();
@@ -382,29 +518,31 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    async fn read(&self, left: &[&Drawn], readings: &mut Readings) {
+    async fn read(&self, left: &[Same<'_>], readings: &mut Readings) {
+        let total = left.iter().map(Same::count).sum();
         let tell = |done: usize| {
             (self.run.events)(&LaneEvent::Stage {
                 stage: Stage::Pictures,
                 done,
-                total: left.len(),
+                total,
             });
         };
         tell(0);
         let mut done = 0;
-        let mut take = |drawn: &Drawn, reading: Reading| {
-            keep(self.run.store, &drawn.id, &reading);
-            let read = Read::of(drawn, reading);
-            readings.read.insert(drawn.id.clone(), read);
+        let mut take = |same: &Same<'_>, reading: Reading| {
+            keep(self.run.store, &same.first.id, &reading);
+            same.take(reading, readings);
         };
-        let mut with_words = left.to_vec();
+        let mut with_words: Vec<&Same<'_>> = left.iter().collect();
         if left.len() > SHEET_FROM {
-            let plain = self.without_words(left).await;
-            with_words.retain(|drawn| !plain.contains(drawn.id.as_str()));
-            for drawn in left.iter().filter(|d| plain.contains(d.id.as_str())) {
-                take(drawn, Reading::default());
+            let first: Vec<&Drawn> = left.iter().map(|same| same.first).collect();
+            let plain = self.without_words(&first).await;
+            let is_plain = |same: &Same<'_>| plain.contains(same.first.id.as_str());
+            with_words.retain(|same| !is_plain(same));
+            for same in left.iter().filter(|same| is_plain(same)) {
+                take(same, Reading::default());
+                done += same.count();
             }
-            done += plain.len();
             tell(done);
         }
         let at_once = self.caller.limiter.maximum();
@@ -414,17 +552,17 @@ impl Reader<'_> {
             while running.len() < at_once
                 && !self.run.control.is_stopping()
                 && !self.given_up.is_cancelled()
-                && let Some((at, drawn)) = queue.next()
+                && let Some((at, same)) = queue.next()
             {
-                running.push(async move { (drawn, self.picture(at as u64, drawn).await) });
+                running.push(async move { (same, self.picture(at as u64, same.first).await) });
             }
-            let Some((drawn, reading)) = running.next().await else {
+            let Some((same, reading)) = running.next().await else {
                 return;
             };
             if let Some(reading) = reading {
-                take(drawn, reading);
+                take(same, reading);
             }
-            done += 1;
+            done += same.count();
             tell(done);
         }
     }
@@ -514,6 +652,10 @@ impl Reader<'_> {
                 break;
             }
         }
+        let best = match best {
+            Some((_, reading)) => self.agreed(&image, reading).await,
+            None => None,
+        };
         let status = match &best {
             Some(_) => WorkerStatus::Success,
             None if self.run.control.is_stopping() => WorkerStatus::Cancelled,
@@ -525,7 +667,7 @@ impl Reader<'_> {
             reason: (status == WorkerStatus::Error).then_some(WorkerFailure::Output),
             samples: Vec::new(),
         });
-        best.map(|(_, reading)| reading)
+        best
     }
 }
 

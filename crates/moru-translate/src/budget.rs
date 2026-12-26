@@ -312,9 +312,10 @@ impl Budget {
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Translate,
-    /// What is drawn into pictures, the brief, the vocabulary and the
-    /// questions about it.
+    /// The brief, the vocabulary and the questions about it.
     Terms,
+    /// Reading what is drawn into pictures, and looking at the new ones.
+    Pictures,
     /// Reading the translation over, and redoing what was refused.
     Review,
     /// Settling what reviewers disagree on.

@@ -8,7 +8,7 @@ A Minecraft map or modpack is translated from {source} into {target}. The letter
 - "role": `words` for whatever a player should read in {target}: notices, headings, labels, slogans, and what shops, films and products made up for the game are called. `title` for the logo of the map or pack itself, of another real game or map. `name` for the name of a real person, team or brand. `code` for a command, an address or a file. `number` for figures alone.
 - "face": `pixel`, `sans`, `condensed`, `rounded`, `serif`, `blackletter`, `hand` (thin handwriting), `brush` or `block` (fat letters of a game or a poster).
 - "weight": `regular`, `bold` or `black`.
-- "color": the letters' own colour, where most of them have it. "outline": the colour of a line around them, or null. "depth": the colour of their shadow or side, or null.
+- "color": the letters' own colour, where most of them have it. "outline": the colour of a thin line around them, or null. "depth": the colour of their shadow or side, or null. A label, ribbon, button or box the letters stand on is neither.
 
 Leave out drawings, faces, QR codes and marks that are no letters, and lettering nobody can read. A picture without any has no pieces.
 

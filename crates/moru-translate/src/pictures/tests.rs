@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::job::{JobOptions, JobRecord, JobState, PauseReason, UsageTotals};
-use crate::model::{Reply, ScriptedModel};
+use crate::model::{Outcome, Reply, ScriptedModel};
 use crate::prompt::Messages;
 
 /// Where the letters of a picture are, in its pixels.
@@ -24,11 +24,15 @@ fn picture(id: &str, words: bool) -> Drawn {
         true => [0, 0, 0, 255],
         false => [255; 4],
     });
-    let image = Image {
+    let mut image = Image {
         width,
         height,
         pixels: pixels.collect(),
     };
+    // No two are the same picture.
+    for (pixel, letter) in image.pixels.iter_mut().zip(id.bytes()) {
+        *pixel = [255, 255, letter, 255];
+    }
     Drawn {
         id: id.into(),
         file: PICTURES.into(),
@@ -95,8 +99,47 @@ async fn look(
     read(job, run).await
 }
 
+/// Reads pictures as `answer` says, and their words cut out the same way.
 fn eye(answer: impl Fn(&Messages) -> Reply + Send + Sync + 'static) -> ScriptedModel {
-    ScriptedModel::new("test/eye", answer).seeing()
+    let last = Mutex::new(Vec::new());
+    ScriptedModel::new("test/eye", move |messages: &Messages| {
+        if !messages.user.ends_with(" cut-outs.") {
+            let reply = answer(messages);
+            if let Some(words) = words_of(&reply) {
+                *last.lock().unwrap() = words;
+            }
+            return reply;
+        }
+        let words = last.lock().unwrap();
+        let words = words.iter().enumerate();
+        let words: Map<String, Value> = words
+            .map(|(at, text)| ((at + 1).to_string(), json!(text)))
+            .collect();
+        Reply::text(Value::Object(words).to_string())
+    })
+    .seeing()
+}
+
+fn words_of(reply: &Reply) -> Option<Vec<String>> {
+    let Outcome::Text(answer) = &reply.outcome else {
+        return None;
+    };
+    let answer: Value = serde_json::from_str(answer).ok()?;
+    let pieces = answer.get("pieces")?.as_array()?.iter();
+    let words = pieces.filter(|piece| piece["role"] == "words");
+    Some(
+        words
+            .map(|piece| piece["text"].as_str().unwrap().to_owned())
+            .collect(),
+    )
+}
+
+/// What a model was asked about whole pictures, not about cut-outs.
+fn looks_at(model: &ScriptedModel) -> usize {
+    let requests = model.requests().into_iter();
+    let cutouts =
+        |request: &moru_llm::Request| format!("{:?}", request.messages).contains(" cut-outs.");
+    requests.filter(|request| !cutouts(request)).count()
 }
 
 #[tokio::test]
@@ -248,7 +291,7 @@ async fn an_answer_that_is_no_reading_is_asked_for_once_more() {
         (read.read.len(), &read.unread[..]),
         (0, &["aa".to_owned()][..])
     );
-    assert_eq!(nothing.requests().len(), 2);
+    assert_eq!(looks_at(&nothing), 2);
     let read = look(&mute, &[picture("aa", true)], None, &eye(|_| answer(&[])))
         .await
         .unwrap();
@@ -265,6 +308,194 @@ async fn a_model_that_reads_only_text_leaves_the_pictures() {
         .unwrap();
     assert_eq!(read.unread, ["aa"]);
     assert!(read.files("en_us", "ko_kr").is_empty());
+}
+
+/// `picture` hung into a frame that is wider by clear cells on both sides.
+fn framed(id: &str, inner: &Drawn) -> Drawn {
+    let image = (inner.image)();
+    let width = image.width + 64;
+    let clear = std::iter::repeat_n([0; 4], 32);
+    let rows = image.pixels.chunks(image.width as usize);
+    let image = Image {
+        width,
+        height: image.height,
+        pixels: rows
+            .flat_map(|row| {
+                clear
+                    .clone()
+                    .chain(row.iter().copied())
+                    .chain(clear.clone())
+            })
+            .collect(),
+    };
+    Drawn {
+        id: id.into(),
+        key: id.into(),
+        width,
+        image: Arc::new(move || image.clone()),
+        ..inner.clone()
+    }
+}
+
+#[tokio::test]
+async fn the_same_picture_in_two_frames_is_read_and_translated_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("pictures");
+    let first = picture("aa", true);
+    let drawn = [first.clone(), framed("bb", &first), picture("cc", false)];
+    let model = eye(|_| answer(&[piece("Grain", thousandths())]));
+    let same = job(dir.path(), "same");
+    let read = look(&same, &drawn, Some(&store), &model).await.unwrap();
+    // The third has no letters where the answer says, and is asked about twice.
+    assert_eq!(looks_at(&model), 1 + 2);
+    assert_eq!(read.read.keys().collect::<Vec<_>>(), ["aa", "bb", "cc"]);
+
+    let [file] = &read.files("en_us", "ko_kr")[..] else {
+        panic!("one list of rows");
+    };
+    assert_eq!(file.source.keys().collect::<Vec<_>>(), ["aa.0_text"]);
+    let pixels = |id: &str| -> Vec<f32> {
+        let read = &read.read[id];
+        let [left, top, right, bottom] = read.reading.pieces[0].bounds;
+        let (x, y) = (read.width as f32 / 1000.0, read.height as f32 / 1000.0);
+        vec![left * x, top * y, right * x, bottom * y]
+    };
+    for ((a, b), moved) in pixels("aa")
+        .iter()
+        .zip(pixels("bb"))
+        .zip([32.0, 0.0, 32.0, 0.0])
+    {
+        assert!((a + moved - b).abs() < 0.01, "{a} {b}");
+    }
+
+    // A job that takes the reading from an earlier one shares it as well.
+    let silent = eye(|_| panic!("it was read before"));
+    let next = job(dir.path(), "next");
+    let again = look(&next, &drawn, Some(&store), &silent).await.unwrap();
+    assert_eq!(again, read);
+}
+
+/// Draws a grey bar for the letters of the pictures in `job`, and says which.
+struct Bars(Vec<Drawn>, Arc<Mutex<Vec<String>>>);
+
+impl Redraw for Bars {
+    fn redrawn(&mut self, id: &str, texts: &HashMap<&str, &str>) -> Option<(Image, Vec<String>)> {
+        let text = texts.get(format!("{id}.0_text").as_str())?;
+        self.1.lock().unwrap().push(format!("{id}: {text}"));
+        let mut image = (self.0.iter().find(|drawn| drawn.id == id)?.image)();
+        image.pixels[..100].fill([99, 99, 99, 255]);
+        Some((image, vec![format!("{id}.1_text")]))
+    }
+}
+
+/// The readings of `job` after its new pictures were looked at, and which
+/// were drawn for that.
+async fn proven(
+    job: &JobDir,
+    drawn: &[Drawn],
+    store: Option<&Path>,
+    texts: &[(&str, &str)],
+    model: &ScriptedModel,
+) -> (Readings, Vec<String>) {
+    let (control, transport) = (JobControl::new(), TransportPolicy::default());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let open = |_: &JobDir, _: Readings| -> Result<Box<dyn Redraw>, String> {
+        Ok(Box::new(Bars(drawn.to_vec(), log.clone())))
+    };
+    let run = ProofRun {
+        drawn,
+        store,
+        open: &open,
+        models: &[model],
+        control: &control,
+        events: &|_| {},
+        transport: &transport,
+    };
+    let texts = texts.iter().copied().collect();
+    prove(job, run, Readings::load(job).unwrap(), &texts).await;
+    let log = log.lock().unwrap().clone();
+    (Readings::load(job).unwrap(), log)
+}
+
+#[tokio::test]
+async fn a_picture_that_came_out_wrong_stays_and_is_read_anew_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("pictures");
+    let drawn = ["aa", "bb", "cc"].map(|id| picture(id, true));
+    let job = job(dir.path(), "proof");
+    // The second piece is one the drawing leaves out.
+    let [left, top, right, bottom] = thousandths();
+    let middle = left + (right - left) * 0.513;
+    let two = [
+        piece("Grain", [left, top, middle, bottom]),
+        piece("Grain", [middle, top, right, bottom]),
+    ];
+    let reader = eye(move |_| answer(&two));
+    look(&job, &drawn, Some(&store), &reader).await.unwrap();
+
+    let texts = [
+        ("aa.0_text", "곡식"),
+        ("aa.1_text", "안 그려진 말"),
+        ("bb.0_text", "낟알"),
+    ];
+    let asked = Arc::new(Mutex::new(0));
+    let count = asked.clone();
+    let looks = eye(move |messages| {
+        assert_eq!(
+            messages.user,
+            "A picture on the walls of the map \"Mill\". Replaced: \"Grain\"."
+        );
+        *count.lock().unwrap() += 1;
+        Reply::text(r#"{"reads": ["곡식"], "left": [], "lost": []}"#)
+    });
+    let (read, log) = proven(&job, &drawn, Some(&store), &texts, &looks).await;
+    assert_eq!(log, ["aa: 곡식", "bb: 낟알"]);
+    let spoiled =
+        |read: &Readings| -> Vec<String> { read.spoiled().map(|(id, _)| id.to_owned()).collect() };
+    assert_eq!(spoiled(&read), ["bb"]);
+    // Only with the text it was looked at with.
+    let bb = &read.read["bb"];
+    assert_eq!(bb.reading.pieces.len(), 2);
+    assert!(bb.spoiled_by(&[Some("낟알"), None]) && !bb.spoiled_by(&[Some("곡식"), None]));
+    // What is known is not looked at again.
+    let (again, log) = proven(&job, &drawn, Some(&store), &texts, &looks).await;
+    assert_eq!((again, log.len()), (read, 0));
+    assert_eq!(*asked.lock().unwrap(), 2);
+
+    // The next run reads that one again, and nothing else.
+    assert_eq!(unread(Some(&job), &drawn, Some(&store)), 1);
+    let reader = eye(|_| answer(&[piece("Grains", thousandths())]));
+    let read = look(&job, &drawn, Some(&store), &reader).await.unwrap();
+    assert_eq!(looks_at(&reader), 1);
+    assert_eq!(read.read["bb"].reading.pieces[0].text, "Grains");
+    assert_eq!(read.read.keys().collect::<Vec<_>>(), ["aa", "bb", "cc"]);
+    assert!(spoiled(&read).is_empty());
+}
+
+#[tokio::test]
+async fn a_look_that_tells_nothing_spoils_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let drawn = [picture("aa", true)];
+    let texts = [("aa.0_text", "곡식")];
+    let answers = [
+        Reply::text("It looks fine."),
+        Reply::error(Some(400), "image input is not supported"),
+        Reply::error(
+            Some(429),
+            "insufficient_quota: You exceeded your current quota",
+        ),
+    ];
+    for (n, reply) in answers.into_iter().enumerate() {
+        let job = job(dir.path(), &format!("mute-{n}"));
+        let reader = eye(|_| answer(&[piece("Grain", thousandths())]));
+        let read = look(&job, &drawn, None, &reader).await.unwrap();
+        let mute = eye(move |_| reply.clone());
+        assert_eq!(proven(&job, &drawn, None, &texts, &mute).await.0, read);
+    }
+    // A model that reads only words isn't asked.
+    let job = job(dir.path(), "mute-0");
+    let blind = ScriptedModel::new("test/blind", |_| panic!("it can't see"));
+    proven(&job, &drawn, None, &texts, &blind).await;
 }
 
 #[tokio::test]
@@ -286,7 +517,7 @@ async fn sheets_tell_which_of_many_pictures_have_words() {
     assert!(order.is_sorted());
     // Three sheets, the pictures two of them name, and all five of the one
     // nobody could read: a piece that is not there is asked about twice.
-    assert_eq!(model.requests().len(), 3 + 4 + (1 + 4 * 2));
+    assert_eq!(looks_at(&model), 3 + 4 + (1 + 4 * 2));
     let words = read
         .read
         .values()
@@ -336,7 +567,7 @@ async fn a_server_that_takes_no_pictures_is_asked_a_few_times_and_the_job_goes_o
         let read = look(&job, &drawn, None, &model).await;
         let read = read.unwrap_or_else(|pause| panic!("{said}: {pause:?}"));
         assert_eq!((read.read.len(), read.unread.len()), (0, 9), "{said}");
-        let asked = model.requests().len();
+        let asked = looks_at(&model);
         assert!(
             (GIVE_UP_AFTER..=GIVE_UP_AFTER + 1).contains(&asked),
             "{said}: {asked}"
@@ -362,4 +593,54 @@ async fn pictures_that_say_nothing_do_not_end_the_reading_of_the_others() {
     });
     let read = look(&job, &drawn, None, &model).await.unwrap();
     assert_eq!((read.read.len(), read.unread.len()), (3, 6));
+}
+
+/// The words that stay of a picture that says `drawn`, when its cut-outs are
+/// read as `looks`, one after the other.
+async fn agreed(drawn: &str, looks: &[&str]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(dir.path(), "agreed");
+    let mut looks: Vec<String> = looks.iter().rev().map(|look| (*look).to_owned()).collect();
+    let first = answer(&[piece(drawn, thousandths())]);
+    let looks = Mutex::new(std::mem::take(&mut looks));
+    let model = ScriptedModel::new("test/eye", move |messages: &Messages| {
+        match messages.user.as_str() {
+            "1 cut-outs." => {
+                let look = looks.lock().unwrap().pop().expect("no more looks");
+                Reply::text(json!({"1": look}).to_string())
+            }
+            _ => first.clone(),
+        }
+    })
+    .seeing();
+    let read = look(&job, &[picture("aa", true)], None, &model)
+        .await
+        .unwrap();
+    let pieces = &read.read["aa"].reading.pieces;
+    pieces.iter().map(|piece| piece.text.clone()).collect()
+}
+
+#[tokio::test]
+async fn only_what_two_looks_agree_on_is_translated() {
+    // Signs are read better in the cut-out, and the lines are the picture's.
+    assert_eq!(
+        agreed("RESETLEVEL now", &["RESET:LEVEL now"]).await,
+        ["RESET:LEVEL now"]
+    );
+    assert_eq!(agreed("Kill\nDill", &["Kill Dill"]).await, ["Kill\nDill"]);
+    // Two against one, whichever it is.
+    assert_eq!(
+        agreed("Kell Dell", &["Kill Dill", "KILL DILL"]).await,
+        ["KILL DILL"]
+    );
+    assert_eq!(
+        agreed("Kill Dill", &["Kell Dill", "Kill Dill"]).await,
+        ["Kill Dill"]
+    );
+    // Three readings are none.
+    assert!(
+        agreed("Kell Dell", &["Kill Dell", "Kill Dill"])
+            .await
+            .is_empty()
+    );
 }

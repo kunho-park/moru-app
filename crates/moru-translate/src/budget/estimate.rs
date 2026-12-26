@@ -457,6 +457,10 @@ const DRAWN_TOKENS: f64 = 9.0;
 /// back about it.
 const PICTURE_PROMPT: f64 = 2_300.0;
 const PICTURE_ANSWER: f64 = 500.0;
+/// The same for its words cut out, and for the look at it with their
+/// translation in it.
+const CUTOUTS_ANSWER: f64 = 120.0;
+const PROOF_ANSWER: f64 = 150.0;
 
 /// Pictures that are looked at one by one.
 fn looked_at(pictures: usize) -> f64 {
@@ -547,10 +551,10 @@ pub fn estimate(
         let looked = looked_at(work.pictures);
         add(
             Stage::Pictures,
-            Role::Terms,
-            sheets + looked,
-            (sheets + looked) * PICTURE_PROMPT,
-            looked * PICTURE_ANSWER + sheets * ROW,
+            Role::Pictures,
+            sheets + looked * 3.0,
+            (sheets + looked * 3.0) * PICTURE_PROMPT,
+            looked * (PICTURE_ANSWER + CUTOUTS_ANSWER + PROOF_ANSWER) + sheets * ROW,
         );
     }
     let work = &work.with_drawn();
@@ -699,7 +703,7 @@ impl Role {
         match self {
             // A full batch of 8,000 characters at up to a token each, with
             // its glossary.
-            Role::Translate => 16_000,
+            Role::Translate | Role::Pictures => 16_000,
             Role::Terms => 20_000,
             Role::Review | Role::Merge => 24_000,
         }

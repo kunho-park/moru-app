@@ -304,6 +304,12 @@ pub struct JobOptions {
     /// The term model's own, when it is not the translation model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terms_fallbacks: Vec<Fallback>,
+    /// Who reads what is drawn into pictures, `provider/model`, when it is
+    /// not the term model, with its reasoning level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures_effort: Option<Effort>,
     /// Slow mode ([`crate::slow`]): the lane's calls go to the provider's
     /// batch endpoint at the batch price. A route without one translates
     /// as usual.
@@ -380,6 +386,8 @@ impl Default for JobOptions {
             terms_effort: None,
             fallbacks: Vec::new(),
             terms_fallbacks: Vec::new(),
+            pictures_model: None,
+            pictures_effort: None,
             slow: false,
             scope: None,
             left_out: LeftOut::default(),

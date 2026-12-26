@@ -786,7 +786,8 @@ fn spent_by_role(
         .map(|(role, model, usage)| {
             let role = match role {
                 Role::Translate => StatsRole::Translate,
-                Role::Terms => StatsRole::Terms,
+                // The site knows no reader of pictures.
+                Role::Terms | Role::Pictures => StatsRole::Terms,
                 Role::Review => StatsRole::Review,
                 Role::Merge => StatsRole::ReviewMerge,
             };

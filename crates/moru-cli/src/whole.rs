@@ -79,6 +79,7 @@ struct Models {
     terms: Option<Box<dyn TranslationModel>>,
     reviewer: Option<Box<dyn TranslationModel>>,
     merger: Option<Box<dyn TranslationModel>>,
+    pictures: Option<Box<dyn TranslationModel>>,
     /// The providers that answer, and the sign-ins they use.
     providers: BTreeSet<String>,
     store: Option<moru_llm::AuthStore>,
@@ -149,11 +150,14 @@ fn models(record: &JobRecord, mock: Option<&Path>) -> Result<Models, String> {
     let terms = options.terms_model.as_ref().map(&mut model).transpose()?;
     let reviewer = options.review_model.as_ref().map(&mut model).transpose()?;
     let merger = options.merge_model.as_ref().map(&mut model).transpose()?;
+    let pictures = options.pictures_model.as_ref();
+    let pictures = pictures.map(&mut model).transpose()?;
     Ok(Models {
         translator,
         terms,
         reviewer,
         merger,
+        pictures,
         providers,
         store,
     })
@@ -183,7 +187,7 @@ pub fn expect(job: &JobDir, inputs: &Inputs<'_>) -> Result<Estimate, String> {
         inputs.again,
     )
     .map_err(|e| e.to_string())?;
-    let Pictures { drawn, store } = inputs.pictures;
+    let Pictures { drawn, store, .. } = inputs.pictures;
     work.pictures = moru_translate::pictures::unread(Some(job), drawn, store);
     let options = &job.record.options;
     let of = |own: &Option<String>| own.clone().unwrap_or_else(|| job.record.model.clone());
@@ -191,6 +195,10 @@ pub fn expect(job: &JobDir, inputs: &Inputs<'_>) -> Result<Estimate, String> {
         let id = match role {
             Role::Translate => job.record.model.clone(),
             Role::Terms => of(&options.terms_model),
+            Role::Pictures => options
+                .pictures_model
+                .clone()
+                .unwrap_or_else(|| of(&options.terms_model)),
             Role::Review => of(&options.review_model),
             Role::Merge => options
                 .merge_model
@@ -262,6 +270,7 @@ pub fn run(job: &mut JobDir, inputs: &Inputs<'_>, args: &RunArgs) -> Result<Lane
         terms: models.terms.as_deref(),
         reviewer: models.reviewer.as_deref(),
         merger: models.merger.as_deref(),
+        pictures: models.pictures.as_deref(),
     };
     let outcome = runtime
         .block_on(run_whole_job(job, whole, crew))

@@ -152,7 +152,7 @@ const words = {
   startCounting: ['계산 중…', 'Counting…', '計算中…', '统计中…'],
   startStarting: ['시작 중…', 'Starting…', '開始中…', '启动中…'],
   factKept: ['이전 번역 유지 {n}줄', 'Kept from before · {n}', '前の翻訳を維持 {n} 行', '保留旧译文 {n} 行'],
-  factRemembered: ['번역 메모리에서 {n}줄', 'From translation memory · {n}', '翻訳メモリから {n} 行', '来自翻译记忆库 {n} 行'],
+  factRemembered: ['전에 번역한 {n}줄은 무료', '{n} {n|line|lines} translated before · free', '前に翻訳した {n} 行は無料', '之前译过的 {n} 行免费'],
   factExisting: ['이미 번역됨 {n}줄', 'Already translated · {n}', '翻訳済み {n} 行', '已有译文 {n} 行'],
   factLeftOutMods: ['라이브러리 {mods}개 제외 ({lines}줄)', '{mods} library {mods|mod|mods} skipped ({lines})', 'ライブラリ {mods} 件除外 ({lines} 行)', '排除 {mods} 个前置模组 ({lines} 行)'],
   factLeftOutLines: ['제외 {lines}줄', 'Left out · {lines}', '除外 {lines} 行', '已排除 {lines} 行'],

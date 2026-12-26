@@ -186,8 +186,10 @@ vanilla_button {
             ("element[0].label.text", "Open the atlas"),
             ("element[0].hoverlabel", "Show the atlas"),
             ("element[1].source", "Welcome"),
-            ("element[1].source.part[1]", "Watch for"),
-            ("element[1].source.part[2]", "danger"),
+            (
+                "element[1].source.part[1]",
+                "Watch for <md-keep raw=\"**\"/>danger<md-keep raw=\"**\"/>",
+            ),
             ("element[1].source.link[0]", "Wiki"),
             ("element[1].source.part[3]", "Ready with"),
             ("vanilla_button[0].label", "View mods"),
@@ -196,7 +198,10 @@ vanilla_button {
     let translated = edits(&[
         ("element[0].label.text", "\"지도\" 열기"),
         ("element[1].source", "환영합니다"),
-        ("element[1].source.part[2]", "위험"),
+        (
+            "element[1].source.part[1]",
+            "<md-keep raw=\"**\"/>위험<md-keep raw=\"**\"/>을 조심하세요",
+        ),
         ("element[1].source.link[0]", "위키"),
         ("element[1].source.part[3]", "준비 완료"),
         ("vanilla_button[0].label", "모드 보기"),
@@ -204,7 +209,7 @@ vanilla_button {
     let expected = original
         .replace("Open the atlas", r#"\"지도\" 열기"#)
         .replace("# Welcome", "# 환영합니다")
-        .replace("**danger**", "**위험**")
+        .replace("Watch for **danger**", "**위험**을 조심하세요")
         .replace("[Wiki]", "[위키]")
         .replace("Ready with", "준비 완료")
         .replace("View mods", "모드 보기");
@@ -313,10 +318,10 @@ fn the_words_of_a_link_are_read_and_its_address_and_pictures_are_not() {
         V3_PATH,
         original,
         &[
-            ("element[0].source", "See the"),
-            ("element[0].source.link[0]", "latest"),
-            ("element[0].source.link[1]", "log"),
-            ("element[0].source.part[1]", "first,"),
+            (
+                "element[0].source",
+                "See the <md-link to=\"https://example.org/a_(b)\"><md-keep raw=\"**\"/>latest<md-keep raw=\"**\"/> log</md-link> first,",
+            ),
             (
                 "element[0].source.part[2]",
                 "or <md-link to=\"https://example.org/ask\">ask</md-link>.",
@@ -338,7 +343,7 @@ fn a_sentence_goes_on_through_its_links() {
         )
     };
     let original = menu(
-        "## Welcome!%n%%n%Please view the latest changelog [here](https://example.org/a_(b)?x=1&y=2). Ask us on Discord!%n%[2.0](click:log) Read on [the wiki](https://example.org) [1.1](click:old)%n%&eBye",
+        "## Welcome!%n%%n%Please view the latest changelog [here](https://example.org/a_(b)?x=1&y=2). Ask us on Discord!%n%[2.0](click:log) Read on [the wiki](https://example.org)%n%[&eAsk](https://example.org/a) | [Play](https://example.org/b)%n%&eBye",
     );
     let sentence = "Please view the latest changelog <md-link to=\"https://example.org/a_(b)?x=1&#38;y=2\">here</md-link>. Ask us on Discord!";
     round_trip(
@@ -349,8 +354,10 @@ fn a_sentence_goes_on_through_its_links() {
             ("element[0].source.part[1]", sentence),
             (
                 "element[0].source.part[3]",
-                "Read on <md-link to=\"https://example.org\">the wiki</md-link>",
+                "<md-link to=\"click:log\">2.0</md-link> Read on <md-link to=\"https://example.org\">the wiki</md-link>",
             ),
+            ("element[0].source.link[2]", "Ask"),
+            ("element[0].source.link[3]", "Play"),
             ("element[0].source.part[4]", "Bye"),
         ],
     );
@@ -369,6 +376,59 @@ fn a_sentence_goes_on_through_its_links() {
                 "Please view the latest changelog [here](https://example.org/a_(b)?x=1&y=2). Ask us on Discord!",
                 "최신 변경 사항은 [여기](https://example.org/a_(b)?x=1&y=2)에서 확인해 주세요. 디스코드로 물어보세요!"
             )
+            .into_bytes()
+    );
+}
+
+#[test]
+fn a_sentence_goes_on_through_its_colours() {
+    let menu = |text: &str| {
+        format!(
+            "type = fancymenu_layout\nelement {{\n  source = {text}\n  source_mode = direct\n  element_type = text_v2\n}}\n"
+        )
+    };
+    let read = |text: &str| -> Vec<String> {
+        extract(V3_PATH, menu(text).as_bytes())
+            .unwrap()
+            .into_values()
+            .collect()
+    };
+    // Those at the ends stay with their words, for the words may go elsewhere.
+    assert_eq!(
+        read("&eOpen chests&r by hand. Some &lgood ones&r%n%&aare hidden&f"),
+        ["&eOpen chests&r by hand. Some &lgood ones&r", "are hidden"]
+    );
+    // One colour for all of it is no part of it, nor is that of the next one.
+    assert_eq!(read("&l&6Start game&r"), ["Start game"]);
+    assert_eq!(
+        read("&fA &chard&f way &6{\"placeholder\":\"ram\"}&r left"),
+        ["&fA &chard&f way", "left"]
+    );
+    assert_eq!(read("**Read this**"), ["Read this"]);
+
+    let original = menu("%#FF5500%Files missing%#%? Hold %#55FFFF%**T**%#% to fix &xit!");
+    let hold = "Hold <md-keep raw=\"&#37;#55FFFF&#37;\"/><md-keep raw=\"**\"/>T<md-keep raw=\"**\"/><md-keep raw=\"&#37;#&#37;\"/>";
+    let sentence = format!(
+        "<md-keep raw=\"&#37;#FF5500&#37;\"/>Files missing<md-keep raw=\"&#37;#&#37;\"/>? {hold} to fix <md-keep raw=\"&#38;x\"/>it!"
+    );
+    round_trip(V3_PATH, &original, &[("element[0].source", &sentence)]);
+    assert_eq!(
+        crate::placeholder::plain(&sentence),
+        "Files missing? Hold T to fix it!"
+    );
+    let translated = edits(&[(
+        "element[0].source",
+        &sentence
+            .replace("Files missing", "파일이 없나요")
+            .replace(
+                &format!("{hold} to fix "),
+                &format!("고치려면 {}를 누르고 있", hold.trim_start_matches("Hold ")),
+            )
+            .replace("it!", "으세요!"),
+    )]);
+    assert_eq!(
+        apply(V3_PATH, original.as_bytes(), &translated).unwrap(),
+        menu("%#FF5500%파일이 없나요%#%? 고치려면 %#55FFFF%**T**%#%를 누르고 있&x으세요!")
             .into_bytes()
     );
 }

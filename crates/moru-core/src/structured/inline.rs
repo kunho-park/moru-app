@@ -10,7 +10,7 @@ use regex::Regex;
 
 pub(super) const KEEP_OPEN: &str = "<md-keep raw=\"";
 pub(super) const LINK_OPEN: &str = "<md-link to=\"";
-const LINK_CLOSE: &str = "</md-link>";
+pub(super) const LINK_CLOSE: &str = "</md-link>";
 
 static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<md-keep raw="([^"]*)"/>|<md-link to="([^"]*)">|</md-link>"#)
@@ -23,8 +23,9 @@ pub(super) fn keep(raw: &str) -> String {
     format!("{KEEP_OPEN}{}\"/>", escape(raw))
 }
 
-pub(super) fn link(words: &str, target: &str) -> String {
-    format!("{LINK_OPEN}{}\">{words}{LINK_CLOSE}", escape(target))
+/// Its words and [`LINK_CLOSE`] go behind it.
+pub(super) fn link_open(target: &str) -> String {
+    format!("{LINK_OPEN}{}\">", escape(target))
 }
 
 /// Numeric references for every character another placeholder pattern

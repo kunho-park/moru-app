@@ -800,7 +800,14 @@ fn protect_inline(markdown: &str, links: usize) -> String {
                 }
                 let target = &markdown[label.end + 2..end - 1];
                 let text = protect_inline(&markdown[label], links + 1);
-                (end, Cow::Owned(inline::link(&text, target)))
+                (
+                    end,
+                    Cow::Owned(format!(
+                        "{}{text}{}",
+                        inline::link_open(target),
+                        inline::LINK_CLOSE
+                    )),
+                )
             }),
             b'<' => tag_end(markdown, at).map(|end| (end, guarded(&markdown[at..end]))),
             b'{' => brace_end(markdown, at).map(|end| (end, guarded(&markdown[at..end]))),

@@ -69,6 +69,12 @@
   const initialTab = (params.get('tab') as SettingsTab) || 'general';
   const showChrome = params.get('gallery') === '1' || params.get('chrome') === '1';
   const textScale = params.get('scale');
+  const previewWin = params.get('win') === '1' ? true : params.get('win') === '0' ? false : undefined;
+  const previewUpdate: import('./ipc').UpdateView | null = params.get('update') === '1'
+    ? { phase: 'ready', version: '2.2.0', blocked: null, error: null }
+    : params.get('update') === 'busy'
+      ? { phase: 'ready', version: '2.2.0', blocked: 'translating', error: null }
+      : null;
 
   let selectedId = $state<string>((allIds as readonly string[]).includes(initialId) ? initialId : '1-home');
   let locale = $state<Locale>(['ko', 'en', 'ja', 'zh-CN'].includes(initialLang) ? initialLang : 'ko');
@@ -78,6 +84,7 @@
   let shareChoice = $state<boolean | null>(null);
   let scopeChoice = $state<Scope | null>(null);
   let mapPackOverride = $state<import('./ipc').MapResourcePack | null | undefined>(undefined);
+  let picturesModelOverride = $state<string | null>(null);
   let v20Dismissed = $state(false);
   let shell = $state<AppShell>();
   let overlayState = $state<PageOverlay | null>(null);
@@ -95,6 +102,7 @@
     translate_model: 'openrouter/gemini-2.5-flash',
     review_model: 'anthropic/claude-sonnet-4-5',
     terms_model: 'anthropic/claude-sonnet-4-5',
+    pictures_model: params.get('picmodel') ?? '',
     summarize_model: '',
     review_merge_model: '',
     fallbacks: { translate_model: ['openai/gpt-4.1-mini'] },
@@ -405,17 +413,38 @@
       if (command === 'review_terms') return sampleTerms as never;
       if (command === 'model_connections') return { keys: ['openrouter', 'anthropic', 'openai'], chatgpt: [], codex: [], local: [['ollama', ['qwen3:8b']]] } as never;
       if (command === 'model_facts') return [
-        { id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', context_tokens: 200000, input_usd_per_m: 3, output_usd_per_m: 15, tool_calls: true, efforts: ['low', 'medium', 'high'] },
-        { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true },
-        { id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini', context_tokens: 128000, input_usd_per_m: 0.4, output_usd_per_m: 1.6, tool_calls: true },
+        { id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5', context_tokens: 200000, input_usd_per_m: 3, output_usd_per_m: 15, tool_calls: true, sees: true, efforts: ['low', 'medium', 'high'] },
+        { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true, sees: true },
+        { id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini', context_tokens: 128000, input_usd_per_m: 0.4, output_usd_per_m: 1.6, tool_calls: true, sees: true },
+        { id: 'openai-codex/gpt-6-sol', name: 'GPT-6 Sol', context_tokens: 256000, tool_calls: true, sees: true },
       ] as never;
       if (command === 'patch_settings') {
         const { patch } = args as { patch: SettingsPatch };
-        return { ...sampleSettings, ...patch, translation: { ...sampleSettings.translation, ...patch.translation } } as never;
+        const next = { ...wb.settings!, ...patch, translation: { ...wb.settings!.translation, ...patch.translation } };
+        return next as never;
       }
+      if (command === 'ai_connections') return [
+        {
+          provider: 'openrouter', kind: 'key', state: 'ready', account: null, detail: null,
+          models: { fast: 'openrouter/gemini-2.5-flash', strong: 'openrouter/google/gemini-2.5-pro', pictures: 'openrouter/google/gemini-2.5-pro' },
+        },
+        {
+          provider: 'openai-codex', kind: 'plan', state: 'ready', account: 'player@example.com', detail: 'Plus',
+          models: { fast: 'openai-codex/gpt-6-luna', strong: 'openai-codex/gpt-6-sol', pictures: 'openai-codex/gpt-6-sol' },
+        },
+        {
+          provider: 'anthropic', kind: 'key', state: 'ready', account: null, detail: null,
+          models: { fast: 'anthropic/claude-haiku-5-5', strong: 'anthropic/claude-sonnet-5-5', pictures: 'anthropic/claude-sonnet-5-5' },
+        },
+      ] as never;
       if (command === 'chatgpt_account') return 'signed_out' as never;
       if (command === 'codex_account') return { state: 'connected', email: 'player@example.com', plan: 'Plus' } as never;
-      if (command === 'model_catalog') return [] as never;
+      if (command === 'model_catalog') return [
+        { id: 'openrouter/gemini-2.5-flash', name: 'Gemini 2.5 Flash', context_tokens: 1000000, input_usd_per_m: 0.15, output_usd_per_m: 0.6, tool_calls: true, sees: true, recommended: ['translate_model'] },
+        { id: 'openrouter/google/gemini-2.5-pro', name: 'Gemini 2.5 Pro', context_tokens: 1000000, input_usd_per_m: 1.25, output_usd_per_m: 10, tool_calls: true, sees: true, recommended: ['review_model'] },
+        { id: 'openrouter/deepseek/deepseek-chat', name: 'DeepSeek Chat', context_tokens: 128000, input_usd_per_m: 0.27, output_usd_per_m: 1.1, tool_calls: true, sees: false },
+        { id: 'openrouter/meta-llama/llama-3.3-70b', name: 'Llama 3.3 70B', context_tokens: 131072, input_usd_per_m: 0.12, output_usd_per_m: 0.3, tool_calls: true, sees: null },
+      ] as never;
       return null as never;
     },
   };
@@ -558,6 +587,7 @@
     shareChoice = null;
     scopeChoice = null;
     mapPackOverride = undefined;
+    picturesModelOverride = null;
     overlayState = null;
     chatState = null;
     historyState = null;
@@ -675,11 +705,20 @@
         }))
       : base.start?.offers ?? null;
 
+    const baseOffers = scaledOffers && picturesModelOverride
+      ? scaledOffers.map((item) => ({
+          ...item,
+          models: { ...item.models, pictures: picturesModelOverride! },
+          blind: false,
+          betterReader: null,
+        }))
+      : scaledOffers;
+
     const start = base.start ? {
       ...base.start,
       map: base.start.map && mapPackOverride !== undefined ? { ...base.start.map, pack: mapPackOverride } : base.start.map,
       lines: selectedWay ? wayLines : base.start.lines,
-      offers: scaledOffers,
+      offers: baseOffers,
       scope: activeScope ?? base.start.scope,
       chosen: presetChoice ?? base.start.chosen,
       slow: slowChoice ?? base.start.slow,
@@ -713,6 +752,7 @@
       async setScope(scope) { scopeChoice = scope; },
       async chooseMapPack(zip) { mapPackOverride = { name: zip ? 'Custom-Map-Pack.zip' : 'Custom-Map-Pack', chosen: true, fits: true }; },
       async clearMapPack() { mapPackOverride = null; },
+      async setPicturesModel(model) { picturesModelOverride = model; },
       async begin() { switchSample('4-working'); },
       async pause() { switchSample('4-paused'); },
       async resume() { switchSample('4-working'); },
@@ -829,6 +869,8 @@
   {overlay}
   {chatOpen}
   {historyOpen}
+  {previewUpdate}
+  {previewWin}
   onOverlayChange={(next) => (overlayState = next)}
   onChatToggle={(open) => (chatState = open)}
   onHistoryToggle={(open) => (historyState = open)}
@@ -853,7 +895,7 @@
         {wb}
         {theme}
         initialTab={settingsTab}
-        settingsOverride={sampleSettings}
+        settingsOverride={wb.settings}
         onOpenExport={() => (exportModal = true)}
         onOpenSetup={() => switchSample('0-ready')}
       />

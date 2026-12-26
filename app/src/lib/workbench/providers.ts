@@ -1,4 +1,4 @@
-import type { BillingPage, Model, ModelRole, ModelUse } from './ipc';
+import type { AiConnection, BillingPage, Model, ModelRole, ModelUse } from './ipc';
 
 export const chatgptProvider = 'chatgpt';
 /** ChatGPT by the sign-in Codex uses. */
@@ -64,6 +64,32 @@ export function modelName(id: string, facts?: Pick<Model, 'name'> | null): strin
   return split > 0 ? id.slice(split + 1) : id;
 }
 
+/** Short, readable model name from a `provider/model` id (e.g. `openai-codex/gpt-6-luna` -> `GPT-6 Luna`). */
+export function readableModelName(id: string, facts?: Pick<Model, 'name'> | null): string {
+  const raw = modelName(id, facts).trim();
+  if (!raw) return '';
+  const leaf = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+  if (/[A-Z\s]/.test(leaf)) return leaf;
+  const clean = leaf.replace(/-20\d{6}$/, '');
+  const tokens = clean.split('-').filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (/^gpt$/i.test(tok) && tokens[i + 1] && /^\d/.test(tokens[i + 1]!)) {
+      out.push(`GPT-${tokens[++i]}`);
+    } else if (/^gpt$/i.test(tok)) {
+      out.push('GPT');
+    } else if (/^\d+$/.test(tok) && out.length > 0 && /^\d+$/.test(tokens[i - 1] ?? '') && Number(tok) < 10) {
+      out[out.length - 1] = `${out[out.length - 1]}.${tok}`;
+    } else if (/^[a-z]/.test(tok) && !/^o\d/.test(tok)) {
+      out.push(tok[0]!.toUpperCase() + tok.slice(1));
+    } else {
+      out.push(tok);
+    }
+  }
+  return out.join(' ');
+}
+
 /** Whether a role may take `id`: an account's model only while the signed-in account lists it in `listed`. */
 export function canAssignModel(id: string, listed: readonly Model[] | null): boolean {
   return !isAccount(id) || (listed?.some((model) => model.id === id) ?? false);
@@ -78,6 +104,19 @@ export function recommendedFor<T extends Pick<Model, 'recommended'>>(models: rea
 export function recommendedFirst<T extends Pick<Model, 'recommended'>>(models: readonly T[], use: ModelUse | null): readonly T[] {
   const first = use && recommendedFor(models, use);
   return first ? [first, ...models.filter((model) => model !== first)] : models;
+}
+
+/** `models` with the model matching `id` first, if it is in the list. */
+export function modelFirst<T extends Pick<Model, 'id'>>(models: readonly T[], id: string | null | undefined): readonly T[] {
+  if (!id) return models;
+  const first = models.find((model) => model.id === id);
+  return first ? [first, ...models.filter((model) => model !== first)] : models;
+}
+
+/** The account's best picture reader for `provider` from `ai_connections`, when one is reported. */
+export function pictureReaderFor(connections: readonly AiConnection[], provider: string): string | null {
+  const id = provider.trim();
+  return connections.find((item) => item.provider === id && item.models?.pictures)?.models?.pictures ?? null;
 }
 
 /** The use a role's model is suggested for, if moru suggests one. */

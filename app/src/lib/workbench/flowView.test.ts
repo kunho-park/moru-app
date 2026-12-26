@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { flowCopy, fmt, jobLabel, packStateLabel, withInstrument } from './flowCopy';
+import { flowCopy, fmt, jobLabel, packStateLabel, withInstrument, withSubject } from './flowCopy';
 import { flowSamples } from './flowSamples';
 import {
   activeOfferCost,
@@ -260,6 +260,17 @@ describe('Words with names and numbers in them', () => {
       'Llama 4 Scout', '서울', '모루']) expect(`${name} ${read(name)}`).toBe(`${name} 로`);
     for (const name of ['Claude Sonnet', 'Qwen', 'Grok', 'GLM', 'Claude Opus 4.6', 'GPT-4.0', '번역팀', '구글 제미나이 팀']) expect(`${name} ${read(name)}`).toBe(`${name} 으로`);
     expect(locales.slice(1).map(locale => withInstrument('ChatGPT', locale))).toEqual(['ChatGPT', 'ChatGPT', 'ChatGPT']);
+  });
+
+  test('이 or 가 follows the way a model name is read, including ㄹ endings like Sol', () => {
+    const read = (name: string) => withSubject(name, 'ko').slice(name.length);
+    for (const name of ['GPT-6 Luna', 'Gemini 2.5 Flash', 'Gemini 2.5 Pro', 'Claude Sonnet 4.5', 'GPT-5.4 Mini', '모루']) {
+      expect(`${name} ${read(name)}`).toBe(`${name} 가`);
+    }
+    for (const name of ['GPT-6 Sol', 'Mistral', 'Claude Sonnet', 'Claude Opus 4.6', 'GPT-5.1', 'Grok', 'Google', '서울']) {
+      expect(`${name} ${read(name)}`).toBe(`${name} 이`);
+    }
+    expect(locales.slice(1).map(locale => withSubject('GPT-6 Sol', locale))).toEqual(['GPT-6 Sol', 'GPT-6 Sol', 'GPT-6 Sol']);
   });
 
   test('one line is one line', () => {

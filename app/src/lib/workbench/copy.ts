@@ -270,6 +270,7 @@ const words = {
   modelId: ['제공자/모델', 'provider/model', 'プロバイダー/モデル', '提供商/模型'],
   invalidModel: ['모델을 제공자/모델 형식으로 입력해 주세요.', 'Enter a model as provider/model.', 'モデルをプロバイダー/モデル形式で入力してください。', '请使用“提供商/模型”格式输入模型。'],
   terms_model: ['용어', 'Terminology', '用語', '术语'],
+  pictures_model: ['그림 읽기', 'Picture reading', '画像の読み取り', '图片读取'],
   review_model: ['검수', 'Review', '確認', '审校'],
   review_merge_model: ['검수 정리', 'Merge reviews', '確認の統合', '合并审校'],
   brief: ['모드팩 파악', 'Pack brief', 'Modpack の把握', '整合包概要'],

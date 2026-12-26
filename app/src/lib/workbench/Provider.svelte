@@ -4,11 +4,11 @@
   import Notice from './Notice.svelte';
   import { errorDetail, isClaudeToken, type Model, type ModelUse } from './ipc';
   import type { PlanConnections } from './plans.svelte';
-  import { accountProviders, customProvider, isLocalProvider, localProviders, publicProviders, recommendedFirst, recommendedFor } from './providers';
+  import { accountProviders, customProvider, isLocalProvider, localProviders, modelFirst, publicProviders, recommendedFirst, recommendedFor } from './providers';
   import { signInNotice } from './signIn.svelte';
   import type { WorkbenchState } from './state.svelte';
 
-  let { wb, plans, provider = $bindable('ollama'), method, onChoose, selected, use = null, columns, connection = true, disabled = false, unavailable }: {
+  let { wb, plans, provider = $bindable('ollama'), method, onChoose, selected, use = null, recommended = null, columns, connection = true, disabled = false, unavailable }: {
     wb: WorkbenchState;
     plans: PlanConnections;
     provider?: string;
@@ -17,6 +17,8 @@
     selected?: string;
     /** What the model is for: moru's suggestion for it comes first, and marked while nothing is chosen. */
     use?: ModelUse | null;
+    /** One explicit model id recommended for this slot (supersedes `use`); floats to the top with `label`. */
+    recommended?: { id: string; label: string } | null;
     columns?: readonly string[];
     connection?: boolean;
     disabled?: boolean;
@@ -38,12 +40,27 @@
   let plan = $derived(plans.of(providerId));
   let claude = $derived(plan === plans.claude ? plans.claude : null);
   let models = $derived(plan ? plan.models : current?.models);
+  let badgeId = $derived.by(() => {
+    if (!models) return null;
+    if (recommended) {
+      const hit = models.find((model) => model.id === recommended.id);
+      return hit && !unavailable?.(hit) ? hit.id : null;
+    }
+    if (use) {
+      const hit = recommendedFor(models, use);
+      return hit && !unavailable?.(hit) ? hit.id : null;
+    }
+    return null;
+  });
+  let badgeLabel = $derived(recommended ? recommended.label : wb.text.recommended);
   let matches = $derived.by(() => {
     const needle = query.trim().toLowerCase();
     const found = needle ? models?.filter(({ id, name }) => id.toLowerCase().includes(needle) || name.toLowerCase().includes(needle)) : models;
-    return found && recommendedFirst(found, use);
+    if (!found) return found;
+    if (recommended) return badgeId ? modelFirst(found, badgeId) : found;
+    return recommendedFirst(found, use);
   });
-  let marked = $derived(selected || (use && models && recommendedFor(models, use)?.id));
+  let marked = $derived(selected || (!recommended && use && models ? recommendedFor(models, use)?.id : undefined));
   let apiKey = $derived(keyDraft?.provider === providerId ? keyDraft.value : '');
   let local = $derived(isLocalProvider(providerId));
   let managed = $derived(!!plan);
@@ -227,7 +244,14 @@
           {#if onChoose}
             {@const reason = unavailable?.(model) ?? null}
             <button type="button" class="model-choice" disabled={locked || !!reason} aria-pressed={marked === model.id} onclick={() => onChoose?.(model.id)}>
-              <span class="model-label"><strong>{model.name}</strong>{#if model.id !== model.name}<small>{model.id}</small>{/if}{#if reason}<em class="reason">{reason}</em>{/if}</span>
+              <span class="model-label">
+                <span class="model-name">
+                  <strong>{model.name}</strong>
+                  {#if !reason && badgeId === model.id}<span class="pill pill-sage model-rec">{badgeLabel}</span>{/if}
+                </span>
+                {#if model.id !== model.name}<small>{model.id}</small>{/if}
+                {#if reason}<em class="reason">{reason}</em>{/if}
+              </span>
               {#if columns}
                 <small class="numeric">{model.context_tokens == null ? '—' : wb.number(model.context_tokens)}</small>
                 <small class="numeric">{model.input_usd_per_m == null || model.output_usd_per_m == null ? '—' : `${usd.format(model.input_usd_per_m)} / ${usd.format(model.output_usd_per_m)}`}</small>
@@ -262,6 +286,8 @@
   .model-choice:focus-visible { outline-offset: -2px; }
   .model-choice :global(svg) { flex: none; margin-inline-end: var(--space-2); }
   .model-label { display: grid; min-width: 0; padding: var(--space-2); overflow-wrap: anywhere; }
+  .model-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .model-rec { padding: 1px 6px; font-size: var(--text-2xs); line-height: 1.45; }
   .model-label strong { font-size: var(--text-sm); font-weight: 600; }
   .model-label small { font: var(--text-xs)/1.45 var(--font-mono); color: var(--fg-muted); }
   .model-label .reason { justify-self: start; padding: 0 5px; border-radius: var(--radius-control); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-2xs); font-style: normal; }

@@ -83,6 +83,7 @@ export class LiveFlow implements Flow {
   /** What the person switched on the first screen, good while the settings say what they said then. */
   #switched = $state.raw<Partial<Record<Switch, { on: boolean; usual: boolean }>>>({});
   #counting = $state(false);
+  #recounting: Promise<void> | null = null;
   #mapPackBusy = $state(false);
   #beginning = $state(false);
   #job = $state<string | null>(null);
@@ -622,7 +623,10 @@ export class LiveFlow implements Flow {
   /** Another AI, or another way to use it, costs something else. */
   async #recount(): Promise<void> {
     const scope = this.#look?.scan?.scope;
-    if (this.#look?.scan) await this.setScope(scope ?? {});
+    if (!this.#look?.scan) return;
+    const run = this.setScope(scope ?? {});
+    this.#recounting = run;
+    try { await run; } finally { if (this.#recounting === run) this.#recounting = null; }
   }
   #checked(scan: Scan): void {
     const pack = this.#factsOf(scan.folder, this.wb.selectedInstance);
@@ -693,10 +697,12 @@ export class LiveFlow implements Flow {
 
   #offers = $derived.by<Offer[] | null>(() => {
     const scan = this.#look?.scan;
-    return scan ? scan.offers.map(({ preset, quote, slow, translate, terms, review, merge }) => ({
-      preset, minutes: quote.minutes, cost: this.#cost(quote, translate), models: { translate, terms, review, merge },
+    return scan ? scan.offers.map(({ preset, quote, slow, translate, terms, review, merge, pictures, better_reader }) => ({
+      preset, minutes: quote.minutes, cost: this.#cost(quote, translate),
+      models: { translate, terms, review, merge, ...(pictures ? { pictures } : {}) },
       slow: slow && { minutes: slow.minutes, cost: this.#cost(slow, translate) },
       ...(quote.sees === false ? { blind: true } : {}),
+      ...(better_reader ? { betterReader: better_reader } : {}),
     })) : null;
   });
   #chosen = $derived.by<Preset>(() => {
@@ -804,6 +810,15 @@ export class LiveFlow implements Flow {
     if (turn !== this.#turn || !this.#look) return;
     this.wb.scan = scan;
     this.#look = { ...this.#look, scan };
+  }
+  async setPicturesModel(model: string): Promise<void> {
+    this.#problem = null;
+    try {
+      await this.wb.saveSettingsPatch({ pictures_model: model });
+      if (this.#recounting) await this.#recounting;
+    } catch (error) {
+      this.#problem = problemOf(error);
+    }
   }
   async setTone(speech: SpeechLevel, terms: TermStyle): Promise<void> {
     await this.wb.saveSettingsPatch({ translation: { speech_level: speech, term_style: terms } });

@@ -38,6 +38,8 @@ export type Connections = {
   keys: string[]; chatgpt: string[]; codex: string[]; claude_code: string[]; claude_code_billed: boolean; local: [string, string[]][];
 };
 export type Settings = Record<ModelRole, string> & {
+  /** Model that reads pictures; empty follows the chosen preset. */
+  pictures_model?: string;
   /** Up to two models a role moves to, in order, when its own model's route fails. */
   fallbacks?: Partial<Record<ModelRole, string[]>>;
   presets?: Record<string, SavedPreset>;
@@ -194,7 +196,7 @@ export type Job = {
   updated_ms: number;
 };
 export type ReviewDepth = 'off' | 'flagged' | 'full';
-export type JobCrew = { translate: string; terms: string; review: string; merge: string; depth: ReviewDepth };
+export type JobCrew = { translate: string; terms: string; review: string; merge: string; pictures?: string; depth: ReviewDepth };
 /** Where a job stands. `sure`: the provider named the time. */
 export type JobNow =
   | { state: 'queued' | 'running' | 'done' | 'stopped' }
@@ -238,7 +240,7 @@ export type Quote = {
   /** One of its models sees. Without one the pictures stay as they are. */
   sees?: boolean;
 };
-export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | null };
+export type JobOffer = JobCrew & { preset: Preset; quote: Quote; slow: Quote | null; better_reader?: string | null };
 /** The choices a run starts with and the price its button showed; one left out is the person's usual. */
 export type Order = {
   /** The translation of a map on moru.gg whose lines a new job keeps. */
@@ -387,7 +389,7 @@ export type PlaceLook = {
   refused?: { row: number; why: string }[];
 };
 export type MapLook = { places: PlaceLook[]; count: number };
-export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; efforts?:readonly ModelEffort[]; recommended?:readonly ModelUse[] };
+export type Model = { id: string; name: string; context_tokens?:number|null; input_usd_per_m?:number|null; output_usd_per_m?:number|null; tool_calls?:boolean|null; sees?:boolean|null; efforts?:readonly ModelEffort[]; recommended?:readonly ModelUse[] };
 export type ExportOptions = { bilingual: boolean; per_mod: boolean };
 export type ExportKind = 'resource_pack' | 'overrides' | 'resource_pack_bilingual' | 'overrides_bilingual' | 'moru_lock' | 'mod_pack';
 /** What a delivery leaves in the source language. A row opens in review; a file's `reason` is about the
@@ -602,14 +604,14 @@ export type Storage = { folder: string; bytes: number; cache_bytes: number };
  * reviewers read what checks flagged; the strong one settles names and reviews every line; or it does it all. */
 export type Preset = 'quick' | 'balanced' | 'best';
 /** An AI that can translate, as this computer has it. `kind`: who pays; `account`: who is signed in, or the
- * organization that is billed. `models`: what presets use, when it is `ready`. */
+ * organization that is billed. `models`: what presets use, when it is `ready` (`pictures`: best picture reader, or null). */
 export type AiConnection = {
   provider: string;
   kind: 'plan' | 'key' | 'local';
   state: 'ready' | 'signed_out' | 'expired' | 'not_installed' | 'too_old' | 'needs_consent' | 'offline' | 'failed';
   account: string | null;
   detail: string | null;
-  models: { fast: string; strong: string } | null;
+  models: { fast: string; strong: string; pictures?: string | null } | null;
 };
 /** A map's translation on moru.gg. `exact`: made from the very same text. `lines` of the map's `of` lines fit. */
 export type SharedMap = {

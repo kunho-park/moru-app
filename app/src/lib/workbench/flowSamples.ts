@@ -223,7 +223,7 @@ function sample(step: Step, views: Views): Flow {
     go: quiet, openJob: quiet, findAi: wait, useAi: wait, signIn: wait, cancelSignIn: quiet, saveKey: wait, later: quiet,
     pickPack: wait, pickFolder: wait, pickMap: wait, findPacks: wait, setLauncherFolder: wait,
     cancelCheck: quiet, checkAgain: wait, takeShared: wait, translateAnyway: quiet,
-    setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, chooseMapPack: wait, clearMapPack: wait, setTone: wait, begin: wait,
+    setLanguages: quiet, choose: quiet, setSlow: quiet, setApply: quiet, setShare: quiet, setScope: wait, chooseMapPack: wait, clearMapPack: wait, setPicturesModel: wait, setTone: wait, begin: wait,
     pause: wait, resume: wait, cancel: wait, setGoesOn: wait, setAtOnce: wait, fix: wait, resumeWith: wait,
     place: wait, takeOut: wait, share: wait, name: wait, play: wait, openSite: wait, openFolder: wait, saveZip: async () => true, savePack: async () => true, expandToCopy: wait, readPictures: wait, retryLeft: wait, reviewAll: wait,
   };
@@ -319,6 +319,59 @@ export const flowSamples = {
         { text: 'elder_gate_key', reason: 'command', count: 3, place: 'world/functions#story/gate' },
         { text: 'boss_phase_2', reason: 'stored', count: 1, place: 'world/functions#story/boss' },
       ],
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
+  '3-start-map-reader-suggest': started({
+    pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 19, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)])
+      .map(item => item.preset === 'best'
+        ? { ...item, models: { ...item.models, pictures: 'openai-codex/gpt-6-sol' }, betterReader: null }
+        : { ...item, models: { ...item.models, pictures: 'openai-codex/gpt-6-luna' }, betterReader: 'openai-codex/gpt-6-sol' }),
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
+  '3-start-map-reader-best': started({
+    pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 19, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)])
+      .map(item => ({ ...item, models: { ...item.models, pictures: 'openai-codex/gpt-6-sol' }, betterReader: null })),
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
+      pack: { name: 'resources.zip', chosen: false, fits: true },
+    },
+  }),
+  '3-start-map-blind-suggest': started({
+    pack: ruins, lines: 664, existing: 0, pictures: 11, kinds: [{ kind: 'world', files: 19, lines: 664 }], units: [], scope: {}, leftOut: { mods: 0, files: 0, lines: 0 },
+    ways: [
+      { way: 'pack', lines: 480, stays: { commands: 87, signs: 41, books: 12, pictures: 11 }, blocked: null },
+      { way: 'copy', lines: 664, stays: {}, blocked: null },
+    ],
+    chosen: 'quick',
+    offers: priced([[1, 2], [1, 3], [3, 5]], [paid(0.005, 0.008), paid(0.015, 0.02), paid(0.05, 0.07)])
+      .map(item => item.preset === 'quick'
+        ? { ...item, blind: true, betterReader: 'anthropic/claude-sonnet-5-5' }
+        : { ...item, models: { ...item.models, pictures: 'anthropic/claude-sonnet-5-5' }, betterReader: null }),
+    map: {
+      name: ruins.name, release: '1.21.4', regions: 12, chunks: 8840,
+      sources: { functions: 312, signs: 184, item_names: 96, advancements: 48, book_pages: 24 },
+      unreadable: { compressions: {}, damaged_chunks: 0, files: [] },
+      left: [],
       pack: { name: 'resources.zip', chosen: false, fits: true },
     },
   }),

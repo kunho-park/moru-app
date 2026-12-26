@@ -31,7 +31,10 @@ const NOTHING: Node = 0;
 const LOCAL: Node = 1 << 31;
 /// The nodes for what can become of a text, one for each bit of [`Uses`].
 const USES: Node = 2;
-const FIRST_FREE: Node = USES + 2 * Uses::BITS;
+/// Any colour. Compilers since Java 19 make a string of it before they join it
+/// to a text, so by its type nobody would know it there.
+const COLOR: Node = USES + 2 * Uses::BITS;
+const FIRST_FREE: Node = COLOR + 2;
 
 /// Slots of all blocks of one method; no compiler writes a method with more.
 const MAX_SLOTS: usize = 4 * 1024 * 1024;
@@ -462,6 +465,8 @@ struct Walk<'p, 'a> {
     parts: HashMap<(Node, usize), Vec<(usize, Node)>>,
     /// What one block of the code puts into each array of texts it makes.
     arrays: HashMap<(Node, usize), Vec<(usize, Node)>>,
+    /// The lists among what has parts, where each part is a line.
+    lists: HashSet<Node>,
     /// What each value can be that more than one way leads to.
     chosen: HashMap<Node, Vec<Node>>,
     block: usize,
@@ -499,6 +504,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             made: HashMap::new(),
             parts: HashMap::new(),
             arrays: HashMap::new(),
+            lists: HashSet::new(),
             chosen: HashMap::new(),
             block: 0,
         }
@@ -510,6 +516,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             self.made.clear();
             self.parts.clear();
             self.arrays.clear();
+            self.lists.clear();
             self.chosen.clear();
             let first = self.found.texts.len();
             // A method that can't be read is one whose texts nobody finds.
@@ -833,6 +840,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             op::GETSTATIC..=op::PUTFIELD => {
                 let field = self.class.pool.member(u16_at(code, at + 1)? as u16)?;
                 let node = match self.program.field(field) {
+                    _ if is_color(field.desc) => COLOR,
                     Some(node) if is_reference(field.desc) => node,
                     Some(_) => NOTHING,
                     None => match uses::field(field.owner, field.name) {
@@ -1048,6 +1056,9 @@ impl<'p, 'a> Walk<'p, 'a> {
             }
             Rule::Itself => this,
             Rule::Into => {
+                if call.member.name.starts_with("add") {
+                    self.lists.insert(this);
+                }
                 for (&value, argument) in rest.iter().zip(types) {
                     self.put(value, this);
                     self.part(
@@ -1270,6 +1281,10 @@ impl<'p, 'a> Walk<'p, 'a> {
                     self.flow(value, node);
                 }
                 self.sentences(at, node, &recipe, desc, values);
+                for (which, value) in (1..).zip(uses::values(class.name, &recipe)) {
+                    let text = self.text(at, which, recipe.replace('\u{1}', value).into());
+                    self.flow(text, node);
+                }
                 node
             }
             ("java/lang/invoke/StringConcatFactory", _) => self.join(at, 0, values.iter().copied()),
@@ -1362,7 +1377,8 @@ impl<'p, 'a> Walk<'p, 'a> {
                     return;
                 };
                 texts = self.choices(value);
-                parts += usize::from(!texts.is_empty() || !is_color(desc));
+                let is_color = value == COLOR || is_color(desc);
+                parts += usize::from(!texts.is_empty() || !is_color);
             }
             if texts.is_empty() {
                 sentences.iter_mut().for_each(|sentence| sentence.push(c));
@@ -1447,6 +1463,10 @@ impl<'p, 'a> Walk<'p, 'a> {
 
     /// Tells the texts from `first` on what they are a part of.
     fn wholes(&mut self, first: usize) {
+        for (&at, lines) in &self.arrays {
+            self.lists.insert(at.0);
+            self.parts.insert(at, lines.clone());
+        }
         let index: HashMap<Node, usize> = (first..self.found.texts.len())
             .map(|at| (self.found.texts[at].0, at))
             .collect();
@@ -1466,7 +1486,10 @@ impl<'p, 'a> Walk<'p, 'a> {
             let mut text = String::new();
             let mut texts = Vec::new();
             self.say(whole, block, &index, &mut text, &mut texts, 8);
-            if texts.len() + text.matches('\u{1}').count() > 1 {
+            // Words below each other are choices, and no sentence.
+            let is_choice =
+                self.lists.contains(&whole) && text.lines().all(|line| !line.trim().contains(' '));
+            if !is_choice && texts.len() + text.matches('\u{1}').count() > 1 {
                 for at in texts {
                     let known = &mut self.found.texts[at].1;
                     if known.text != text && known.whole.is_none() {
@@ -1490,16 +1513,24 @@ impl<'p, 'a> Walk<'p, 'a> {
         let Some(parts) = self.parts.get(&(whole, block)) else {
             return;
         };
+        let is_list = self.lists.contains(&whole);
         for (_, part) in parts {
-            if text.len() > LONGEST {
+            let before = text.len();
+            if before > LONGEST {
                 return;
+            }
+            if is_list && before > 0 {
+                text.push('\n');
             }
             if let Some(&at) = index.get(part) {
                 text.push_str(&self.found.texts[at].1.text);
                 texts.push(at);
             } else if deeper > 0 && *part != whole && self.parts.contains_key(&(*part, block)) {
                 self.say(*part, block, index, text, texts, deeper - 1);
-            } else if !text.ends_with('\u{1}') {
+            } else if is_list || text.ends_with('\u{1}') {
+                // A line that is made elsewhere tells nobody anything.
+                text.truncate(before);
+            } else {
                 text.push('\u{1}');
             }
         }

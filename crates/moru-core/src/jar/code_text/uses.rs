@@ -551,6 +551,17 @@ pub fn given(name: &str) -> Option<Uses> {
     }
 }
 
+/// What the value in a joined text can be, where a mod makes it of the names of
+/// something in its code. Whoever translates needs it whole: `Common Bounty `.
+pub fn values(class: &str, recipe: &str) -> &'static [&'static str] {
+    match recipe {
+        "\u{1} Bounty " if class.starts_with("io/ejekta/bountiful/") => {
+            &["Common", "Uncommon", "Rare", "Epic", "Legendary"]
+        }
+        _ => &[],
+    }
+}
+
 /// Whether a mod's own method takes what explains a setting. Many mods have a
 /// way of their own to write their settings, and all call this the same.
 pub fn is_comment(name: &str) -> bool {

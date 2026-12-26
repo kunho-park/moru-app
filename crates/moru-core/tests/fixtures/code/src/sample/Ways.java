@@ -41,6 +41,11 @@ public class Ways {
         lines.add(Component.literal(active ? "Is active" : "Is not active").copy());
     }
 
+    void overTwoLines(List<Component> lines) {
+        lines.add(Component.literal("Turns what it is given"));
+        lines.add(Component.literal("into something better"));
+    }
+
     void outOfAnArray(GuiGraphics graphics, Font font) {
         String[] lines = {"First line", "Second line"};
         for (int i = 0; i < lines.length; i++) {

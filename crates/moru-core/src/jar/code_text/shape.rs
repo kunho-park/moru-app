@@ -60,6 +60,8 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
           | [IVXLCDM]{1,6}                                 # a Roman number
           | [\#0-9A-Fa-f\x01x]*[\#0-9\x01][\#0-9A-Fa-f\x01x]* # a number, a colour
           | [A-F]+|[A-F][a-f]|[a-f]{1,2}|[a-f]{6}|[a-f]{8}      # and one without digits
+          | (?:q|query|v|variable|t|temp|c|context|math)\.\w.*  # MoLang
+          | (?:[^\s=,]+|\w+=[^\s,]+)(?:\ \w+=[^\s,]+)+          # properties
         )$",
     )
     .expect("code pattern compiles")
@@ -112,6 +114,10 @@ mod tests {
             "XIV",
             "#FF00AA",
             "ffccee",
+            "q.bedrock_stateful('cufant', 'cry')",
+            "v.pokemon.max_hp * 0.33",
+            "Bulbasaur level=10",
+            "species=\"\u{1}\" level=\u{1} shiny=yes",
             "FFEEDD",
             "FE",
             "/dh help",
@@ -139,6 +145,8 @@ mod tests {
             "Add",
             "Axe",
             "Facade",
+            "B=bold, I=italic",
+            "v. good",
             "dead",
             "Run '/dh help' for more",
             "e.g. a pump",

@@ -52,7 +52,8 @@ fn alone(line: &Line, scale: f32, fine: f32) -> Option<(Mask, f32)> {
 }
 
 /// How many pixels wider strokes of squares may be to look like the old ones.
-/// Where that would close many of the gaps in and between letters, none.
+/// Where that would leave less than a square of many of the gaps in and
+/// between letters, none.
 pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
     let own = fit.scale as usize;
     let by = ((stroke * 1.1).round() as usize)
@@ -66,7 +67,7 @@ pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
             for at in (0..row.len()).filter(|at| row[*at]) {
                 let gap = last.map_or(0, |last| at - last - 1);
                 gaps += usize::from(gap > 0);
-                closed += usize::from((1..=by).contains(&gap));
+                closed += usize::from((1..by + own).contains(&gap));
                 last = Some(at);
             }
         }
@@ -75,18 +76,23 @@ pub(crate) fn bolder(fit: &Fit, stroke: f32) -> usize {
 }
 
 /// How much wider the strokes of new letters have to be to look like the old
-/// ones, in pixels; a letter of many strokes has no room for much.
+/// ones, or to be bold in a font that is not, in pixels. Half of the narrow
+/// gaps in a letter of many strokes stays open.
 fn thicker(fit: &Fit, stroke: f32) -> f32 {
-    let lines = fit.lines.iter();
-    let lines = lines.filter_map(|line| alone(line, fit.scale, 4.0));
-    let own = lines
-        .map(|(letters, fine)| letters.stroke() / fine)
-        .fold(0.0, f32::max);
+    let (mut own, mut gaps, mut fat) = (0.0_f32, f32::MAX, 0.0_f32);
+    for line in &fit.lines {
+        if let Some((letters, fine)) = alone(line, fit.scale, 4.0) {
+            own = own.max(letters.stroke() / fine);
+            gaps = gaps.min(letters.gaps() / fine);
+            fat = fat.max(line.fat * fit.scale);
+        }
+    }
     // Other letters of the same font measure a little otherwise.
-    match own < stroke * 0.85 {
+    let more = match own < stroke * 0.85 {
         true => (stroke - own).min(fit.em * 0.05),
         false => 0.0,
-    }
+    };
+    more.max(fat).min(gaps / 2.0)
 }
 
 /// Draw `fit` in the look of `old`, inside of `edge`: left, top, right and
@@ -108,9 +114,9 @@ pub(crate) fn draw(
         Some(_) => 0.0,
         None => thicker(fit, old.stroke),
     };
+    let fat = more / 2.0;
     let mut ends = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     for (line, (u, v)) in fit.lines.iter().zip(&fit.starts) {
-        let fat = (line.fat * fit.scale).max(more) / 2.0;
         let end = u + line.width * fit.scale + fit.thick as f32;
         let down = [
             v + line.top * fit.scale - fat,
@@ -200,7 +206,7 @@ fn draw_smooth(
             let Some(path) = &line.path else { continue };
             let (paint, transform) = (paint(at), line_at(at, by));
             sheet.fill_path(path, &paint, FillRule::Winding, transform, None);
-            let width = around * 2.0 / fit.scale + line.fat.max(more);
+            let width = around * 2.0 / fit.scale + more;
             if width > 0.0 {
                 let stroke = Stroke {
                     width,

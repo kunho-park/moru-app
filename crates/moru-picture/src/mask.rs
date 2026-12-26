@@ -179,6 +179,26 @@ impl Mask {
         2.0 * area as f32 / rim.max(1) as f32
     }
 
+    /// How wide the narrow gaps in its rows and columns are: a quarter of all
+    /// are no wider.
+    pub fn gaps(&self) -> f32 {
+        let rows = (0..self.height).map(|y| (y * self.width, 1, self.width));
+        let columns = (0..self.width).map(|x| (x, self.width, self.height));
+        let mut gaps = Vec::new();
+        for (start, step, count) in rows.chain(columns) {
+            let mut last = None;
+            for at in (0..count).filter(|at| self.on[start + at * step]) {
+                gaps.extend(last.map(|last| at - last - 1).filter(|gap| *gap > 0));
+                last = Some(at);
+            }
+        }
+        let quarter = gaps.len() / 4;
+        match gaps.is_empty() {
+            true => f32::MAX,
+            false => *gaps.select_nth_unstable(quarter).1 as f32,
+        }
+    }
+
     /// With all it passes on its way to the right and down.
     pub fn swept(&self, (dx, dy): (f32, f32)) -> Self {
         let steps = dx.abs().max(dy.abs()).round() as usize;

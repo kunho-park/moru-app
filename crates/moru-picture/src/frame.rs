@@ -44,6 +44,13 @@ impl Frame {
         self.angle.abs() < 1.0
     }
 
+    /// How far below this box another one begins, or less than nothing how
+    /// far above it one ends; both are level.
+    pub fn below(&self, other: &Frame) -> f32 {
+        let (down, high) = (other.y - self.y, (self.height + other.height) / 2.0);
+        (down.abs() - high).max(0.0) * down.signum()
+    }
+
     /// Whether another box can be less than `reach` away.
     pub fn is_near(&self, other: &Frame, reach: f32) -> bool {
         let ((w, h), (x, y)) = (self.half(0.0), other.half(0.0));

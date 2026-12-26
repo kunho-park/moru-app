@@ -188,6 +188,7 @@ vanilla_button {
             ("element[1].source", "Welcome"),
             ("element[1].source.part[1]", "Watch for"),
             ("element[1].source.part[2]", "danger"),
+            ("element[1].source.link[0]", "Wiki"),
             ("element[1].source.part[3]", "Ready with"),
             ("vanilla_button[0].label", "View mods"),
         ],
@@ -196,6 +197,7 @@ vanilla_button {
         ("element[0].label.text", "\"지도\" 열기"),
         ("element[1].source", "환영합니다"),
         ("element[1].source.part[2]", "위험"),
+        ("element[1].source.link[0]", "위키"),
         ("element[1].source.part[3]", "준비 완료"),
         ("vanilla_button[0].label", "모드 보기"),
     ]);
@@ -203,6 +205,7 @@ vanilla_button {
         .replace("Open the atlas", r#"\"지도\" 열기"#)
         .replace("# Welcome", "# 환영합니다")
         .replace("**danger**", "**위험**")
+        .replace("[Wiki]", "[위키]")
         .replace("Ready with", "준비 완료")
         .replace("View mods", "모드 보기");
     assert_eq!(
@@ -301,6 +304,28 @@ fn non_layout_notes_and_other_json_schemas_do_not_supply_slots() {
     ] {
         round_trip(path, source, &[]);
     }
+}
+
+#[test]
+fn the_words_of_a_link_are_read_and_its_address_and_pictures_are_not() {
+    let original = "type = fancymenu_layout\nelement {\n  source = See the [**latest** log](https://example.org/a_(b)) first, ![a logo](https://example.org/l.png) or [ask](https://example.org/ask).\n  source_mode = direct\n  element_type = text_v2\n}\n";
+    round_trip(
+        V3_PATH,
+        original,
+        &[
+            ("element[0].source", "See the"),
+            ("element[0].source.link[0]", "latest"),
+            ("element[0].source.link[1]", "log"),
+            ("element[0].source.part[1]", "first,"),
+            ("element[0].source.part[2]", "or"),
+            ("element[0].source.link[2]", "ask"),
+        ],
+    );
+    let moved = edits(&[(
+        "element[0].source.link[2]",
+        "질문](https://example.org/other)",
+    )]);
+    assert!(apply(V3_PATH, original.as_bytes(), &moved).is_err());
 }
 
 #[test]

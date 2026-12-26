@@ -65,6 +65,62 @@ fn matches_only_function_and_advancement_resource_paths() {
     }
 }
 
+/// The names stay beside what the mod goes by: a command, a pattern, an item.
+#[test]
+fn reads_the_names_a_modpack_gives_in_the_files_of_mods() {
+    for (path, source, expected, names) in [
+        (
+            "config/openloader/data/Trail/data/bountiful/bounty_pools/bountiful/all_rews.json",
+            r#"{"content": {"low": {"name": "Hunting Experience+", "type": "command", "content": "/xp add %PLAYER_NAME% 5"}, "log": {"type": "item", "content": "minecraft:oak_log"}}}"#,
+            r#"{"content": {"low": {"name": "사냥 경험치+", "type": "command", "content": "/xp add %PLAYER_NAME% 5"}, "log": {"type": "item", "content": "minecraft:oak_log"}}}"#,
+            vec![("Hunting Experience+", "사냥 경험치+")],
+        ),
+        (
+            "kubejs/data/trail/bounty_decrees/trail/smith.json",
+            r#"{"objectives": ["smith_objs"], "name": "Smith"}"#,
+            r#"{"objectives": ["smith_objs"], "name": "대장장이"}"#,
+            vec![("Smith", "대장장이")],
+        ),
+        (
+            "config/keyflow/pack-profile.json",
+            r#"{"profileId": "a pack", "displayNameOverrides": {"keyflow:key/key.map": "World Map"}}"#,
+            r#"{"profileId": "a pack", "displayNameOverrides": {"keyflow:key/key.map": "세계 지도"}}"#,
+            vec![("World Map", "세계 지도")],
+        ),
+        (
+            "config/firstjoinmessage.json5",
+            "{\n\t// Said to all. \"%s\" is the player.\n\t\"serverBroadcastMessage\": \"%s is new\",\n\t\"firstJoinMessage\": \"Press H, %s!\",\n}",
+            "{\n\t// Said to all. \"%s\" is the player.\n\t\"serverBroadcastMessage\": \"%s 님이 처음 왔어요\",\n\t\"firstJoinMessage\": \"%s 님, H를 눌러요!\",\n}",
+            vec![
+                ("%s is new", "%s 님이 처음 왔어요"),
+                ("Press H, %s!", "%s 님, H를 눌러요!"),
+            ],
+        ),
+        (
+            "config/roughlyenoughitems/collapsible.json5",
+            r#"{"customGroups": [{"id": "custom:1", "name": "Lights", "stacks": ["{id:\"minecraft:light\"}"]}]}"#,
+            r#"{"customGroups": [{"id": "custom:1", "name": "조명", "stacks": ["{id:\"minecraft:light\"}"]}]}"#,
+            vec![("Lights", "조명")],
+        ),
+        (
+            "config/chatplus/chatplus-v2.7.0.json",
+            r#"{"chatWindows": [{"x": 3, "tabSettings": {"tabs": [{"name": "All", "pattern": "(?s).*"}, {"name": "Loot", "pattern": "You got .*"}]}}]}"#,
+            r#"{"chatWindows": [{"x": 3, "tabSettings": {"tabs": [{"name": "전체", "pattern": "(?s).*"}, {"name": "전리품", "pattern": "You got .*"}]}}]}"#,
+            vec![("All", "전체"), ("Loot", "전리품")],
+        ),
+    ] {
+        assert!(accepts(path) && work_only_with_text(path), "{path}");
+        round_trip(path, source, expected, &names);
+    }
+    for path in [
+        "config/keyflow/user-state.json",
+        "config/chatplus/old/chatplus-v2.json",
+        "config/bountiful/bounty_pools.json",
+    ] {
+        assert!(!accepts(path), "{path}");
+    }
+}
+
 #[test]
 fn matches_loot_tables_item_modifiers_and_structures_under_both_directory_names() {
     for path in [

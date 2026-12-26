@@ -1,11 +1,13 @@
 //! Localizable server-side data pack prose, spliced into the original files:
 //! functions, advancements, the loot tables and item modifiers that name items
-//! and fill books, and the structure templates generated buildings carry.
+//! and fill books, and the structure templates generated buildings carry. And
+//! the few names and messages a modpack gives in the files of single mods.
 
 pub(crate) mod command;
 pub(crate) mod component;
 mod literals;
 mod loot;
+mod names;
 pub(crate) mod node;
 pub(crate) mod structure;
 #[cfg(test)]
@@ -26,6 +28,13 @@ enum FileKind {
     LootTable,
     ItemModifier,
     Structure,
+    Names(names::Places),
+}
+
+/// Whether a player's own settings are in the file too, so that nobody else
+/// should get it. The game mod shows the names in it without.
+pub(crate) fn has_settings(path: &str) -> bool {
+    names::in_config(path).is_some_and(|(_, has_settings)| has_settings)
 }
 
 pub(crate) fn accepts(path: &str) -> bool {
@@ -33,16 +42,22 @@ pub(crate) fn accepts(path: &str) -> bool {
 }
 
 /// Most loot tables, item modifiers and structures drop blocks or place
-/// buildings without a word of text. The scan keeps them, since each still
-/// owns its ID, but only one with text is work.
+/// buildings without a word of text, and few files of a mod give a name. The
+/// scan keeps them, since each still owns its ID, but only one with text is
+/// work.
 pub(crate) fn work_only_with_text(path: &str) -> bool {
     matches!(
         file_kind(path),
-        Some(FileKind::LootTable | FileKind::ItemModifier | FileKind::Structure)
+        Some(
+            FileKind::LootTable | FileKind::ItemModifier | FileKind::Structure | FileKind::Names(_)
+        )
     )
 }
 
 fn file_kind(path: &str) -> Option<FileKind> {
+    if let Some((places, _)) = names::in_config(path) {
+        return Some(FileKind::Names(places));
+    }
     let path = path.rsplit_once("!/").map_or(path, |(_, member)| member);
     let (stem, extension) = path.rsplit('/').next()?.rsplit_once('.')?;
     if stem.is_empty() {
@@ -75,6 +90,7 @@ fn registry(directory: &str, extension: &str) -> Option<FileKind> {
         ("loot_table" | "loot_tables", "json") => FileKind::LootTable,
         ("item_modifier" | "item_modifiers", "json") => FileKind::ItemModifier,
         ("structure" | "structures", "nbt") => FileKind::Structure,
+        ("bounty_pools" | "bounty_decrees", "json") => FileKind::Names(names::BOUNTIFUL),
         _ => return None,
     })
 }
@@ -213,6 +229,13 @@ fn walk(
                 .map_err(|error| format!("invalid {name} JSON: {error}"))?;
             loot::visit(root, kind == FileKind::ItemModifier, &mut walk)
                 .map_err(|error| format!("{name}: {error}"))
+        }
+        Some(FileKind::Names(places)) => {
+            let root = value::parse_lenient(input, base)?;
+            for (key, value) in names::find(root, places)? {
+                walk.component(format_args!("{key}"), value, SourceMap::Direct(0))?;
+            }
+            Ok(())
         }
         Some(FileKind::Structure) | None => Err("not a supported datapack path".into()),
     }

@@ -414,13 +414,24 @@ mod tests {
             "C418",
             "minecraft:book",
             "1.20.1",
+            "<br>",
+            "<item:sword>",
         ] {
             assert_eq!(
                 classify_entry("ko_kr", "status", literal, None),
                 EntryAction::Literal(None)
             );
         }
-        for label in ["ON", "OFF", "ON/OFF", "IN", "NO", "GOLD", "Options..."] {
+        for label in [
+            "ON",
+            "OFF",
+            "ON/OFF",
+            "IN",
+            "NO",
+            "GOLD",
+            "Options...",
+            "<Missing>",
+        ] {
             assert_eq!(
                 classify_entry("ko_kr", "status", label, Some(label)),
                 EntryAction::Translate

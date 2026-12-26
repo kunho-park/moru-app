@@ -110,7 +110,7 @@ fn a_file_is_wanted_once_for_all_it_is_for() {
 
 #[test]
 fn a_bold_look_takes_the_bold_file() {
-    let file = |weight| Catalogue::of("ja_jp").smooth(Face::Serif, weight).1.file;
+    let file = |weight| Catalogue::of("ja_jp").smooth(Face::Serif, weight).1.sha256;
     assert_ne!(file(Weight::Regular), file(Weight::Bold));
     assert_eq!(file(Weight::Bold), file(Weight::Black));
 }
